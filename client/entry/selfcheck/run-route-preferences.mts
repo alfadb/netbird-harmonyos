@@ -152,7 +152,8 @@ try {
     'routeSelectionIsEnabled', 'routeSelectionHasUserSelection', 'routeSelectionSelectAll',
     'routeSelectionSelectAllReconciled', 'routeSelectionDeselectAll',
     'routeSelectionEnable', 'routeSelectionDisable',
-    'routeSelectionToggle', 'routeSelectionKnownNetIds', 'routeSelectionRows'];
+    'routeSelectionToggle', 'routeSelectionToggleReconciled',
+    'routeSelectionKnownNetIds', 'routeSelectionRows'];
   const documentFns = ['serializeRouteSelectionDocument', 'parseRouteSelectionDocument',
     'serializeRouteCatalogDocument', 'parseRouteCatalogDocument', 'routeCatalogIsStale'];
   check('pure module exports every state and document helper',
@@ -206,6 +207,84 @@ try {
     prefs.routeSelectionIsEnabled(toggledOn, CORP) && deepEq(toggledOn.deselected_routes, []));
   check('toggle of an unknown NetID is rejected like an explicit enable',
     reasonOf(() => prefs.routeSelectionToggle(fresh, 'missing', KNOWN)) === 'unknown-route');
+
+  // ---- exit mutual exclusion (core `select_routes_exclusive`) -------------
+  // Two exits in one catalog, both management auto-applicable. The draft is
+  // exactly what core's reconcile leaves behind: A explicitly on, B off.
+  const EXIT_A = 'exit-a';
+  const EXIT_B = 'exit-b';
+  const exitCatalog = {
+    available: true,
+    serial: 303,
+    selection: { selected_routes: [EXIT_A], deselected_routes: [EXIT_B], deselect_all: false },
+    networks: [
+      entry(HOST, ['192.168.50.0/24'], 2, true, false),
+      entry(EXIT_A, ['0.0.0.0/0'], 1, true, true),
+      entry(EXIT_B, ['0.0.0.0/0'], 1, false, true)
+    ]
+  };
+  const exitKnown: string[] = [HOST, EXIT_A, EXIT_B];
+  const exitDraft = { selected_routes: [EXIT_A], deselected_routes: [EXIT_B],
+    deselect_all: false };
+
+  const openedB = prefs.routeSelectionToggleReconciled(exitDraft, exitCatalog, EXIT_B, true);
+  check('opening exit B selects B AND deselects the other exit A in the same step',
+    prefs.routeSelectionIsEnabled(openedB, EXIT_B) &&
+    !prefs.routeSelectionIsEnabled(openedB, EXIT_A) &&
+    deepEq(openedB.selected_routes, [EXIT_B]) &&
+    deepEq(openedB.deselected_routes, [EXIT_A]));
+
+  // The regression this fixes, pinned: the plain toggle leaves BOTH exits in
+  // selected_routes, and core's next reconcile would then pick the smaller ID.
+  check('negative control: the plain toggle (pre-fix path) leaves BOTH exits on',
+    deepEq(prefs.routeSelectionToggle(exitDraft, EXIT_B, exitKnown).selected_routes,
+      [EXIT_A, EXIT_B]));
+
+  const closedB = prefs.routeSelectionToggleReconciled(openedB, exitCatalog, EXIT_B, false);
+  check('closing exit B only turns B off: the other exit is NOT re-selected (no page auto-fill)',
+    !prefs.routeSelectionIsEnabled(closedB, EXIT_B) &&
+    !prefs.routeSelectionIsEnabled(closedB, EXIT_A) &&
+    deepEq(closedB.selected_routes, []) &&
+    deepEq(closedB.deselected_routes, [EXIT_A, EXIT_B]));
+
+  const plainOff = prefs.routeSelectionToggleReconciled(exitDraft, exitCatalog, HOST, false);
+  check('a non-exit switch leaves every exit untouched',
+    !prefs.routeSelectionIsEnabled(plainOff, HOST) &&
+    prefs.routeSelectionIsEnabled(plainOff, EXIT_A) &&
+    !prefs.routeSelectionIsEnabled(plainOff, EXIT_B) &&
+    deepEq(plainOff.selected_routes, [EXIT_A]) &&
+    deepEq(plainOff.deselected_routes, [HOST, EXIT_B]));
+  check('a non-exit switch is byte-identical to the plain per-NetID toggle',
+    deepEq(prefs.routeSelectionToggleReconciled(exitDraft, exitCatalog, HOST, false),
+      prefs.routeSelectionToggle(exitDraft, HOST, exitKnown)));
+
+  const reopenedB = prefs.routeSelectionToggleReconciled(
+    prefs.routeSelectionDeselectAll(), exitCatalog, EXIT_B, true);
+  check('opening exit B under the global all-off leaves ONLY B on',
+    reopenedB.deselect_all === false &&
+    prefs.routeSelectionIsEnabled(reopenedB, EXIT_B) &&
+    !prefs.routeSelectionIsEnabled(reopenedB, EXIT_A) &&
+    !prefs.routeSelectionIsEnabled(reopenedB, HOST) &&
+    deepEq(reopenedB.selected_routes, [EXIT_B]) &&
+    deepEq(reopenedB.deselected_routes, [HOST, EXIT_A]));
+
+  const plainCatalog = {
+    available: true,
+    serial: 304,
+    selection: { selected_routes: [], deselected_routes: [], deselect_all: false },
+    networks: [
+      entry(HOST, ['192.168.50.0/24'], 2, true, false)
+    ]
+  };
+  check('a catalog with no exit entry degrades to the plain toggle, byte for byte',
+    deepEq(prefs.routeSelectionToggleReconciled(exitDraft, plainCatalog, HOST, false),
+      prefs.routeSelectionToggle(exitDraft, HOST, [HOST])));
+  check('an unknown NetID is rejected with no mutation, exactly like the plain toggle',
+    reasonOf(() => prefs.routeSelectionToggleReconciled(exitDraft, exitCatalog, 'missing', true)) ===
+    'unknown-route');
+  check('the reconciled toggle never mutates its input selection',
+    JSON.stringify(exitDraft) ===
+    JSON.stringify({ selected_routes: [EXIT_A], deselected_routes: [EXIT_B], deselect_all: false }));
 
   const rejectedState = prefs.routeSelectionDisable(fresh, CORP, KNOWN);
   const rejectedSnapshot = JSON.stringify(rejectedState);

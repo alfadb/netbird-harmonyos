@@ -37,6 +37,9 @@
 // - Disabling is a no-op while `deselect_all` is set (even for an unknown
 //   NetID); otherwise it removes the NetID from `selected_routes` and adds it
 //   to `deselected_routes`.
+// - Turning an exit NetID ON deselects every other catalog exit in the same
+//   step (core `select_routes_exclusive`); turning one OFF only deselects that
+//   NetID and never re-selects a sibling exit.
 // - Select-all clears both lists and the flag; deselect-all clears both lists
 //   and sets the flag (so it also covers future routes).
 //
@@ -44,11 +47,14 @@
 // no DNS and no IPv6. Exit-node management belongs to core: it reconciles the
 // single active exit against `skip_auto_apply` on every applied map and exposes
 // the reconciled verdict in `selection`. This module consumes that state (plus
-// the per-network `auto_apply` aggregate) and mirrors ONLY the one action core
-// also reconciles immediately — `routeSelectionSelectAllReconciled` for 全部启用.
-// It never reconciles on its own and never persists a reconcile result: an
-// explicit 0.0.0.0/0 exit route is toggled by its NetID like any other IPv4
-// route; `is_exit` / `auto_apply` are catalog metadata (a separate UI section).
+// the per-network `auto_apply` and `is_exit` metadata) and mirrors the two
+// actions core also reconciles immediately — `routeSelectionSelectAllReconciled`
+// for 全部启用 and `routeSelectionToggleReconciled` for a single switch (upstream
+// `select_routes_exclusive`: turning ONE exit on deselects every other exit in
+// the same step, turning one off only touches that one). It never reconciles on
+// its own (management auto-apply after a single switch is core's next-reconcile
+// job) and never persists a reconcile result: `is_exit` / `auto_apply` stay
+// catalog metadata (a separate UI section).
 //
 // ## Exact NetID strings
 //
@@ -299,6 +305,18 @@ function requireKnownNetId(netId: string, knownNetIds: string[]): void {
   }
 }
 
+// Whether the catalog reports this NetID as an IPv4 exit (`0.0.0.0/0`). The
+// catalog collapses the HA candidates of one network into a single row, so one
+// row carries the verdict; an absent NetID is simply not an exit here.
+function routeCatalogIsExit(catalog: RouteCatalog, netId: string): boolean {
+  for (const entry of catalog.networks) {
+    if (entry.net_id === netId) {
+      return entry.is_exit === true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // state (pure; every mutator returns a FRESH state and never touches its input)
 // ---------------------------------------------------------------------------
@@ -438,6 +456,42 @@ export function routeSelectionToggle(selection: RouteSelection, netId: string,
     return routeSelectionDisable(selection, netId, knownNetIds);
   }
   return routeSelectionEnable(selection, netId, knownNetIds);
+}
+
+// The switch action mirrored from core's `select_routes_exclusive` (upstream
+// `DefaultManager.SelectRoutes` with `appendRoute = true`), for a page that has
+// the live catalog. `enabled` is the TARGET verdict of the switch (the row's
+// `onChange` value), not the current one; `routeToggle` derives it by flipping
+// the shown verdict, so it always agrees with the plain toggle.
+//
+// - `enabled == true` on a catalog exit: select it AND deselect every OTHER
+//   catalog exit in one step (core's exclusivity branch). No non-exit NetID is
+//   referenced.
+// - `enabled == false`: only this NetID is deselected (core's `deselect` path).
+//   Another exit is deliberately NOT re-selected: "turn exits off one by one and
+//   stay off" is the user's wish, and core's next `reconcile_exit_nodes` is the
+//   one that may auto-apply a management exit — the page never pre-empts it.
+// - A non-exit NetID degrades to plain `routeSelectionToggle` semantics (the
+//   enable/disable result), and an unknown NetID is rejected with no mutation,
+//   exactly like the plain toggle.
+export function routeSelectionToggleReconciled(selection: RouteSelection,
+  catalog: RouteCatalog, netId: string, enabled: boolean): RouteSelection {
+  const knownNetIds: string[] = routeSelectionKnownNetIds(catalog);
+  if (!enabled) {
+    return routeSelectionDisable(selection, netId, knownNetIds);
+  }
+  const next: RouteSelection = routeSelectionEnable(selection, netId, knownNetIds);
+  if (!routeCatalogIsExit(catalog, netId)) {
+    return next;
+  }
+  for (const entry of catalog.networks) {
+    if (entry.is_exit !== true || entry.net_id === netId) {
+      continue;
+    }
+    next.deselected_routes = sortedUnique(next.deselected_routes.concat([entry.net_id]));
+    next.selected_routes = withoutId(next.selected_routes, entry.net_id);
+  }
+  return next;
 }
 
 // Every distinct NetID the cached catalog knows, sorted ascending (the `known`

@@ -106,9 +106,9 @@ import { RouteCatalog, RouteCatalogReadResult, RouteNetworkEntry, RouteSelection
   CATALOG_STATUS_UNAVAILABLE, CATALOG_STATUS_VERSION, REASON_UNKNOWN_ROUTE,
   RoutePreferencesError,
   routeSelectionClone, routeSelectionDefault, routeSelectionDeselectAll,
-  routeSelectionIsEnabled, routeSelectionKnownNetIds, routeSelectionRows,
+  routeSelectionIsEnabled, routeSelectionRows,
   routeSelectionSelectAll, routeSelectionSelectAllReconciled,
-  routeSelectionToggle } from '../routes/NetBirdRoutePreferences';
+  routeSelectionToggleReconciled } from '../routes/NetBirdRoutePreferences';
 import { loadRouteSelection, readRouteCatalog,
   saveRouteSelection } from '../routes/NetBirdRouteStore';
 // The live-route IPC pair: the request is ONLY a notification (no selection copy
@@ -7517,8 +7517,16 @@ struct Index {
       return;
     }
     try {
-      this.routeApplyAction(routeSelectionToggle(this.routeDraft, netId,
-        routeSelectionKnownNetIds(catalog)));
+      // The switch target is the flip of the verdict currently shown. With the
+      // catalog in hand the toggle also enforces core's exit exclusivity: turning
+      // one exit ON deselects every other exit in the same write (upstream
+      // `select_routes_exclusive`), so the page cannot show two exits on and the
+      // persisted selection cannot make core's next reconcile pick the wrong one.
+      // Without a catalog this method keeps its original path (the early return
+      // above): it never guesses an exit verdict or a known-network set.
+      const enabled: boolean = !routeSelectionIsEnabled(this.routeDraft, netId);
+      this.routeApplyAction(
+        routeSelectionToggleReconciled(this.routeDraft, catalog, netId, enabled));
     } catch (error) {
       if (!(error instanceof RoutePreferencesError) || error.reason !== REASON_UNKNOWN_ROUTE) {
         // Not the known-network check: never dress another failure up as

@@ -172,8 +172,8 @@ try {
   const onChangeBody: string = blockBody(PAGE, '.onChange((isOn: boolean): void => {');
   const depsOf: string[] = [
     'hilog', 'DOMAIN', 'TAG', 'getContext', 'saveRouteSelection', 'writeRouteApplyRequest',
-    'readRouteApplyResult', 'loadRouteSelection', 'routeSelectionToggle',
-    'routeSelectionKnownNetIds', 'routeSelectionIsEnabled', 'routeSelectionDefault',
+    'readRouteApplyResult', 'loadRouteSelection', 'routeSelectionToggleReconciled',
+    'routeSelectionIsEnabled', 'routeSelectionDefault',
     'routeSelectionClone', 'routeSelectionSelectAll', 'routeSelectionSelectAllReconciled',
     'routeSelectionDeselectAll',
     'RoutePreferencesError', 'REASON_UNKNOWN_ROUTE', 'routeSelectionRows',
@@ -328,8 +328,7 @@ try {
     writeRouteApplyRequest: writeRouteApplyRequest,
     readRouteApplyResult: (dir: string): Promise<any> => requestStore.readRouteApplyResult(dir),
     loadRouteSelection: loadRouteSelection,
-    routeSelectionToggle: prefs.routeSelectionToggle,
-    routeSelectionKnownNetIds: prefs.routeSelectionKnownNetIds,
+    routeSelectionToggleReconciled: prefs.routeSelectionToggleReconciled,
     routeSelectionIsEnabled: prefs.routeSelectionIsEnabled,
     routeSelectionDefault: prefs.routeSelectionDefault,
     routeSelectionClone: prefs.routeSelectionClone,
@@ -729,6 +728,35 @@ try {
     deepEq(storedSelection(), { selected_routes: ['exit-auto'],
       deselected_routes: ['exit-manual'], deselect_all: false }) && requestCalls === 1 &&
     !prefs.routeSelectionIsEnabled(storedSelection(), 'exit-manual'));
+
+  // A2c: the single-switch path enforces core's exit exclusivity, so opening the
+  // OTHER exit must deselect the one currently on instead of writing both.
+  writeCalls = 0;
+  requestCalls = 0;
+  stub.routeDraft = prefs.routeSelectionClone(twoExitCatalog.selection);
+  stub.routeToggle('exit-manual');
+  await settle();
+  check('A2c opening the other exit writes an exclusive selection: selected=[exit-manual], ' +
+    'and exit-auto is turned off in the same step',
+    deepEq(storedSelection(), { selected_routes: ['exit-manual'],
+      deselected_routes: ['exit-auto'], deselect_all: false }) && requestCalls === 1 &&
+    prefs.routeSelectionIsEnabled(stub.routeDraft, 'exit-manual') &&
+    !prefs.routeSelectionIsEnabled(stub.routeDraft, 'exit-auto'));
+
+  // A2d: no catalog = the switch keeps its original path (the page never guesses
+  // an exit verdict without the catalog); nothing is written or announced.
+  writeCalls = 0;
+  requestCalls = 0;
+  const prefBeforeNoCatalog = prefText();
+  stub.routeCatalog = null;
+  stub.routeDraft = prefs.routeSelectionDefault();
+  stub.routeToggle('HostInternal');
+  await settle();
+  check('A2d without a catalog the switch keeps its original path: no draft change, ' +
+    'no write, no doorbell',
+    writeCalls === 0 && requestCalls === 0 &&
+    deepEq(stub.routeDraft, prefs.routeSelectionDefault()) &&
+    prefText() === prefBeforeNoCatalog);
   stub.routeCatalog = catalog;
 
   const routeView = sliceFrom(PAGE, '@Builder\n  routeSelectionView() {',
