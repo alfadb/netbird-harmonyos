@@ -256,6 +256,16 @@ pub const SIGNAL_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ([`crate::connector::DEFAULT_REQUEST_TIMEOUT`]) sends at most three.
 pub const REGISTRATION_PROBE_INTERVAL: core::time::Duration = core::time::Duration::from_secs(3);
 
+/// Bound on the ONE stream read [`SignalClient::register`] performs when the
+/// registration response carries no `x-wiretrustee-peer-registered` header.
+///
+/// gRPC-go servers (the real upstream Signal) send INITIAL headers first and
+/// put a refusal status only in the TRAILERS, so `connect_stream` resolves Ok
+/// and the status is reachable solely by reading the stream once. That read
+/// must not turn a merely header-less server into a hang: after this bound the
+/// registration fails with the unchanged `Parse` error.
+pub const REGISTRATION_STATUS_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(2);
+
 // ---------------------------------------------------------------------------
 // receive watchdog (P8; preregistration v4.1 §4 A-column `S` row)
 // ---------------------------------------------------------------------------
@@ -769,6 +779,38 @@ impl core::fmt::Debug for RegisteredStream {
     }
 }
 
+/// The registration response carried no `x-wiretrustee-peer-registered`
+/// header. A real gRPC-go Signal (`--peer-auth-required` with no credentials)
+/// sends INITIAL headers first and the refusal status only in the TRAILERS,
+/// so `connect_stream` already resolved Ok: the status is recoverable solely
+/// by reading the stream once.
+///
+/// Failure path only, bounded by [`REGISTRATION_STATUS_TIMEOUT`]: a server
+/// that merely omits the header (upstream contract says it never does) still
+/// fails with the unchanged [`ManagementError::Parse`] shape. The single read
+/// loses nothing extra — the stream is abandoned either way.
+async fn missing_registered_header_error(
+    response: tonic::Response<Streaming<proto::EncryptedMessage>>,
+) -> ManagementError {
+    let mut inbound = response.into_inner();
+    match tokio::time::timeout(REGISTRATION_STATUS_TIMEOUT, inbound.message()).await {
+        Ok(Err(status)) => {
+            let err = map_grpc_status(status);
+            // The same diagnostic the session's Auth paths emit: a rejected
+            // credential must name peer auth even when it is learned here.
+            note_peer_auth_rejection(&err);
+            err
+        }
+        // A frame, a clean EOF, or the bound expiring: no status to recover.
+        // Keep the pre-existing Parse text byte for byte.
+        _ => ManagementError::Parse(
+            "signal server did not confirm registration \
+             (no x-wiretrustee-peer-registered response header)"
+                .into(),
+        ),
+    }
+}
+
 impl SignalClient {
     /// Connect to `endpoint` (`https://host:port` or `http://host:port`)
     /// with the gRPC transport running over a PROTECTED signal socket —
@@ -823,10 +865,16 @@ impl SignalClient {
     /// `ConnectStream` registration (upstream `connect`, grpc.go:308-330):
     /// opens the bidi stream with `x-wiretrustee-peer-id: <our public key>`
     /// and REQUIRES the `x-wiretrustee-peer-registered` confirm header in
-    /// the response metadata (missing → [`ManagementError::Parse`], retried
-    /// by the session like upstream grpc.go:324-327). A server rejecting
-    /// the identity (e.g. `FailedPrecondition` for a missing header,
-    /// signal.go:137-140) maps through [`map_grpc_status`].
+    /// the response metadata. When it is missing the stream is read ONCE
+    /// (bounded by [`REGISTRATION_STATUS_TIMEOUT`]) to recover a refusal
+    /// status that gRPC-go delivers in the TRAILERS after the initial
+    /// headers: a rejected credential surfaces as [`ManagementError::Auth`]
+    /// with the existing peer-auth diagnostic, and only a header-less stream
+    /// that carries no status keeps the retryable
+    /// [`ManagementError::Parse`] (upstream `awaitRegistration` reports that
+    /// same generic error, grpc.go:427-441). A server rejecting the identity
+    /// with a status (e.g. `FailedPrecondition`), signal.go:137-140, maps
+    /// through [`map_grpc_status`].
     ///
     /// The request body is a stream that NEVER yields and NEVER ends: the
     /// deployed server generation (v0.78.1, still main) does not read
@@ -914,14 +962,25 @@ impl SignalClient {
         };
         let response = response
             .map_err(|_| ManagementError::Timeout)?
-            .map_err(map_grpc_status)?;
-        let registered = response.metadata().get(HEADER_REGISTERED).ok_or_else(|| {
-            ManagementError::Parse(
-                "signal server did not confirm registration \
-                 (no x-wiretrustee-peer-registered response header)"
-                    .into(),
-            )
-        })?;
+            .map_err(|status| {
+                // Registration-time Auth is diagnosed HERE, once for both
+                // paths that can produce it (a trailers-only response error,
+                // or the trailer status recovered below); `run_events` only
+                // classifies the returned Auth as permanent.
+                let err = map_grpc_status(status);
+                note_peer_auth_rejection(&err);
+                err
+            })?;
+        let registered = response.metadata().get(HEADER_REGISTERED).cloned();
+        let registered = match registered {
+            Some(registered) => registered,
+            // No confirm header: the call may still have been REJECTED with a
+            // status that gRPC-go put in the trailers. Read the stream ONCE to
+            // recover it (bounded, failure path only). A successful
+            // registration never takes this branch, so the header path does
+            // not read the stream and can never swallow a first frame.
+            None => return Err(missing_registered_header_error(response).await),
+        };
         if registered.is_empty() {
             return Err(ManagementError::Parse(
                 "signal server sent an empty x-wiretrustee-peer-registered header".into(),
@@ -1557,7 +1616,7 @@ impl SignalSession {
                 }
                 Err(e) => {
                     if matches!(e, ManagementError::Auth { .. }) {
-                        note_peer_auth_rejection(&e);
+                        // `register()` already emitted the peer-auth diagnostic.
                         return Err(e); // permanent — engine policy, connect.go:353-356
                     }
                     self.last_stream_error = Some(e);

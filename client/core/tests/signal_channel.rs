@@ -9,7 +9,10 @@
 //!    base64 WireGuard public key; a server that does NOT confirm with
 //!    `x-wiretrustee-peer-registered` fails the registration (Parse) —
 //!    upstream always sends it (signal.go:87,117), absence = misbehaving
-//!    server → fail closed.
+//!    server → fail closed. The missing-header path first reads the stream
+//!    once (2 s bound) to recover a status gRPC-go put in the TRAILERS — a
+//!    rejected credential becomes `Auth{16}` — and still ends in this
+//!    `Parse` when the stream carries no status.
 //! 2. Offer/Answer/Candidate round trip between TWO REAL clients through
 //!    the mock forwarder — every frame rides the UNARY `Send` RPC, the
 //!    only path the deployed server generation forwards (v0.78.1 never
@@ -38,7 +41,7 @@ mod signal_mock;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tonic::Streaming;
 
@@ -101,6 +104,34 @@ async fn registration_carries_wg_identity_and_requires_confirm_header() {
     assert!(
         matches!(err, ManagementError::Parse(_)),
         "unconfirmed registration must be Parse, got {err:?}"
+    );
+}
+
+/// A server that accepts the stream but neither confirms registration nor
+/// ever sends a status or a frame (the mock keeps the RPC open): the
+/// trailer-status probe must not turn the missing-header failure into a hang.
+/// After its bounded read it keeps the pre-existing `Parse` failure verbatim.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_header_without_stream_status_times_out_to_parse() {
+    let mock = SignalMock::default();
+    mock.omit_registered_header.store(true, Ordering::SeqCst);
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let mut client =
+        connect_client(TestTransport::Plain, addr, keys(), socket_source(1)).await;
+
+    let started = Instant::now();
+    let err = tokio::time::timeout(FUSE, client.register())
+        .await
+        .expect("register must return within the hang guard, never hang")
+        .expect_err("must fail closed");
+    assert!(
+        matches!(err, ManagementError::Parse(_)),
+        "a silent header-less stream keeps the Parse failure, got {err:?}"
+    );
+    assert!(
+        started.elapsed() >= netbird_core::signal::REGISTRATION_STATUS_TIMEOUT,
+        "the probe must wait its bound before giving up, elapsed {:?}",
+        started.elapsed()
     );
 }
 
