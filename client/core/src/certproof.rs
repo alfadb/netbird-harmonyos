@@ -818,6 +818,34 @@ fn chain_fingerprint(chain: &[&[u8]]) -> [u8; 32] {
     fingerprint
 }
 
+/// 一次上送里**已证明的链集合**的指纹：S3 的去重键（与 generation 一起用）。
+///
+/// 逐字节照抄上游 `provenChainsKey`（`engine_certposture.go:135-160`）：每条
+/// proof 的整条链（leaf 先，长度前缀）算 SHA-256，hex 化后排序、逗号连接——
+/// 与 proof 的顺序无关，也不含 nonce / 签名（它们每次签名都不同，而 management
+/// 实际存下的是验过的链）。只输出摘要，不含任何证书字节。
+pub fn proofs_fingerprint(proofs: &[proto::CertificateProof]) -> String {
+    let mut keys: Vec<String> = proofs
+        .iter()
+        .map(|proof| {
+            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            for cert in &proof.chain {
+                ctx.update(&(cert.len() as u64).to_be_bytes());
+                ctx.update(cert);
+            }
+            let digest = ctx.finish();
+            let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+            for byte in digest.as_ref() {
+                use core::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        })
+        .collect();
+    keys.sort();
+    keys.join(",")
+}
+
 /// 证书 tbs 里第 `index` 个元素（0 起，已跳过可选的 [0] version）的内容。
 ///
 /// tbsCertificate 的顺序是 serialNumber(0)、signature(1)、issuer(2)、
@@ -876,24 +904,20 @@ fn chain_to_ca<'a>(chain: &'a [Vec<u8>], ca_ders: &[Vec<u8>]) -> Option<Vec<&'a 
     }
 }
 
+/// 测试夹具（仅 `cfg(test)` 编译，不进产物）：真实 `root → intermediate → leaf`
+/// 证书链，按上游 store 布局落盘。S2 单测与 connector 的 S3 单测共用，避免两份
+/// rcgen 代码。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ring::signature::{
-        UnparsedPublicKey as RingPublicKey, ECDSA_P256_SHA256_ASN1 as P256_VERIFY,
-        ECDSA_P384_SHA384_ASN1 as P384_VERIFY, ED25519 as ED25519_VERIFY,
-        RSA_PSS_2048_8192_SHA256 as RSA_PSS_VERIFY,
-    };
+pub(crate) mod test_support {
+    use base64::Engine as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const WG_KEY: [u8; WG_PUB_KEY_LEN] = [0x42; WG_PUB_KEY_LEN];
-
     /// 临时 store 目录（Drop 时删除）。
-    struct TempDir(std::path::PathBuf);
+    pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let mut path = std::env::temp_dir();
             path.push(format!(
@@ -905,7 +929,7 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -916,7 +940,7 @@ mod tests {
         }
     }
 
-    fn cert_pem(der: &[u8]) -> String {
+    pub(crate) fn cert_pem(der: &[u8]) -> String {
         format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             base64::engine::general_purpose::STANDARD.encode(der)
@@ -929,7 +953,7 @@ mod tests {
     /// 每条链的 subject DN 带一个进程内唯一后缀：选择规则按 issuer/subject
     /// 名字找父证书，同名 DN 会让测试夹具互相「链上」（真实世界的同名重签发
     /// CA 也一样，属规格接受的「送出可能被拒的 proof」）。
-    fn make_chain(
+    pub(crate) fn make_chain(
         alg: &'static rcgen::SignatureAlgorithm,
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
         use rcgen::{
@@ -978,12 +1002,26 @@ mod tests {
 
     /// 按上游布局写一条候选：`<name>.pem` = leaf,intermediate,root 的 PEM
     /// 串，`<stem>.key` = 叶子私钥（PKCS#8 PEM）。
-    fn write_chain(dir: &Path, name: &str, chain: &[&[u8]], key_pem: &str) {
+    pub(crate) fn write_chain(dir: &Path, name: &str, chain: &[&[u8]], key_pem: &str) {
         let pem: String = chain.iter().map(|der| cert_pem(der)).collect();
         std::fs::write(dir.join(name), pem).expect("write certificate file");
         let key_name = format!("{}.key", name.trim_end_matches(".pem"));
         std::fs::write(dir.join(key_name), key_pem).expect("write key file");
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{cert_pem, make_chain, write_chain, TempDir};
+    use super::*;
+    use ring::signature::{
+        UnparsedPublicKey as RingPublicKey, ECDSA_P256_SHA256_ASN1 as P256_VERIFY,
+        ECDSA_P384_SHA384_ASN1 as P384_VERIFY, ED25519 as ED25519_VERIFY,
+        RSA_PSS_2048_8192_SHA256 as RSA_PSS_VERIFY,
+    };
+    use std::path::Path;
+
+    const WG_KEY: [u8; WG_PUB_KEY_LEN] = [0x42; WG_PUB_KEY_LEN];
 
     /// 只写证书（无兄弟私钥），用于「缺私钥 → 拒绝」。
     fn write_cert_only(dir: &Path, name: &str, chain: &[&[u8]]) {
@@ -1429,5 +1467,45 @@ lEPw/R3zmt6zBNI1tKzsdRhkzyww+rw/sMSPgxwew1oGDgasEbhBeK8VYk8=
             .map(|(_, der)| der.clone())
             .ok_or(())?;
         Ok((cert, blocks))
+    }
+
+    // -----------------------------------------------------------------------
+    // ⑨ S3 上送去重键：链集合指纹（上游 `provenChainsKey`）——只看链，与顺序、
+    // nonce、签名无关；空集合是空串。
+    // -----------------------------------------------------------------------
+    #[test]
+    fn proofs_fingerprint_ignores_order_and_tracks_the_chain_set() {
+        let proof = |chain: &[&[u8]], nonce: u8| proto::CertificateProof {
+            nonce: vec![nonce; NONCE_SIZE],
+            chain: chain.iter().map(|der| der.to_vec()).collect(),
+            sig_alg: SIG_ALG_ED25519.into(),
+            signature: vec![0x02; 8],
+        };
+        let a = proof(&[b"leaf-a", b"inter-a"], 0x01);
+        let b = proof(&[b"leaf-b"], 0x01);
+        let other_nonce_and_signature = proof(&[b"leaf-a", b"inter-a"], 0x09);
+        let other_chain = proof(&[b"leaf-b", b"inter-b"], 0x01);
+
+        assert_eq!(
+            proofs_fingerprint(&[a.clone(), b.clone()]),
+            proofs_fingerprint(&[b.clone(), a.clone()]),
+            "the fingerprint is order-independent"
+        );
+        assert_eq!(
+            proofs_fingerprint(&[a.clone()]),
+            proofs_fingerprint(&[other_nonce_and_signature]),
+            "nonce and signature do not change the proven-chain key (upstream provenChainsKey)"
+        );
+        assert_ne!(
+            proofs_fingerprint(&[a]),
+            proofs_fingerprint(&[b.clone()]),
+            "a different chain set is a different key"
+        );
+        assert_ne!(
+            proofs_fingerprint(&[b.clone()]),
+            proofs_fingerprint(&[other_chain]),
+            "an extra certificate in the chain changes the key"
+        );
+        assert_eq!(proofs_fingerprint(&[]), "", "nothing proven → empty key");
     }
 }

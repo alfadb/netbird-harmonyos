@@ -763,6 +763,13 @@ pub trait ManagementFactory: Send + Sync + 'static {
     fn dial_address(&self) -> Option<SocketAddr> {
         None
     }
+    /// S3（证书姿态）: the peer's WireGuard public key BYTES (32), when the
+    /// factory knows the identity keys. Certificate proofs are signed over this
+    /// key; a factory that cannot name it (test stubs) yields `None`, which
+    /// disables proof collection exactly like a missing certificate store.
+    fn wg_pub_key_bytes(&self) -> Option<[u8; crate::certproof::WG_PUB_KEY_LEN]> {
+        None
+    }
 }
 
 /// Production factory: a fresh [`ManagementGrpcClient`] per call, TLS with
@@ -841,6 +848,10 @@ impl ManagementFactory for GrpcManagementFactory {
 
     fn dial_address(&self) -> Option<SocketAddr> {
         self.socket.as_ref().map(|(_source, addr)| *addr.lock_poison())
+    }
+
+    fn wg_pub_key_bytes(&self) -> Option<[u8; crate::certproof::WG_PUB_KEY_LEN]> {
+        Some(self.keys.public_key_bytes())
     }
 
     fn connect(
@@ -1317,6 +1328,60 @@ fn open_cert_proof_store(
     }
 }
 
+/// 证书姿态 S3：`SyncMeta` 上送的窄接缝。
+///
+/// 生产实现 [`GrpcCertProofSender`] 持一份**已登录**的 management 客户端克隆，
+/// 在 connector 的 tokio 运行时上发起独立 rpc——**不阻塞** Sync 路径，失败只记
+/// 一行分类日志（上游 `sendMetaWithProofs` 同样把失败留给 watcher，
+/// `engine_certposture.go:375-390` @v0.84.0）。单测注入计数桩，不需要网络。
+pub(crate) trait CertProofSender: Send + Sync {
+    /// Upload `proofs` via `SyncMeta`. MUST NOT block or fail the caller.
+    fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>);
+}
+
+/// 生产 `SyncMeta` 上送（登录成功后安装，见
+/// [`ConnectorShared::arm_cert_proof_sender`]）。日志只含**条数与算法名**：
+/// proof 里的 nonce / 证书链 / 签名绝不进 hilog（仓内红线
+/// `docs/evidence-schema.md:137`）。
+struct GrpcCertProofSender {
+    client: ManagementGrpcClient,
+    meta: PeerMeta,
+}
+
+impl CertProofSender for GrpcCertProofSender {
+    fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>) {
+        let wire = crate::grpc::build_peer_system_meta_with_proofs(&self.meta, proofs);
+        let count = wire.certificate_proofs.len();
+        let algs = cert_proof_algorithms(&wire.certificate_proofs);
+        let mut client = self.client.clone();
+        // Fire-and-forget on the connector runtime: the Sync stream (another
+        // rpc on the same channel) is never held up by the upload.
+        global_runtime().spawn(async move {
+            match client.sync_meta(wire).await {
+                Ok(()) => hilog::emit_evidence(&format!(
+                    "connector: cert-posture SyncMeta sent proofs={count} algs=[{algs}]"
+                )),
+                Err(err) => hilog::emit_evidence(&format!(
+                    "connector: cert-posture SyncMeta failed ({})",
+                    ErrorClass::from_management(&err).as_str()
+                )),
+            }
+        });
+    }
+}
+
+/// 去重后的 `sigAlg` 名列表——只用于**脱敏**日志（proof 内容不进日志）。
+fn cert_proof_algorithms(proofs: &[crate::grpc::proto::CertificateProof]) -> String {
+    let mut algs: Vec<&str> = Vec::new();
+    for proof in proofs {
+        let alg = proof.sig_alg.as_str();
+        if !algs.contains(&alg) {
+            algs.push(alg);
+        }
+    }
+    algs.join(",")
+}
+
 /// N12a HOST-ONLY interop tuning carried into the production orchestrator
 /// (`ConnectorHandle::spawn`; built from [`ConnectorConfig`] at the start
 /// seams). Every device config leaves both fields at their defaults
@@ -1609,6 +1674,50 @@ impl CertPostureState {
     }
 }
 
+/// 证书姿态 S3：为**当前 challenge generation** 算好的 proof 缓存。
+///
+/// 上游把「收集」（签名，可能卡在 token/keychain 上）与「同步路径挂载」分开：
+/// 收集只由 posture watcher 做，sync 路径只挂缓存
+/// （`engine_certposture.go:204-214`、`:261-285` @v0.84.0）。本仓的最小实现
+/// **只在 generation 变化时收集一次**（不搬上游 1 分钟轮询 + 5 分钟重试）：
+///
+/// - `for_generation` = 这份 proof 回答的 generation；同一个 generation 不再
+///   重算、也不再 `SyncMeta`（去重键 = `for_generation` + `chain_fingerprint`）。
+/// - `chain_fingerprint` = 已证明的**链集合**指纹（与顺序无关，不含 nonce /
+///   签名，`crate::certproof::proofs_fingerprint`，上游 `provenChainsKey`）。
+///   nonce 变化（generation 变化）仍会重签重发：每次签名不同，且 management
+///   只接受当前/邻窗 nonce。
+///
+/// `Debug` 只打印条数与 generation：proof 内的 nonce / 链 / 签名不进日志。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CertProofCache {
+    /// 当前 generation 的 proof（空 = 没有可证明的链）。
+    pub proofs: Vec<crate::grpc::proto::CertificateProof>,
+    /// 这份 proof 回答的 challenge generation（0 = 尚未计算）。
+    pub for_generation: u64,
+    /// 已证明链集合的指纹（去重键的后半；空串 = 空集）。
+    pub chain_fingerprint: String,
+}
+
+impl core::fmt::Debug for CertProofCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertProofCache")
+            .field("proofs", &self.proofs.len())
+            .field("for_generation", &self.for_generation)
+            .finish()
+    }
+}
+
+/// S3: the Sync session reads the cache at every `connect()`; the sync path
+/// itself never collects — the collection happens when a NEW challenge
+/// generation is observed (upstream `attachCertificateProofs`,
+/// `engine_certposture.go:204-214`).
+impl crate::sync::CertificateProofSource for ConnectorShared {
+    fn certificate_proofs(&self) -> Vec<crate::grpc::proto::CertificateProof> {
+        self.cert_proof_cache.lock_poison().proofs.clone()
+    }
+}
+
 /// The ONE effective-route entry for managed routes: reconcile the exit-node
 /// selection against this map, THEN filter with the selector's exit rule.
 ///
@@ -1715,6 +1824,18 @@ struct ConnectorShared {
     /// 只写一次，S3 只读。**不含材料可打印**：`CertProofStore` 的 `Debug`
     /// 只有条数与算法名。
     cert_proof_store: std::sync::OnceLock<Arc<crate::certproof::CertProofStore>>,
+    /// 证书姿态 S3：当前 challenge generation 的 proof 缓存（独立叶子锁；
+    /// sync 路径只读，收集只在 generation 变化时发生一次）。见
+    /// [`CertProofCache`]。
+    cert_proof_cache: Mutex<CertProofCache>,
+    /// 证书姿态 S3：proof 签在 peer 的 WG 公钥上（32B），spawn 时由
+    /// [`ManagementFactory::wg_pub_key_bytes`] 注入一次。`None` = 工厂不知道
+    /// 身份密钥（测试桩）⇒ 不签名，行为与「没有 store」相同。
+    cert_wg_pub_key: OnceLock<[u8; crate::certproof::WG_PUB_KEY_LEN]>,
+    /// 证书姿态 S3：`SyncMeta` 上送接缝，登录成功后安装一次（生产
+    /// [`GrpcCertProofSender`]；单测计数桩）。见
+    /// [`ConnectorShared::arm_cert_proof_sender`]。
+    cert_proof_sender: OnceLock<Arc<dyn CertProofSender>>,
     running: AtomicBool,
     /// N5c: per-peer ICE orchestrator (set once at spawn; unit tests that
     /// build `ConnectorShared::new` directly simply run without ICE).
@@ -2031,6 +2152,9 @@ impl ConnectorShared {
             }),
             cert_posture: Mutex::new(CertPostureState::default()),
             cert_proof_store: std::sync::OnceLock::new(),
+            cert_proof_cache: Mutex::new(CertProofCache::default()),
+            cert_wg_pub_key: OnceLock::new(),
+            cert_proof_sender: OnceLock::new(),
             running: AtomicBool::new(false),
             ice: std::sync::OnceLock::new(),
             ice_sockets: std::sync::OnceLock::new(),
@@ -2988,6 +3112,9 @@ impl ConnectorShared {
         let line = self.cert_posture.lock_poison().observe(challenge, now_ms);
         if let Some(line) = line {
             hilog::emit_evidence(&line);
+            // S3：新的 challenge generation 是最小刷新路径**唯一**的收集触发点
+            // —— 签一次、写缓存、上送一次 `SyncMeta`（不搬上游 1 分钟轮询）。
+            self.refresh_cert_proofs();
         }
     }
 
@@ -3014,6 +3141,84 @@ impl ConnectorShared {
     #[allow(dead_code)] // S3 接入点；S2 只有单测调用。
     fn cert_proof_store(&self) -> Option<Arc<crate::certproof::CertProofStore>> {
         self.cert_proof_store.get().cloned()
+    }
+
+    /// 证书姿态 S3：安装 `SyncMeta` 上送接缝（登录成功后调用一次；生产实现
+    /// [`GrpcCertProofSender`]）。重复安装被忽略（`OnceLock`）。
+    fn arm_cert_proof_sender(&self, client: ManagementGrpcClient, meta: PeerMeta) {
+        let _ = self
+            .cert_proof_sender
+            .set(Arc::new(GrpcCertProofSender { client, meta }));
+    }
+
+    /// 证书姿态 S3：为当前 challenge generation 收集一次 proof，写进缓存，并
+    /// 上送一次 `SyncMeta`。
+    ///
+    /// 只由 [`ConnectorShared::observe_cert_posture`] 在 generation **变化**时
+    /// 调用：同一 generation 不重算、不重发（上游 `needsCollection` /
+    /// `sameAsDelivered` 的最小等价，`engine_certposture.go:141-160`、`:105-113`
+    /// @v0.84.0）。没有 store / 不知道 peer WG 公钥 ⇒ 什么都不做，行为与 S3 前
+    /// 逐字节相同。
+    fn refresh_cert_proofs(&self) {
+        let Some(store) = self.cert_proof_store() else { return; };
+        let Some(wg_pub_key) = self.cert_wg_pub_key.get() else { return; };
+        let posture = self.cert_posture();
+        if posture.generation == 0 {
+            return;
+        }
+        let mut cache = self.cert_proof_cache.lock_poison();
+        if cache.for_generation == posture.generation {
+            return; // same generation: neither recompute nor re-send
+        }
+        cache.proofs = self.collect_cert_proofs(&posture, store.as_ref(), wg_pub_key);
+        cache.for_generation = posture.generation;
+        cache.chain_fingerprint = crate::certproof::proofs_fingerprint(&cache.proofs);
+        // 只记条数 / 算法名 / generation —— nonce、链、签名绝不进 hilog。
+        hilog::emit_evidence(&format!(
+            "connector: cert-posture proofs={} algs=[{}] gen={} (contents redacted)",
+            cache.proofs.len(),
+            cert_proof_algorithms(&cache.proofs),
+            cache.for_generation,
+        ));
+        // 去重键 = generation + 链指纹：能到这里就说明 generation 变了（新
+        // nonce / CA 集合），proof 会重签，必须重新上送。链指纹记录下来，供
+        // 「链没变、nonce 也没变」的重复收集在更宽的触发条件下直接跳过。
+        if let Some(sender) = self.cert_proof_sender.get() {
+            sender.send(cache.proofs.clone());
+        }
+    }
+
+    /// 证书姿态 S3：对 current challenge 算 proof；失败/为空时退回 previous
+    /// （前一窗的 nonce 仍被 management 接受，`challenge.go:137-140` @v0.84.0）。
+    fn collect_cert_proofs(
+        &self,
+        posture: &CertPostureState,
+        store: &crate::certproof::CertProofStore,
+        wg_pub_key: &[u8; crate::certproof::WG_PUB_KEY_LEN],
+    ) -> Vec<crate::grpc::proto::CertificateProof> {
+        let attempt = |nonce: &Option<Vec<u8>>, ca: &[String]| {
+            let Some(nonce) = nonce.as_ref() else { return Vec::new(); };
+            let challenge = crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.clone(),
+                ca_certificates: ca.to_vec(),
+            };
+            match store.proofs(&challenge, wg_pub_key) {
+                Ok(proofs) => proofs,
+                Err(err) => {
+                    // 拒绝原因只含长度 / CA 解析，绝不含 nonce 或证书字节。
+                    hilog::emit(&format!("connector: cert-posture proof refused ({err})"));
+                    Vec::new()
+                }
+            }
+        };
+        let current = attempt(&posture.challenge, &posture.ca_certificates);
+        if !current.is_empty() {
+            return current;
+        }
+        attempt(
+            &posture.previous_challenge,
+            &posture.previous_ca_certificates,
+        )
     }
 
     /// R2: start the relay client from the LOGIN response's `netbird_config`
@@ -6793,6 +6998,11 @@ impl ConnectorHandle {
         if let Some(store) = open_cert_proof_store(cert_store_dir.as_deref()) {
             let _ = shared.cert_proof_store.set(store);
         }
+        // 证书姿态 S3：proof 签在 peer 的 WG 公钥上（32B）。工厂知道身份密钥；
+        // 测试桩不知道 ⇒ 不签名，行为与「没有 store」相同。
+        if let Some(wg_pub_key) = factory.wg_pub_key_bytes() {
+            let _ = shared.cert_wg_pub_key.set(wg_pub_key);
+        }
         // N13-D2: with the opt-in, the carrier orchestrator needs the WG
         // seam + the runtime (used from the sync path when the first relay
         // client starts). Without the opt-in nothing is stored.
@@ -7726,6 +7936,9 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
                 // 证书姿态 S1: the login reply carries the same challenge as
                 // the first Sync (server.go:795 @v0.84.0). Store it before the
                 // Sync session starts, so a login challenge is never lost.
+                // S3: arm the SyncMeta upload seam FIRST — a login-borne
+                // challenge generation change must upload its proofs right away.
+                shared.arm_cert_proof_sender(client.clone(), meta.clone());
                 shared.observe_login_cert_posture(&outcome, unix_now_ms());
                 // R2: the login reply carries the relay server set
                 // (LoginResponse.netbird_config.relay) — start the relay
@@ -7801,8 +8014,11 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
     };
 
     // ---- phase 2: the Sync session (reconnects internally) ----
-    let mut session =
-        SyncSession::new(client, meta).with_policy(sync_backoff, sync_rng, sync_clock);
+    // S3: every (re)connect reads the certificate-proof cache for its first
+    // frame (upstream attachCertificateProofs; empty = byte-identical to S3-).
+    let mut session = SyncSession::new(client, meta)
+        .with_certificate_proofs(shared.clone())
+        .with_policy(sync_backoff, sync_rng, sync_clock);
     let result = session
         .run_events(|event| match event {
             SyncLoopEvent::Opened => {
@@ -13918,6 +14134,172 @@ mod tests {
         assert!(open_cert_proof_store(Some(file.to_str().expect("utf8 path"))).is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // 证书姿态 S3: a challenge generation change → compute proofs into the
+    // cache → ONE `SyncMeta` upload; the same generation never recomputes or
+    // re-sends; a new nonce recomputes and re-sends; no store → nothing at all.
+    // Upstream reference: `attachCertificateProofs` / `sendMetaWithProofs` /
+    // `cachedProofs` (`engine_certposture.go:135-160,204-214,261-285,309-347`
+    // @v0.84.0). Collection runs only on a generation change here — the
+    // minimal refresh path, NOT upstream's 1-minute watcher.
+    // -----------------------------------------------------------------------
+
+    /// S3 upload seam stub: records every `SyncMeta` proof vector (no network,
+    /// no logging) so a unit test can count sends.
+    struct RecordingCertSender {
+        sends: Mutex<Vec<Vec<crate::grpc::proto::CertificateProof>>>,
+    }
+
+    impl RecordingCertSender {
+        fn new() -> Arc<Self> {
+            Arc::new(RecordingCertSender { sends: Mutex::new(Vec::new()) })
+        }
+
+        fn sends(&self) -> Vec<Vec<crate::grpc::proto::CertificateProof>> {
+            self.sends.lock().expect("recording sender lock").clone()
+        }
+    }
+
+    impl CertProofSender for RecordingCertSender {
+        fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>) {
+            self.sends.lock().expect("recording sender lock").push(proofs);
+        }
+    }
+
+    /// An Ed25519 `root → intermediate → leaf` chain written in the upstream
+    /// store layout; returns the OPENED store plus the ROOT PEM a challenge
+    /// must carry to select that chain. The store reads every candidate into
+    /// memory on open, so the fixture directory can go away immediately.
+    fn cert_proof_fixture(tag: &str) -> (Arc<crate::certproof::CertProofStore>, String) {
+        let dir = crate::certproof::test_support::TempDir::new(tag);
+        let (leaf, intermediate, root, key) =
+            crate::certproof::test_support::make_chain(&rcgen::PKCS_ED25519);
+        crate::certproof::test_support::write_chain(
+            dir.path(),
+            "device.pem",
+            &[&leaf, &intermediate, &root],
+            &key,
+        );
+        let store = Arc::new(
+            crate::certproof::CertProofStore::open(dir.path()).expect("open fixture store"),
+        );
+        (store, crate::certproof::test_support::cert_pem(&root))
+    }
+
+    fn proof_challenge(nonce: &[u8], ca_pem: &str) -> crate::grpc::proto::CertificateChallenge {
+        crate::grpc::proto::CertificateChallenge {
+            nonce: nonce.to_vec(),
+            ca_certificates: vec![ca_pem.to_string()],
+        }
+    }
+
+    fn apply_cert_challenge(
+        shared: &ConnectorShared,
+        challenge: crate::grpc::proto::CertificateChallenge,
+    ) {
+        let update = SyncUpdate {
+            session_deadline_unix: None,
+            netbird_config: None,
+            network_map: None,
+            certificate_challenge: Some(challenge),
+        };
+        shared.apply_update(&NoopCertWg, &NoopHost, &update);
+    }
+
+    /// A shared wired the S3 way: real fixture store, a peer WG public key and
+    /// a recording upload seam.
+    fn cert_proof_shared() -> (ConnectorShared, Arc<RecordingCertSender>, String) {
+        let shared = ConnectorShared::new(false, None);
+        let (store, ca_pem) = cert_proof_fixture("s3-proofs");
+        assert!(shared.cert_proof_store.set(store).is_ok());
+        let _ = shared
+            .cert_wg_pub_key
+            .set([0x42u8; crate::certproof::WG_PUB_KEY_LEN]);
+        let sender = RecordingCertSender::new();
+        let _ = shared.cert_proof_sender.set(sender.clone());
+        (shared, sender, ca_pem)
+    }
+
+    #[test]
+    fn cert_posture_proofs_refresh_per_generation_and_resend_on_new_nonce() {
+        let (shared, sender, ca_pem) = cert_proof_shared();
+        let first_nonce = vec![0x11u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 1, "the cache answers the current generation");
+        assert_eq!(cache.proofs.len(), 1, "the fixture chain matches the challenge CA");
+        assert_eq!(cache.proofs[0].nonce, first_nonce);
+        assert_eq!(cache.proofs[0].sig_alg, crate::certproof::SIG_ALG_ED25519);
+        assert!(!cache.proofs[0].chain.is_empty(), "leaf-first DER chain is kept");
+        let first_fingerprint = cache.chain_fingerprint.clone();
+        assert!(!first_fingerprint.is_empty());
+
+        let first_sends = sender.sends();
+        assert_eq!(first_sends.len(), 1, "one SyncMeta for the new generation");
+        assert_eq!(first_sends[0].len(), 1);
+        assert_eq!(first_sends[0][0].nonce, first_nonce);
+
+        // Same generation (the same nonce re-announced): no recompute, no send.
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+        assert_eq!(shared.cert_posture().generation, 1);
+        assert_eq!(sender.sends().len(), 1, "same generation must not re-send");
+
+        // New nonce: recompute (the proof signs the nonce ⇒ a new signature)
+        // and re-send, while the proven CHAIN SET is unchanged.
+        let second_nonce = vec![0x22u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&second_nonce, &ca_pem));
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 2);
+        assert_eq!(cache.proofs[0].nonce, second_nonce);
+        assert_ne!(
+            cache.proofs[0].signature, first_sends[0][0].signature,
+            "a new nonce means a new signature"
+        );
+        assert_eq!(
+            cache.chain_fingerprint, first_fingerprint,
+            "the proven chain set did not change (dedupe key = generation + fingerprint)"
+        );
+        let sends = sender.sends();
+        assert_eq!(sends.len(), 2, "a new generation re-sends");
+        assert_eq!(sends[1][0].nonce, second_nonce);
+    }
+
+    #[test]
+    fn cert_posture_without_store_computes_and_sends_nothing() {
+        let shared = ConnectorShared::new(false, None);
+        let sender = RecordingCertSender::new();
+        let _ = shared.cert_proof_sender.set(sender.clone());
+        apply_cert_challenge(&shared, proof_challenge(&[0x33u8; 40], "CA"));
+
+        assert_eq!(shared.cert_posture().generation, 1, "S1 still stores the challenge");
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert!(cache.proofs.is_empty());
+        assert_eq!(cache.for_generation, 0, "no store → nothing was computed");
+        assert!(sender.sends().is_empty(), "no store → no SyncMeta");
+    }
+
+    #[test]
+    fn cert_posture_falls_back_to_the_previous_challenge() {
+        let (shared, sender, ca_pem) = cert_proof_shared();
+        let first_nonce = vec![0x44u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+
+        // A new window whose CA the store cannot chain to: the current
+        // challenge proves nothing, so the PREVIOUS window's nonce is used
+        // (management still accepts it — challenge.go:137-140 @v0.84.0).
+        let (_foreign_store, foreign_ca) = cert_proof_fixture("s3-foreign");
+        apply_cert_challenge(&shared, proof_challenge(&[0x55u8; 40], &foreign_ca));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 2);
+        assert_eq!(cache.proofs.len(), 1, "the previous challenge still proves the chain");
+        assert_eq!(cache.proofs[0].nonce, first_nonce, "signed for the previous window");
+        let sends = sender.sends();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1][0].nonce, first_nonce);
     }
 
     fn native_dns_frame(ip: &str, id: u16, name: &str) -> Vec<u8> {

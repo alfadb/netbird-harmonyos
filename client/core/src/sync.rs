@@ -77,6 +77,7 @@ use crate::grpc::{
 use crate::management::ManagementError;
 use crate::network_map::{NetbirdServers, NetworkMap};
 use prost::Message as _;
+use std::sync::Arc;
 use tonic::Streaming;
 
 /// Component-based wire-format version tag
@@ -186,6 +187,19 @@ struct ActiveStream {
     frames: Streaming<proto::EncryptedMessage>,
 }
 
+/// S3（证书姿态）: the read side of the certificate-proof cache.
+///
+/// Upstream's sync path never collects proofs — it attaches the ones the
+/// posture watcher last cached (`attachCertificateProofs`,
+/// `client/internal/engine_certposture.go:204-214` @v0.84.0) and re-reads them
+/// on every (re)connect. The connector implements this over its
+/// `CertProofCache` (one leaf lock); tests use a fixed vector.
+pub trait CertificateProofSource: Send + Sync {
+    /// The proofs to attach to the next Sync first frame (`SyncMeta` uses the
+    /// same cache). Empty = no cache / no challenge / no store.
+    fn certificate_proofs(&self) -> Vec<proto::CertificateProof>;
+}
+
 /// Long-lived management `Sync` session with upstream-shaped reconnect.
 ///
 /// Drive it with [`SyncSession::run`] (loop + callback, owns reconnection),
@@ -194,6 +208,9 @@ struct ActiveStream {
 pub struct SyncSession {
     client: ManagementGrpcClient,
     meta: PeerMeta,
+    /// S3: the certificate-proof cache read at every `connect()`; `None` keeps
+    /// the first frame proof-free (byte-identical to pre-S3).
+    certificate_proofs: Option<Arc<dyn CertificateProofSource>>,
     /// Client identity keys (cloned out of the client at construction) used
     /// to open pushed frames — the same key pair that sealed the requests.
     envelope_keys: EnvelopeKeyPair,
@@ -223,6 +240,7 @@ impl SyncSession {
         SyncSession {
             client,
             meta,
+            certificate_proofs: None,
             envelope_keys,
             active: None,
             backoff: ExponentialBackoff::upstream_stream_default(),
@@ -232,6 +250,19 @@ impl SyncSession {
             observed_delays: std::sync::Mutex::new(Vec::new()),
             last_stream_error: None,
         }
+    }
+
+    /// S3: attach the certificate-posture proof cache read at every
+    /// `connect()` — the first frame of the initial stream AND of each
+    /// reconnect (upstream `attachCertificateProofs` on the sync info callback,
+    /// `engine.go:1352-1375`, `:1577`). Without it the first frame carries no
+    /// proofs, exactly as before S3.
+    pub fn with_certificate_proofs(
+        mut self,
+        source: Arc<dyn CertificateProofSource>,
+    ) -> Self {
+        self.certificate_proofs = Some(source);
+        self
     }
 
     /// Test/owner overrides: exact backoff policy, deterministic RNG and
@@ -273,7 +304,15 @@ impl SyncSession {
     /// reset (grpc.go:457, retry.go:22).
     pub async fn connect(&mut self) -> Result<(), ManagementError> {
         let server_key = self.client.get_server_key().await?;
-        let frames = self.client.open_sync_stream(&self.meta, &server_key).await?;
+        let certificate_proofs = self
+            .certificate_proofs
+            .as_ref()
+            .map(|source| source.certificate_proofs())
+            .unwrap_or_default();
+        let frames = self
+            .client
+            .open_sync_stream(&self.meta, &certificate_proofs, &server_key)
+            .await?;
         self.active = Some(ActiveStream { server_key, frames });
         self.last_stream_error = None;
         self.backoff.reset(self.clock.as_ref());
