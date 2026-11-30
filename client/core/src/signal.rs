@@ -73,6 +73,18 @@
 //!   probe does not return within 10s (constants L29-41, watchdog
 //!   L522-553). Transport keepalive: `dialer.go:53-56` (Time 30s / Timeout
 //!   10s).
+//! - **Registration-time probe (PR #8380, v0.83.0)**: an L7 proxy such as
+//!   AWS ALB withholds gRPC response headers until the FIRST message on the
+//!   stream, so the `x-wiretrustee-peer-registered` confirm header never
+//!   reaches a passive [`SignalClient::register`] wait. While the header is
+//!   awaited the client sends a self-addressed HEARTBEAT every
+//!   [`REGISTRATION_PROBE_INTERVAL`] (3 s) through the unary `Send` — the
+//!   same probe shape as the receive watchdog — and the server forwards it
+//!   back onto the stream, which releases the header
+//!   (`shared/signal/client/grpc.go:36-50` constants, `:394-437`
+//!   probeUntilRegistered/awaitRegistration, `:682-689` sendReceiveProbe
+//!   @v0.84.0). The probe is cancelled on EVERY exit (Ok / Err / Timeout),
+//!   so a registered stream never carries probe traffic.
 //! - **Receive watchdog (implemented, P8)**: the registered receive loop
 //!   measures silence from the newest received frame and sends ONE
 //!   self-addressed HEARTBEAT through [`SignalClient::send_heartbeat`] after
@@ -226,6 +238,23 @@ pub const HEADER_REGISTERED: &str = "x-wiretrustee-peer-registered";
 /// `netBirdVersion` stamped into outgoing `Body`s (upstream
 /// `version.NetbirdVersion()`, client.go:79).
 pub const SIGNAL_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------------------------------------------------------------------
+// registration-time probe (upstream PR #8380, v0.83.0)
+// ---------------------------------------------------------------------------
+
+/// How often [`SignalClient::register`] sends a self-addressed HEARTBEAT while
+/// it waits for the `x-wiretrustee-peer-registered` confirm header (upstream
+/// `defaultRegistrationProbeInterval`, grpc.go:44-51).
+///
+/// L7 proxies such as AWS ALB withhold gRPC response headers until the first
+/// message on the stream, so the confirm header alone never arrives; the
+/// server forwards the heartbeat back onto our stream and the proxy treats it
+/// as that first message. The probe is repeated because one that reaches the
+/// server before the stream is registered is dropped there, and it is spaced
+/// so the production 10 s registration wait
+/// ([`crate::connector::DEFAULT_REQUEST_TIMEOUT`]) sends at most three.
+pub const REGISTRATION_PROBE_INTERVAL: core::time::Duration = core::time::Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // receive watchdog (P8; preregistration v4.1 §4 A-column `S` row)
@@ -516,6 +545,14 @@ impl SignalClient {
     /// for the server→client half while making stream-side sends
     /// structurally impossible (the N10b silent-black-hole path is gone by
     /// construction, not by discipline).
+    ///
+    /// While the confirm header is awaited a self-addressed HEARTBEAT is sent
+    /// every [`REGISTRATION_PROBE_INTERVAL`] (upstream
+    /// `probeUntilRegistered`, grpc.go:394-437 @v0.84.0) so an L7 proxy that
+    /// withholds gRPC response headers until the first message releases them
+    /// (PR #8380). A probe that reaches the server before the stream is
+    /// registered is dropped there — upstream's expected behavior, not an
+    /// error.
     pub async fn register(&mut self) -> Result<RegisteredStream, ManagementError> {
         let mut request = tonic::Request::new(PendingStream);
         let id = self.keys.public_key_base64();
@@ -542,8 +579,38 @@ impl SignalClient {
         // `Timeout` is deliberately non-Auth, so `run_events` sends the
         // session down Broken → backoff → re-register (see the error
         // classification in `run_events_with_outbox_ref`).
-        let response = tokio::time::timeout(self.request_timeout, self.stub.connect_stream(request))
-            .await
+        //
+        // While the header is awaited, probe the stream with a self-addressed
+        // HEARTBEAT every `REGISTRATION_PROBE_INTERVAL` (upstream
+        // `probeUntilRegistered`, grpc.go:394-437 @v0.84.0): an L7 proxy that
+        // holds gRPC response headers until the first message (AWS ALB,
+        // PR #8380) releases them as soon as the server forwards our probe
+        // back onto the stream. The probe uses a CLONED client, so no `&mut
+        // self` borrow is shared with the pending `connect_stream`; both
+        // futures ride the same pooled channel. `select!` DROPS the probe
+        // future on every exit (Ok / Err / Timeout) — nothing to abort, no
+        // probe frame after registration, no task to leak.
+        let mut probe_client = self.clone();
+        let probe = async move {
+            let mut ticker = tokio::time::interval(REGISTRATION_PROBE_INTERVAL);
+            // the first tick is immediate: skip it so the first probe is one
+            // full interval into the wait (upstream `time.NewTicker` spacing)
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                // A failed probe is expected before the stream is registered
+                // (the server drops it) and must not abort the wait.
+                let _ = probe_client.send_heartbeat().await;
+            }
+        };
+        let response = tokio::select! {
+            response = tokio::time::timeout(
+                self.request_timeout,
+                self.stub.connect_stream(request),
+            ) => response,
+            _ = probe => unreachable!("the registration probe never completes"),
+        };
+        let response = response
             .map_err(|_| ManagementError::Timeout)?
             .map_err(map_grpc_status)?;
         let registered = response.metadata().get(HEADER_REGISTERED).ok_or_else(|| {

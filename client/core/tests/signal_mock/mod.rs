@@ -314,6 +314,16 @@ pub struct SignalMock {
     /// (registration-timeout test; upstream PR #8175). Consumed by that
     /// first stream: later streams register normally.
     pub hang_first_registration: Arc<AtomicBool>,
+    /// Knob: withhold the `x-wiretrustee-peer-registered` header until the
+    /// first SELF-ADDRESSED HEARTBEAT reaches the unary `Send` RPC — the
+    /// AWS-ALB shape upstream PR #8380 fixes: an L7 proxy holds gRPC
+    /// response headers until the first message, so a passive registration
+    /// wait never sees the confirm header. The stream is already in the
+    /// registry while it waits, so the probe IS forwarded onto it.
+    pub hold_headers_until_probe: Arc<AtomicBool>,
+    /// Gate for [`Self::hold_headers_until_probe`]: completed by the first
+    /// self-addressed probe seen on the unary `Send` RPC.
+    probe_gate: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// Knob: flip a byte in every forwarded `body` (envelope authentication
     /// must fail client-side WITHOUT killing the stream).
     pub corrupt_forwarded_bodies: Arc<AtomicBool>,
@@ -352,6 +362,8 @@ impl Default for SignalMock {
             fail_registration_unavailable: Arc::new(AtomicBool::new(false)),
             omit_registered_header: Arc::new(AtomicBool::new(false)),
             hang_first_registration: Arc::new(AtomicBool::new(false)),
+            hold_headers_until_probe: Arc::new(AtomicBool::new(false)),
+            probe_gate: Arc::new(Mutex::new(None)),
             corrupt_forwarded_bodies: Arc::new(AtomicBool::new(false)),
             drop_self_heartbeat: Arc::new(AtomicBool::new(false)),
             stream_frames_seen: Arc::new(AtomicU64::new(0)),
@@ -447,6 +459,11 @@ impl SignalExchange for SignalMock {
         self.unary_sends.fetch_add(1, Ordering::AcqRel);
         if env.remote_key == env.key {
             self.self_addressed.fetch_add(1, Ordering::AcqRel);
+            // The first self-addressed probe releases a header withheld by
+            // the ALB model (`hold_headers_until_probe`).
+            if let Some(gate) = self.probe_gate.lock().expect("probe gate").take() {
+                let _ = gate.send(());
+            }
         }
         self.record_if_sink(&env);
         self.forward(&env);
@@ -487,8 +504,26 @@ impl SignalExchange for SignalMock {
         }
         self.seen_ids.lock().expect("seen_ids").push(id.clone());
 
+        // ALB shape (upstream PR #8380): the stream IS registered, but no
+        // response header is released until the first message arrives. The
+        // registration probe rides the unary `Send` RPC, so `send()` above
+        // completes the gate and the header follows. The gate is installed
+        // before the peer is registered and before the wait, so the first
+        // probe can never be missed; the peer is then in the registry, so
+        // the probe is also really forwarded onto its stream.
+        let mut held = None;
+        if self.hold_headers_until_probe.load(Ordering::SeqCst) {
+            let (gate, released) = tokio::sync::oneshot::channel();
+            *self.probe_gate.lock().expect("probe gate") = Some(gate);
+            held = Some(released);
+        }
+
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<EncryptedMessage, Status>>(64);
         self.registry.lock().expect("registry").insert(id.clone(), tx);
+
+        if let Some(released) = held {
+            let _ = released.await;
+        }
 
         // v0.78.1 ConnectStream shape (signal.go:106-132): the request body
         // is NEVER forwarded from — drained only to (a) COUNT stray frames
