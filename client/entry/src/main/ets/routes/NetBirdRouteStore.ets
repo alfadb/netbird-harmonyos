@@ -123,6 +123,12 @@ async function writeAtomicText(filesDir: string, basename: string, text: string)
   const tempPath: string = pathFor(filesDir, basename + TEMP_SUFFIX);
   const bytes: Uint8Array = encodeUtf8(text);
   let file: fs.File | null = null;
+  // 2026-11-30: set only after the rename really committed. A successful rename
+  // already consumed the temp path, so the finally block must NOT unlink it —
+  // that ENOENT is logged by the platform fs layer (file_api ... ret -2) before
+  // the catch can swallow it. The 5 s route-catalog publication made it one
+  // noise line per tick on the device.
+  let renamed: boolean = false;
   try {
     file = await fs.open(tempPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     const written: number = await fs.write(file.fd, toArrayBuffer(bytes));
@@ -133,6 +139,7 @@ async function writeAtomicText(filesDir: string, basename: string, text: string)
     await fs.close(file);
     file = null;
     await fs.rename(tempPath, path);
+    renamed = true;
   } catch (error) {
     if (error instanceof RoutePreferencesError) {
       throw error;
@@ -146,10 +153,13 @@ async function writeAtomicText(filesDir: string, basename: string, text: string)
         // Preserve the write failure; never expose SDK paths or messages.
       }
     }
-    try {
-      await fs.unlink(tempPath);
-    } catch (ignored) {
-      // A successful rename already consumed the temporary path.
+    if (!renamed) {
+      try {
+        await fs.unlink(tempPath);
+      } catch (ignored) {
+        // The temp path may never have existed (open failed); the write failure
+        // itself is already reported through the catch above.
+      }
     }
   }
 }

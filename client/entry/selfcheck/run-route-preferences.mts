@@ -79,14 +79,32 @@ const CORP = 'corp';
 const EXIT = 'exit-node';
 const KNOWN: string[] = [HOST, CORP, EXIT];
 
+// 2026-11-30 (file_api unlink noise): the wrappers are the observation points
+// for the atomic writer's committed/rolled-back paths — every unlink the store
+// requests is recorded, and a rename can be made to fail on demand.
+const unlinks: string[] = [];
 const state: {
   nodeFs: { open: typeof open; rename: typeof rename; unlink: typeof unlink };
   readError: { code: number } | null;
   writeError: Error | null;
+  renameError: Error | null;
 } = {
-  nodeFs: { open, rename, unlink },
+  nodeFs: {
+    open,
+    rename: async (from: string, to: string): Promise<void> => {
+      if (state.renameError !== null) {
+        throw state.renameError;
+      }
+      return rename(from, to);
+    },
+    unlink: async (path: string): Promise<void> => {
+      unlinks.push(path);
+      return unlink(path);
+    }
+  },
   readError: null,
-  writeError: null
+  writeError: null,
+  renameError: null
 };
 (globalThis as unknown as { __NB_ROUTE_TEST: typeof state }).__NB_ROUTE_TEST = state;
 
@@ -689,6 +707,23 @@ try {
       { available: true, serial: 1, selection: prefs.routeSelectionDefault(),
         networks: [entry('dup', [], 1, true, false), entry('dup', [], 1, true, false)] },
       'req-3', 1900000000000)) === 'malformed' &&
+    (await readFile(catalogPath)).equals(savedCatalogBytes));
+
+  // The atomic writer must not unlink the temp path a committed rename already
+  // consumed: the platform fs layer logs that ENOENT (file_api ... ret -2)
+  // before the JS catch can swallow it, one line per 5 s catalog publication.
+  const catalogTemp = catalogPath + '.tmp';
+  unlinks.length = 0;
+  await store.writeRouteCatalog(filesDir, MGMT, catalogFixture(), 'req-1', 1700000000000);
+  check('a committed catalog write does not unlink the temp path after the rename',
+    unlinks.length === 0 && !(await exists(catalogTemp)));
+  state.renameError = new Error('RENAME_RAW_SENTINEL');
+  check('a failed rename is unavailable',
+    await reasonOfAsync(() => store.writeRouteCatalog(filesDir, MGMT, catalogFixture(),
+      'req-4', 2000000000000)) === 'unavailable');
+  state.renameError = null;
+  check('a failed rename still cleans the temp path and keeps the old catalog',
+    unlinks.indexOf(catalogTemp) >= 0 && !(await exists(catalogTemp)) &&
     (await readFile(catalogPath)).equals(savedCatalogBytes));
 
   // ---- document shape / secret hygiene ------------------------------------

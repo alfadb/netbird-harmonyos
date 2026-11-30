@@ -87,6 +87,10 @@ const countedOpen: typeof open = async (path, flags) => {
   return open(path, flags);
 };
 
+// 2026-11-30 (file_api unlink noise): the wrappers are the observation points
+// for the atomic writer's committed/rolled-back paths — every unlink the store
+// requests is recorded, and a rename can be made to fail on demand.
+const unlinks: string[] = [];
 const state: {
   nodeFs: {
     open: typeof open; rename: typeof rename; unlink: typeof unlink;
@@ -94,10 +98,25 @@ const state: {
   };
   readError: { code: number } | null;
   writeError: Error | null;
+  renameError: Error | null;
 } = {
-  nodeFs: { open: countedOpen, rename, unlink, statSync },
+  nodeFs: {
+    open: countedOpen,
+    rename: async (from: string, to: string): Promise<void> => {
+      if (state.renameError !== null) {
+        throw state.renameError;
+      }
+      return rename(from, to);
+    },
+    unlink: async (path: string): Promise<void> => {
+      unlinks.push(path);
+      return unlink(path);
+    },
+    statSync
+  },
   readError: null,
-  writeError: null
+  writeError: null,
+  renameError: null
 };
 (globalThis as unknown as { __NB_ROUTE_REQUEST_TEST: typeof state }).__NB_ROUTE_REQUEST_TEST = state;
 
@@ -515,6 +534,22 @@ try {
     (await readFile(requestPath)).equals(savedRequestBytes) &&
     (await readFile(resultPath)).equals(savedResultBytes) &&
     !(await exists(requestTemp)) && !(await exists(resultTemp)));
+
+  // The atomic writer must not unlink the temp path a committed rename already
+  // consumed: the platform fs layer logs that ENOENT (file_api ... ret -2)
+  // before the JS catch can swallow it.
+  unlinks.length = 0;
+  await store.writeRouteApplyResult(filesDir, resultFixture());
+  check('a committed write does not unlink the temp path after the rename',
+    unlinks.length === 0 && !(await exists(resultTemp)));
+  state.renameError = new Error('RENAME_RAW_SENTINEL');
+  check('a failed rename is unavailable',
+    await reasonOfAsync(() => store.writeRouteApplyRequest(filesDir,
+      requestFixture('ui-rename-fail', MGMT, 1712345619999))) === 'unavailable');
+  state.renameError = null;
+  check('a failed rename still cleans the temp path and keeps the old request',
+    unlinks.indexOf(requestTemp) >= 0 && !(await exists(requestTemp)) &&
+    (await readFile(requestPath)).equals(savedRequestBytes));
 
   // ---- own files only / untouched neighbours ------------------------------
   check('the pre-existing preference document is byte-untouched',

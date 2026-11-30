@@ -133,6 +133,7 @@ tmux new-session -d -s harmonyos-emulator-run "$HOME/harmonyos/bin/emulator-star
 ```
 
 `env.sh` 由 `.zshrc` 在新 zsh 中自动加载，只注入 HarmonyOS CLI、SDK、HDC 和 Emulator 路径；zsh 默认继续使用系统 Node.js（实测 v24.20.0）。bash 或其他非 zsh shell 可手动 `source`，同样不会替换其 Node.js。`$HOME/rust/env.sh` 亦由 `.zshrc` 条件加载（手动 `source` 亦可，可重复执行），只设置 `RUSTUP_HOME`/`CARGO_HOME` 并前置 `$CARGO_HOME/bin`，不设置 `CC`/`AR`、不影响默认 Node.js。`bin/hvigorw`/`bin/ohpm` wrapper 调用时局部使用 26.0.0.821 随包 Node.js 24.14.1。环境脚本不下载或启动 Emulator。`tmux` 命令通过启动脚本恢复后台实例，连接和停止脚本分别处理 HDC 连接与实例退出，默认实例名为 `netbird_api24_phone`、HDC 端口为 10000；当前没有实例，启动 helper 在实例 `.ini` 重建前会失败，属预期。
+`env.sh` 里的 `DEVECO_SDK_HOME` 是 `<CLT>/sdk`，但仓库入口把它当作 Command Line Tools 根目录：`client/build.sh` 拼 `<DEVECO_SDK_HOME>/bin/hvigorw` 和 `<DEVECO_SDK_HOME>/sdk/default/...`，`client/entry/selfcheck/run-harmony-layout.mts` 也拼 `<DEVECO_SDK_HOME>/sdk/default/...`。因此运行这些入口时须把变量显式覆盖为不含 `/sdk` 的 `command-line-tools/current`（例：`DEVECO_SDK_HOME=/home/worker/harmonyos/command-line-tools/current bash client/build.sh`）；沿用 `.../current/sdk` 时 SDK 路径会拼出 `.../sdk/sdk/`，`build.sh` 则更早一步就在 `.../sdk/bin/hvigorw` 处失败。
 `harmonyos-check.sh` 按绝对路径检查 26.0.0.821 版本目录、两个软链接、KVM、可执行文件、动态库和 HDC/Node 版本（预期 3.2.0f / v24.14.1），不下载工具、不安装系统包，也不自动启动 Emulator；仓库侧只读复核入口为 `scripts/check-toolchain.sh`（固定绝对路径与版本判据），判据登记见[工具链基线](toolchain-baseline.md)。
 
 历轮验收（2026-07-16 首轮、2026-08 复测轮）结束后均已通过停止脚本正常停止实例；实例本体后来随双链退役移除，镜像保留至今，日志按轮次归档在 `docs/evidence/` 所引用的 HOME 路径。这些句子只记录历史操作结果，不表示实例会长期保持某一状态。

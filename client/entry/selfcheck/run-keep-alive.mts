@@ -627,11 +627,30 @@ try {
 const filesDir = join(FIXTURES, 'files');
 const documentPath = join(filesDir, 'netbird-keepalive.json');
 const tempPath = join(filesDir, 'netbird-keepalive.json.tmp');
+// 2026-11-30 (file_api unlink noise): observation points for the atomic
+// writer's committed/rolled-back paths.
+const unlinks: string[] = [];
+const renameState: { error: Error | null } = { error: null };
 let store: Record<string, unknown> | null = null;
 try {
   mkdirSync(filesDir, { recursive: true });
   writeFileSync(join(FIXTURES, 'NetBirdKeepAliveStore.ts'), STORE_TEXT);
-  globals['__NB_KA'] = { nodeFs: nodeFs, paths: [], shortWrite: false, writeError: null };
+  globals['__NB_KA'] = {
+    nodeFs: {
+      open: nodeFs.open,
+      rename: async (from: string, to: string): Promise<void> => {
+        if (renameState.error !== null) {
+          throw renameState.error;
+        }
+        return nodeFs.rename(from, to);
+      },
+      unlink: async (path: string): Promise<void> => {
+        unlinks.push(path);
+        return nodeFs.unlink(path);
+      }
+    },
+    paths: [], shortWrite: false, writeError: null
+  };
   store = await import(pathToFileURL(join(FIXTURES, 'NetBirdKeepAliveStore.ts')).href) as
     Record<string, unknown>;
 } catch (error) {
@@ -673,6 +692,21 @@ if (store !== null) {
     readFileSync(documentPath, 'utf8') === '{"v":1,"enabled":false}',
     readFileSync(documentPath, 'utf8'));
   check('the atomic write leaves no temp sibling behind', !existsSync(tempPath));
+
+  // A committed rename already consumed the temp path; unlinking it afterwards
+  // is an ENOENT the platform fs layer logs (file_api ... ret -2) even though
+  // the store's catch swallows it.
+  unlinks.length = 0;
+  check('a committed write does not unlink the temp path after the rename',
+    (await save(filesDir, false)) === true && unlinks.length === 0,
+    JSON.stringify(unlinks));
+  renameState.error = new Error('RENAME_RAW_SENTINEL');
+  check('a failed rename is refused and still cleans the temp path',
+    (await save(filesDir, true)) === false && unlinks.indexOf(tempPath) >= 0 &&
+    !existsSync(tempPath) &&
+    readFileSync(documentPath, 'utf8') === '{"v":1,"enabled":false}',
+    JSON.stringify(unlinks));
+  renameState.error = null;
 
   ka.shortWrite = true;
   check('a short write is refused and the good document survives',
