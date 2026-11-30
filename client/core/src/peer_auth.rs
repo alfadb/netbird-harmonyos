@@ -33,8 +33,9 @@
 //! - host 的**规范化**（TrimSpace、小写、去尾点、IP 规范形、punycode A-label）
 //!   由本模块的 [`normalize_proof_host`] 提供，Relay 与 Signal 两条 proof
 //!   路径**共用同一实现**（T0 评审 §3 阻断 C：上游 `VerifyProof` 要求 wire
-//!   host 已规范化，`proof.go:62-69`）。本仓无 IDNA 依赖，非 ASCII host 一律
-//!   fail-closed 拒绝。
+//!   host 已规范化，`proof.go:62-69`）。非 ASCII（IDN）host 先用 [`idna`] 转
+//!   punycode A-label（UTS46，与上游 `golang.org/x/net/idna` 对齐）再走同一条
+//!   规则；IDNA 拒绝的码点返回明确错误。
 
 use base64::Engine as _;
 use ring::rand::SystemRandom;
@@ -78,9 +79,8 @@ pub enum PeerAuthError {
     TokenTooLong(usize),
     /// host 超过 255 字节（上游 `NormalizeHostname` 先拒绝，`proof.go:92-94`）。
     HostTooLong(usize),
-    /// host 不是 ASCII（本仓没有 IDNA/punycode 依赖，无法转 A-label）。
-    HostNotAscii,
-    /// host 为空 / 含 `/[] ` / 控制字符（不能作为 proof 或 gRPC metadata 值）。
+    /// host 为空 / 含 `/[] ` / 控制字符，或 IDNA 转换失败（不能作为 proof 或
+    /// gRPC metadata 值）。
     HostInvalid(String),
 }
 
@@ -100,7 +100,6 @@ impl core::fmt::Display for PeerAuthError {
                 "proof host length {len} exceeds the u8 length field (upstream NormalizeHostname \
                  rejects >255 bytes, proof.go:92-94)"
             ),
-            PeerAuthError::HostNotAscii => write!(f, "non-ASCII proof host unsupported (no IDNA)"),
             PeerAuthError::HostInvalid(host) => write!(f, "malformed proof host {host:?}"),
         }
     }
@@ -299,27 +298,33 @@ pub fn build_proof_message(
 /// make one of the two services reject an otherwise valid proof.
 ///
 /// Order mirrors upstream `NormalizeHostname` (`proof.go:86-107`):
-/// `TrimSpace` → ASCII only → lower-case → strip ONE trailing dot → an IP
-/// address takes its canonical form (`netip.Addr.Unmap().String()`: v4-mapped
-/// IPv6 → IPv4, IPv6 zero-compressed) → reject empty, `/[] `, control bytes
-/// and >255 bytes (the proof's u8 host-length field).
+/// `TrimSpace` → IDNA A-label for a non-ASCII host (`golang.org/x/net/idna`
+/// upstream, [`idna::domain_to_ascii`] here) → lower-case → strip ONE trailing
+/// dot → an IP address takes its canonical form
+/// (`netip.Addr.Unmap().String()`: v4-mapped IPv6 → IPv4, IPv6 zero-compressed)
+/// → reject empty, `/[] `, control bytes and >255 bytes (the proof's u8
+/// host-length field).
 ///
-/// **Deliberate deviations** (both fail-closed):
-/// - a non-ASCII (IDN) host is REFUSED with [`PeerAuthError::HostNotAscii`]
-///   instead of being converted to its punycode A-label (this crate declares
-///   no IDNA implementation);
-/// - ASCII CONTROL bytes are refused with [`PeerAuthError::HostInvalid`]: the
-///   result is also a gRPC ASCII metadata value (`x-netbird-auth-host`), which
-///   admits visible ASCII only.
+/// **Deliberate deviation**: ASCII CONTROL bytes are refused with
+/// [`PeerAuthError::HostInvalid`]: the result is also a gRPC ASCII metadata
+/// value (`x-netbird-auth-host`), which admits visible ASCII only.
 ///
 /// The caller still owns port/bracket stripping: `RelayUrl::host()` already
 /// removed them, and the Signal side strips them from the endpoint. A host
 /// that still carries `[...]` or `:` is therefore refused, not reinterpreted.
 pub fn normalize_proof_host(host: &str) -> Result<String, PeerAuthError> {
     let trimmed = host.trim();
-    if !trimmed.is_ascii() {
-        return Err(PeerAuthError::HostNotAscii);
-    }
+    // 非 ASCII（IDN）先转 punycode A-label；IP 与 ASCII 路径完全不变。IDNA
+    // 拒绝的码点（例如 U+FFFD 替换字符）是明确错误，不 panic、不签任何 host。
+    let ascii = if trimmed.is_ascii() {
+        None
+    } else {
+        Some(
+            idna::domain_to_ascii(trimmed)
+                .map_err(|_| PeerAuthError::HostInvalid(host.to_string()))?,
+        )
+    };
+    let trimmed = ascii.as_deref().unwrap_or(trimmed);
     let lowered = trimmed.to_ascii_lowercase();
     let bare = lowered.strip_suffix('.').unwrap_or(&lowered);
     if bare.is_empty()
@@ -623,8 +628,22 @@ mod tests {
         for empty in ["", "   ", ".", " . "] {
             assert!(normalize_proof_host(empty).is_err(), "{empty:?} must be refused");
         }
-        // 非 ASCII（本仓无 IDNA/punycode）与控制字符 fail-closed
-        assert_eq!(normalize_proof_host("bücher.example"), Err(PeerAuthError::HostNotAscii));
+        // 非 ASCII（IDN）→ punycode A-label，再走同一条规范化流水线（上游
+        // `NormalizeHostname` 用 `golang.org/x/net/idna`，`proof.go:86-107`）。
+        assert_eq!(normalize_proof_host("exämple.com").unwrap(), "xn--exmple-cua.com");
+        // 中文/西里尔 IDN 的 A-label 由 idna 库算出后写死（与上游 UTS46 一致）。
+        assert_eq!(normalize_proof_host("信号.example").unwrap(), "xn--vuq82h.example");
+        assert_eq!(normalize_proof_host("сигнал.example").unwrap(), "xn--80afooiv.example");
+        // 混合大小写 + 尾点 + 非 ASCII：转 A-label → 小写 → 去单个尾点。
+        assert_eq!(
+            normalize_proof_host("  Bücher.Example.COM.  ").unwrap(),
+            "xn--bcher-kva.example.com"
+        );
+        // 非法 IDN（IDNA 拒绝的码点）⇒ 明确错误，不 panic、不签任何 host。
+        assert!(matches!(
+            normalize_proof_host("\u{FFFD}.example"),
+            Err(PeerAuthError::HostInvalid(_))
+        ));
         for control in ["relay\u{7}example.com", "relay\u{1f}example.com", "relay\u{7f}x"] {
             assert!(
                 matches!(normalize_proof_host(control), Err(PeerAuthError::HostInvalid(_))),

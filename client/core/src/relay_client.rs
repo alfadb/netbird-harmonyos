@@ -2264,8 +2264,9 @@ struct SessionCtx {
 /// the shared rule then trims, lower-cases, drops one trailing dot and takes
 /// an address's canonical `netip` form, which is exactly what upstream
 /// `VerifyProof` demands of the WIRE host before the allow-list check
-/// (`proof.go:62-69`). An IDN host is refused (this crate has no punycode,
-/// spec §8 U4) instead of being signed in a spelling the server never accepts.
+/// (`proof.go:62-69`). An IDN host is converted to its punycode A-label by
+/// that same rule (upstream `NormalizeHostname` uses `golang.org/x/net/idna`),
+/// so the host signed is the one the server's allow-list holds.
 pub(crate) fn normalize_proof_host(host: &str) -> Option<String> {
     crate::peer_auth::normalize_proof_host(host).ok()
 }
@@ -2307,7 +2308,6 @@ fn build_auth_frame(
                 .map_err(|e| RelayError::BadExtension(match e {
                     crate::peer_auth::PeerAuthError::TokenTooLong(_) => "token-too-long",
                     crate::peer_auth::PeerAuthError::HostTooLong(_) => "host-too-long",
-                    crate::peer_auth::PeerAuthError::HostNotAscii => "host-not-ascii",
                     _ => "proof-message",
                 }))?;
             let signature = key.sign(&msg);

@@ -15,6 +15,11 @@
 //! - 目录由配置 `cert_store_dir` 指定（上游是 `NB_CERT_STORE_DIR`，缺省
 //!   `/etc/netbird/certs`，`store.go:18-20`、`:83-89`；本仓由壳层在启动 JSON
 //!   里给出应用沙箱路径，见规格 §5 S4）。
+//! - 目录**内容**不缓存：connector 的 S3 在每次 challenge generation 变化时
+//!   重新 [`CertProofStore::open`] 枚举一次目录（目录小、只在 generation
+//!   变化时发生；上游 `fileStore.Candidates` 同样每次收集重新枚举，
+//!   `store.go:90-110`）。证书热轮换因此在下一次 generation 生效，**不再
+//!   需要重启会话**。
 //! - 目录不存在 = **没有候选**，不是错误（`store.go:115-120`）。
 //! - 只收 `.pem` / `.crt` / `.cer`（大小写不敏感，`store.go:243-249`），按文件名
 //!   排序（上游 `os.ReadDir` 本身按名排序）。
@@ -284,9 +289,12 @@ impl PrivateKey {
     }
 }
 
-/// 证书存储：打开的候选集合（只读；打开后不再碰磁盘，与上游
-/// `fileStore.Candidates` 的「每次收集重新枚举」不同——本仓在 connector 启动
-/// 时打开一次，S3 只读这个句柄。证书轮换 = 重启会话，见 S3/S4）。
+/// 证书存储：打开时刻的候选**快照**（只读；打开后不再碰磁盘）。
+///
+/// 与上游 `fileStore.Candidates` 的「每次收集重新枚举」在**调用节奏**上一致：
+/// connector 的 S3 在每次 challenge generation 变化时重新 [`Self::open`] 一次
+/// （目录小、只在 generation 变化时发生），因此证书热轮换在下一次 generation
+/// 直接生效，不需要重启会话（见 S3/S4）。
 ///
 /// `Debug` 只打印**条数 + 算法名**，绝不打印 PEM/私钥/证书内容。
 pub struct CertProofStore {
