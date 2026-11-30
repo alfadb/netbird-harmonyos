@@ -5606,6 +5606,7 @@ fn relay_error_class_token(class: crate::relay_client::RelayErrorClass) -> &'sta
         C::ServerClosed => "server-closed",
         C::Io => "io",
         C::KeepaliveTimeout => "keepalive-timeout",
+        C::WriteTimeout => "write-timeout",
         C::TokenExpired => "token-expired",
         C::ConnectionLost => "connection-lost",
         C::OpenConnTimeout => "open-conn-timeout",
