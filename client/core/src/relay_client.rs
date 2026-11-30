@@ -53,6 +53,13 @@
 //!   (`KeepaliveTimeout`) ⇒ reconnect. HealthChecks are answered with the
 //!   exact `01 05` echo (§5); the client never initiates one (the server
 //!   does, §5).
+//! - **Stalled writes**: every relay write is bounded by [`WRITE_TIMEOUT`]
+//!   (10s — upstream #8675 `dialer/ws/conn.go:17` and
+//!   `dialer/quic/conn.go:22`): a peer that stops draining ends the
+//!   session with `WriteTimeout`, the socket is dropped and the client
+//!   redials instead of parking forever. The reader task's `JoinHandle` is
+//!   owned by the session (`ReaderTask`), so no reader — and therefore no
+//!   socket — outlives a session that is stopped/aborted.
 //! - **Oversized frames**: a WS message > 8820 is a hard typed error ending
 //!   the session (increment-A decision inherited from `ws.rs`, not silently
 //!   dropped); outbound payloads exceeding the Transport ceiling are
@@ -90,8 +97,11 @@
 //! time); tests wire [`VirtualClock`], whose time moves ONLY when the test
 //! calls [`VirtualClock::advance`] — so "35s 判死", the 8s auth budget and
 //! the exact backoff sequence are asserted with zero real waiting and no
-//! sleep-masked races. Every wait is bounded (a clock deadline) and
-//! cancellable (drop / `stop()` / token-watch wake).
+//! sleep-masked races. Every session-level wait is bounded (a clock deadline)
+//! and cancellable (drop / `stop()` / token-watch wake). The ONE deliberate
+//! exception is [`WRITE_TIMEOUT`]: the socket write deadline models upstream's
+//! wall-clock timer on a stream that may not be draining at all, so it uses
+//! tokio's timer — the unit test drives it with `tokio::time::pause()`.
 //!
 //! ## Increment-D integration points (carrier for WG)
 //!
@@ -178,6 +188,16 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// §6.2: `maxConcurrentServers` — concurrent dials per round, first win.
 pub const MAX_CONCURRENT_URLS: usize = 7;
 
+/// Per-write deadline on the relay socket (upstream #8675, v0.84.0):
+/// `shared/relay/client/dialer/ws/conn.go:17` — `const writeTimeout = 10 *
+/// time.Second` — with the SAME 10s deadline on the QUIC conn
+/// (`dialer/quic/conn.go:22`). Upstream arms `AfterFunc(writeTimeout,
+/// closeOnWriteTimeout)` (`ws/conn.go:46`, `quic/conn.go:52`) and CLOSES the
+/// connection when a write stalls; here a write that cannot complete in 10s
+/// ends the session typed ([`RelayErrorClass::WriteTimeout`]) and the client
+/// redials instead of pinning the reader task and the socket forever.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Transport frame fixed overhead: 2B header + 36B dst/sender id (§2.5).
 pub const TRANSPORT_FRAME_OVERHEAD: usize = HEADER_LEN + PEER_ID_SIZE;
 
@@ -207,9 +227,11 @@ pub fn backoff_delay(round: u32) -> Duration {
 // clock seam — the single time primitive of this module
 // ---------------------------------------------------------------------------
 
-/// Injectable clock/sleep seam. EVERY wait in this module goes through
-/// `sleep_until`; `now()` and `unix_now()` back the keepalive/backoff and
-/// token-expiry arithmetic respectively.
+/// Injectable clock/sleep seam. EVERY wait in this module's connection logic
+/// goes through `sleep_until`; `now()` and `unix_now()` back the
+/// keepalive/backoff and token-expiry arithmetic respectively. The single
+/// exception is [`WRITE_TIMEOUT`] (a wall-clock socket deadline — tokio's
+/// timer), see the module docs.
 pub trait RelayClock: Send + Sync + 'static {
     /// Monotonic logical time (keepalive deadlines, backoff, budgets).
     fn now(&self) -> Instant;
@@ -550,6 +572,9 @@ pub enum RelayErrorClass {
     ServerClosed,
     Io,
     KeepaliveTimeout,
+    /// A socket write did not complete within [`WRITE_TIMEOUT`] (upstream
+    /// #8675 write deadline): the session is dead and redials.
+    WriteTimeout,
     TokenExpired,
     ConnectionLost,
     OpenConnTimeout,
@@ -1213,6 +1238,10 @@ pub struct RelayStats {
     /// Outbound frames dropped before the wire (queue full / encode or
     /// write failure — bounded queues, upstream WG retransmits).
     pub outbound_dropped: u64,
+    /// Outbound writes abandoned at the [`WRITE_TIMEOUT`] deadline
+    /// (upstream #8675). The frame may be partially on the wire; the session
+    /// redials rather than reusing an undefined socket.
+    pub write_timeouts: u64,
     /// `send_to_peer` refused locally because the peer was offline.
     pub send_rejected_offline: u64,
     /// Inbound frames with an illegal type byte (dropped + kept,
@@ -1252,6 +1281,7 @@ impl Default for RelayStats {
             transport_tx_bytes: 0,
             inbound_dropped_full: 0,
             outbound_dropped: 0,
+            write_timeouts: 0,
             send_rejected_offline: 0,
             unknown_frames_rx: 0,
             peers_online_rx: 0,
@@ -1335,6 +1365,11 @@ struct Shared {
     presence: Mutex<HashMap<PeerId, bool>>,
     /// Receiver half of the inbound Transport queue (`recv()` consumer).
     inbound: tokio::sync::Mutex<mpsc::Receiver<(PeerId, Vec<u8>)>>,
+    /// Test-only live reader-task count (drop-guard probe). The write-deadline
+    /// test proves the reader TASK disappeared, not merely that the reported
+    /// state moved away from `Ready`.
+    #[cfg(test)]
+    readers_alive: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -1501,6 +1536,8 @@ impl RelayClient {
             session: Mutex::new(SessionSlot::default()),
             presence: Mutex::new(HashMap::new()),
             inbound: tokio::sync::Mutex::new(inbound_rx),
+            #[cfg(test)]
+            readers_alive: std::sync::atomic::AtomicUsize::new(0),
             cfg,
         });
         tokio::spawn(worker_main(shared.clone(), inbound_tx));
@@ -1770,6 +1807,7 @@ fn relay_class_token(class: RelayErrorClass) -> &'static str {
         RelayErrorClass::ServerClosed => "server-closed",
         RelayErrorClass::Io => "io",
         RelayErrorClass::KeepaliveTimeout => "keepalive-timeout",
+        RelayErrorClass::WriteTimeout => "write-timeout",
         RelayErrorClass::TokenExpired => "token-expired",
         RelayErrorClass::ConnectionLost => "connection-lost",
         RelayErrorClass::OpenConnTimeout => "open-conn-timeout",
@@ -2072,6 +2110,35 @@ struct SessionCtx {
     inbound_tx: mpsc::Sender<(PeerId, Vec<u8>)>,
 }
 
+/// Owns the reader task for the lifetime of one session.
+///
+/// The reader is the ONLY task touching the socket after the handshake, so a
+/// reader that outlives its session keeps the SOCKET alive with it — exactly
+/// what happened when `tokio::spawn(reader_loop(..))` was fire-and-forget:
+/// the worker's `join.abort()` cancelled only `run_session`, while a reader
+/// parked in a stalled write (and its socket) lived on forever.
+///
+/// Dropping this guard aborts the task, and an abort DROPS the session
+/// future, so the guard fires on EVERY exit path:
+/// 1. every `break` of the Ready loop in [`run_session`] (server close,
+///    keepalive death, token expiry, codec error, write timeout,
+///    `GracefulClose`, closed command channel);
+/// 2. the worker's network-switch `join.abort()` (`worker_main`);
+/// 3. the worker's stop fuse `join.abort()` after the 2s grace;
+/// 4. a panic/unwind inside the session task.
+///
+/// The reader normally exits FIRST by itself (dropping `io_tx`/`msg_tx`
+/// closes both of its channels); aborting an already finished task is a
+/// no-op. Deliberately NOT "wait the write deadline out" on teardown: the
+/// session is already over, so its socket is reclaimed now.
+struct ReaderTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Drive one connection to completion. Returns `(end_class, reached_ready)`
 /// — the second flag separates true reconnects (an established session
 /// broke) from failed attempts.
@@ -2209,7 +2276,9 @@ async fn run_session(
     let (io_tx, io_rx) = mpsc::channel::<IoReq>(IO_CAP);
     // The reader owns the WsClient and ALL socket I/O from here on; the
     // session (and through it every caller) only sends I/O requests.
-    tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone()));
+    // `reader` OWNS the join handle: dropping it aborts the reader, so the
+    // reader can never outlive this session (see [`ReaderTask`]).
+    let reader = ReaderTask(tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone())));
     let mut last_inbound = anchor;
     // Token expiry mapped onto the monotonic domain for the wake trigger,
     // anchored to the same instant (the authoritative check re-reads the
@@ -2309,9 +2378,32 @@ async fn run_session(
                     // the wire (the reader owns all frames_tx counting); if
                     // the reader died first, the teardown decision is
                     // unchanged.
+                    //
+                    // BOTH steps are bounded by [`WRITE_TIMEOUT`] (upstream
+                    // #8675): the close frame rides the same socket as every
+                    // other write, so a stalled wire must not keep this
+                    // session (and its socket) alive past the write
+                    // deadline. A timeout still exits with `Stopped` — the
+                    // teardown happened, only the close frame did not.
                     let (ack_tx, ack_rx) = oneshot::channel();
-                    if io_tx.send(IoReq::WriteCloseAndStop(Frame::Close, ack_tx)).await.is_ok() {
-                        let _ = ack_rx.await;
+                    let mut write_stalled = false;
+                    match tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        io_tx.send(IoReq::WriteCloseAndStop(Frame::Close, ack_tx)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => match tokio::time::timeout(WRITE_TIMEOUT, ack_rx).await {
+                            // Acked, or the reader died before acking: the
+                            // teardown decision is unchanged either way.
+                            Ok(_acked) => {}
+                            Err(_elapsed) => write_stalled = true,
+                        },
+                        Ok(Err(_reader_gone)) => {}
+                        Err(_elapsed) => write_stalled = true,
+                    }
+                    if write_stalled {
+                        shared.bump(|s| s.write_timeouts += 1);
                     }
                     break RelayErrorClass::Stopped;
                 }
@@ -2376,10 +2468,13 @@ async fn run_session(
             }
         }
     };
-    // The reader exits on its own once `io_tx`/`msg_tx` drop with this
-    // function (both channel-closes break its loop) — no abort, so an
-    // in-flight queued write always gets its chance before shutdown.
+    // Reap the reader: it owns the socket, so its task must not outlive this
+    // function (every exit path is listed on [`ReaderTask`]). Dropping
+    // `io_tx` first is the ordinary stop signal; the guard is the backstop
+    // for a reader parked in a stalled write. Frames still queued are dropped
+    // — the session is already over.
     drop(io_tx);
+    drop(reader);
     // Any op still parked on a waiter learns the session ended.
     for (_, (replies, _)) in waiters.drain() {
         for reply in replies {
@@ -2394,13 +2489,19 @@ async fn run_session(
 /// handshake. Reads are never cancelled mid-parse unless the session itself
 /// is over (the select below re-polls both arms; a write request simply
 /// interleaves between complete inbound messages — the wire is FIFO, so a
-/// Subscribe is always out before any answer can be processed).
+/// Subscribe is always out before any answer can be processed). Every WRITE
+/// is bounded by [`WRITE_TIMEOUT`]; a stalled write breaks the loop and ends
+/// the session (the socket is unusable after a cancelled write).
 async fn reader_loop(
     mut ws: WsClient<BoxStream>,
     msg_tx: mpsc::Sender<SessionMsg>,
     mut io_rx: mpsc::Receiver<IoReq>,
     shared: Arc<Shared>,
 ) {
+    // Test-only drop-guard probe: the write-deadline test asserts this reader
+    // TASK disappeared, not merely that the reported state moved.
+    #[cfg(test)]
+    let _probe = ReaderProbe::new(&shared);
     loop {
         tokio::select! {
             msg = ws.read_message() => {
@@ -2425,10 +2526,33 @@ async fn reader_loop(
             req = io_rx.recv() => match req {
                 None => break, // session over: stop owning the socket
                 Some(IoReq::Write(frame)) => {
-                    write_owned(&mut ws, &shared, frame).await;
+                    if matches!(
+                        write_owned(&mut ws, &shared, frame).await,
+                        WriteOutcome::TimedOut
+                    ) {
+                        // Upstream #8675: a write that cannot complete in 10s
+                        // means the peer stopped draining. Count it, tell the
+                        // session, and break so the socket is dropped.
+                        shared.bump(|s| s.write_timeouts += 1);
+                        let _ = msg_tx
+                            .send(SessionMsg::Ended(RelayErrorClass::WriteTimeout))
+                            .await;
+                        break;
+                    }
                 }
                 Some(IoReq::WriteCloseAndStop(frame, ack)) => {
-                    let _ = write_owned(&mut ws, &shared, frame).await;
+                    // Graceful teardown stays BEST EFFORT and bounded: a
+                    // close that never reaches the wire must not keep the
+                    // session alive. No Ended message here — the session is
+                    // already leaving with `Stopped`, and sending would
+                    // deadlock against its ack await if the msg queue were
+                    // full.
+                    if matches!(
+                        write_owned(&mut ws, &shared, frame).await,
+                        WriteOutcome::TimedOut
+                    ) {
+                        shared.bump(|s| s.write_timeouts += 1);
+                    }
                     let _ = ack.send(());
                     break;
                 }
@@ -2437,8 +2561,45 @@ async fn reader_loop(
     }
 }
 
+/// Result of one queued relay write.
+enum WriteOutcome {
+    /// Frame fully on the wire (frame/byte counters bumped).
+    Sent,
+    /// Dropped before it was fully on the wire (encode or I/O error).
+    Dropped,
+    /// The socket stalled past [`WRITE_TIMEOUT`]. The frame may be PARTIALLY
+    /// on the wire and the WS state is undefined — the caller ends the
+    /// session and never reuses the socket (upstream closes the conn).
+    TimedOut,
+}
+
+/// Test-only live-reader probe (see `Shared::readers_alive`).
+#[cfg(test)]
+struct ReaderProbe {
+    shared: Arc<Shared>,
+}
+
+#[cfg(test)]
+impl ReaderProbe {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.readers_alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ReaderProbe { shared: shared.clone() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReaderProbe {
+    fn drop(&mut self) {
+        self.shared.readers_alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Write one queued frame, counting it only when it is fully on the wire.
-async fn write_owned(ws: &mut WsClient<BoxStream>, shared: &Shared, frame: Frame) {
+/// The write is bounded by [`WRITE_TIMEOUT`] (upstream #8675): a stalled
+/// socket never pins the reader forever. A timed-out write leaves the frame
+/// partially on the wire and the WS state undefined — the caller ends the
+/// session instead of reusing the socket.
+async fn write_owned(ws: &mut WsClient<BoxStream>, shared: &Shared, frame: Frame) -> WriteOutcome {
     let frame_type = frame.msg_type();
     let payload_len = match &frame {
         Frame::Transport { payload, .. } => payload.len() as u64,
@@ -2448,16 +2609,24 @@ async fn write_owned(ws: &mut WsClient<BoxStream>, shared: &Shared, frame: Frame
         Ok(bytes) => bytes,
         Err(_) => {
             shared.bump(|s| s.outbound_dropped += 1);
-            return;
+            return WriteOutcome::Dropped;
         }
     };
-    if ws.write_binary(&bytes).await.is_ok() {
-        shared.bump(move |s| {
-            s.frames_tx[frame_type as usize] += 1;
-            s.transport_tx_bytes += payload_len;
-        });
-    } else {
-        shared.bump(|s| s.outbound_dropped += 1);
+    match tokio::time::timeout(WRITE_TIMEOUT, ws.write_binary(&bytes)).await {
+        Ok(Ok(())) => {
+            shared.bump(move |s| {
+                s.frames_tx[frame_type as usize] += 1;
+                s.transport_tx_bytes += payload_len;
+            });
+            WriteOutcome::Sent
+        }
+        Ok(Err(_)) => {
+            shared.bump(|s| s.outbound_dropped += 1);
+            WriteOutcome::Dropped
+        }
+        // Counted by the caller (one write_timeout per timed-out write; the
+        // frame is neither "sent" nor a pre-wire drop).
+        Err(_elapsed) => WriteOutcome::TimedOut,
     }
 }
 
@@ -2736,6 +2905,12 @@ mod tests {
         eof: bool,
         closed_for_write: bool,
         waker: Option<std::task::Waker>,
+        /// The peer stopped draining the socket: every write into this half
+        /// parks (poll_write → Pending) until woken. Drives the 10s
+        /// per-write deadline (upstream #8675).
+        block_writes: bool,
+        /// Waker of a writer parked on `block_writes`.
+        write_waker: Option<std::task::Waker>,
     }
 
     #[derive(Clone)]
@@ -2776,7 +2951,7 @@ mod tests {
     impl tokio::io::AsyncWrite for DuplexEnd {
         fn poll_write(
             self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let this = self.get_mut();
@@ -2784,6 +2959,12 @@ mod tests {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
             }
             let mut peer = this.peer.lock().unwrap();
+            // The peer stopped reading: the writer PARKS in the socket, like
+            // a real TCP send buffer whose receiver never drains.
+            if peer.block_writes {
+                peer.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
             peer.incoming.extend_from_slice(buf);
             if let Some(w) = peer.waker.take() {
                 w.wake();
@@ -2860,6 +3041,10 @@ mod tests {
         /// Complete upgrade, consume the Auth frame, then answer NOTHING:
         /// drives the 8s AuthResponse budget deterministically.
         StallAuth,
+        /// Complete upgrade+Auth, then STOP draining the socket: every client
+        /// write parks in poll_write. Drives the 10s write deadline
+        /// (upstream #8675) deterministically on tokio's paused clock.
+        StallWrites,
         /// Complete upgrade+Auth, then push a HealthCheck every 10ms REAL
         /// time (test scaffolding only — the CLIENT clock stays virtual):
         /// keeps liveness alive while virtual time advances, so token
@@ -2881,6 +3066,10 @@ mod tests {
 
     enum DialPlan {
         Fail(&'static str),
+        /// A connect that never settles: the worker stays inside the dial
+        /// phase (bounded by the injected-clock `DIAL_TIMEOUT`), so the
+        /// PREVIOUS session's typed end class survives for the assertion.
+        Stall,
         Serve(ScriptMode),
     }
 
@@ -2904,6 +3093,7 @@ mod tests {
                         why,
                     )))
                 }),
+                DialPlan::Stall => Box::pin(std::future::pending()),
                 DialPlan::Serve(mode) => {
                     let (client_end, server_end) = duplex_pair();
                     let expect_peer = self.peer_id.clone();
@@ -3034,6 +3224,11 @@ mod tests {
                     .encode()
                     .expect("auth response encodes");
                     let _ = server_send(&mut io, &reply).await;
+                    if mode == ScriptMode::StallWrites {
+                        // Peer stops reading: the relay client's next write
+                        // parks in poll_write with no wake-up.
+                        io.my.lock().unwrap().block_writes = true;
+                    }
                     if mode == ScriptMode::Heartbeat {
                         // §5 server-side sender, shrunk for the test; dies
                         // with the duplex when the session/runtime ends.
@@ -3189,6 +3384,8 @@ mod tests {
             session: Mutex::new(SessionSlot::default()),
             presence: Mutex::new(HashMap::new()),
             inbound: tokio::sync::Mutex::new(in_rx),
+            #[cfg(test)]
+            readers_alive: std::sync::atomic::AtomicUsize::new(0),
         });
         drop(in_tx);
         (RelayClient { shared: shared.clone() }, shared)
@@ -3733,6 +3930,142 @@ mod tests {
         client.stop();
     }
 
+    // ---- upstream #8675: relay write deadline ------------------------------
+
+    /// v0.84.0 (#8675) gives every relay ws/quic write a 10s deadline. A peer
+    /// that stops draining must end the session typed and let the reader task
+    /// (the socket owner) be reaped — not park it forever.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_times_out_and_reaps_the_reader() {
+        let clock = VirtualClock::new(1_770_000_000);
+        let dialer = Arc::new(ScriptedDialer::new(PeerId::from_wg_pubkey_string(WG_PUBKEY)));
+        // Session 1 stalls; the fast reconnect's dial never settles, so no new
+        // reader is spawned and the previous session's class is not
+        // overwritten by a failed dial.
+        dialer.plan(
+            "stall-write",
+            [DialPlan::Serve(ScriptMode::StallWrites), DialPlan::Stall],
+        );
+        let client = started(&["rel://stall-write:1"], unit_token(1_770_003_600), &dialer, &clock);
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Ready, "ready").await;
+        assert_eq!(
+            client.shared.readers_alive.load(Ordering::SeqCst),
+            1,
+            "the live session owns exactly one reader task"
+        );
+
+        client.send_to_peer(&fixture_peer(41), b"never-drained").expect("send accepted");
+
+        // The write parks in the socket; drive tokio's paused clock one full
+        // deadline at a time (the first advance may land before the reader
+        // picked the write out of the queue, so repeat — bounded).
+        let mut ended = false;
+        for _ in 0..8 {
+            tokio::time::advance(WRITE_TIMEOUT).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if client.stats().last_error_class.is_some() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(
+            ended,
+            "a peer that stopped reading must end the session within WRITE_TIMEOUT \
+             (stats: {:?})",
+            client.stats()
+        );
+
+        // The worker records the typed class and re-dials; the stalled redial
+        // parks the worker INSIDE the dial phase, so no second reader is
+        // spawned and `last_error_class` is not overwritten.
+        let mut settled = false;
+        for _ in 0..1000 {
+            if client.stats().dial_attempts == 2
+                && client.state() == RelayState::Dialing
+                && client.shared.readers_alive.load(Ordering::SeqCst) == 0
+            {
+                settled = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(settled, "write-timeout session not fully reaped (stats: {:?})", client.stats());
+
+        let stats = client.stats();
+        assert_eq!(stats.last_error_class, Some(RelayErrorClass::WriteTimeout));
+        assert_eq!(stats.write_timeouts, 1, "exactly one write hit the deadline");
+        assert_eq!(stats.reconnects, 1, "a Ready session ended ⇒ reconnect");
+        assert_eq!(stats.dial_attempts, 2, "fast re-dial after the timeout");
+        assert_eq!(
+            stats.frames_tx[MSG_TRANSPORT as usize], 0,
+            "the frame never fully reached the wire"
+        );
+        // Receiver-side evidence: the stalled peer never read the datagram.
+        assert_eq!(dialer.session_rx_counts(), vec![0], "peer never drained the socket");
+        // No reader task (and therefore no socket) outlived the session.
+        assert_eq!(client.shared.readers_alive.load(Ordering::SeqCst), 0);
+
+        client.stop();
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Dead, "terminal dead").await;
+    }
+
+    /// The other half of the orphan-reader bug: `stop()`'s 2s join fuse calls
+    /// `join.abort()` on `run_session` while the reader is parked in a stalled
+    /// write. The session-owned guard must abort the READER too (before its
+    /// own write deadline would fire) — otherwise the reader and the socket
+    /// survive the stop.
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_a_write_is_stalled_reaps_the_reader() {
+        let clock = VirtualClock::new(1_770_000_000);
+        let dialer = Arc::new(ScriptedDialer::new(PeerId::from_wg_pubkey_string(WG_PUBKEY)));
+        dialer.plan("stall-stop", [DialPlan::Serve(ScriptMode::StallWrites)]);
+        let client = started(&["rel://stall-stop:1"], unit_token(1_770_003_600), &dialer, &clock);
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Ready, "ready").await;
+
+        client.send_to_peer(&fixture_peer(42), b"never-drained").expect("send accepted");
+        // 1s < WRITE_TIMEOUT: the write is parked, not timed out.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            client.shared.readers_alive.load(Ordering::SeqCst),
+            1,
+            "the reader is parked in the stalled write, still alive"
+        );
+
+        client.stop();
+        // Stop propagation + the worker's 2s join fuse + teardown all fit in
+        // 8s virtual, i.e. BEFORE the parked write's own 10s deadline: the
+        // reader can only disappear because the abort reaped it.
+        let mut reaped = false;
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            if client.state() == RelayState::Dead
+                && client.shared.readers_alive.load(Ordering::SeqCst) == 0
+            {
+                reaped = true;
+                break;
+            }
+        }
+        assert!(
+            reaped,
+            "stop must abort the reader parked in a write (stats: {:?})",
+            client.stats()
+        );
+        let stats = client.stats();
+        assert_eq!(stats.last_error_class, Some(RelayErrorClass::Stopped));
+        assert_eq!(
+            stats.write_timeouts, 0,
+            "the reader was aborted BEFORE its own write deadline"
+        );
+    }
+
     // ---- sensitive discipline ----------------------------------------------
 
     #[test]
@@ -3761,6 +4094,8 @@ mod tests {
                 session: Mutex::new(SessionSlot::default()),
                 presence: Mutex::new(HashMap::new()),
                 inbound: tokio::sync::Mutex::new(in_rx),
+                #[cfg(test)]
+                readers_alive: std::sync::atomic::AtomicUsize::new(0),
             }),
         };
         drop(in_tx);
