@@ -386,11 +386,21 @@ pub async fn login_action(
     meta: &crate::grpc::PeerMeta,
     jwt: &str,
 ) -> Result<LoginActionVerdict, crate::management::ManagementError> {
-    let params = |setup_key: &str, jwt_token: &str| crate::grpc::LoginParams {
-        setup_key: setup_key.to_string(),
-        jwt_token: jwt_token.to_string(),
-        meta: meta.clone(),
-        ..Default::default()
+    login_action_with_peer_keys(client, meta, jwt, &Default::default()).await
+}
+
+/// [`login_action`] with the caller's `PeerKeys` — the UI process passes the
+/// peer-auth public key decided by the SAME switch as the connect path
+/// ([`crate::connector::peer_login_keys`]), so the interactive SSO login and
+/// the later connect login report an identical `authPubKey` (or none).
+pub async fn login_action_with_peer_keys(
+    client: &mut ManagementGrpcClient,
+    meta: &crate::grpc::PeerMeta,
+    jwt: &str,
+    peer_keys: &crate::grpc::PeerKeySet,
+) -> Result<LoginActionVerdict, crate::management::ManagementError> {
+    let params = |setup_key: &str, jwt_token: &str| {
+        login_params(peer_keys, meta, setup_key, jwt_token)
     };
     match client.login(params("", "")).await {
         Ok(_) => Ok(LoginActionVerdict::Registered),
@@ -407,6 +417,23 @@ pub async fn login_action(
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+/// The `LoginParams` of one interactive login step (the key-less first step
+/// and the JWT-bearing `Register` share every field except the credential).
+fn login_params(
+    peer_keys: &crate::grpc::PeerKeySet,
+    meta: &crate::grpc::PeerMeta,
+    setup_key: &str,
+    jwt_token: &str,
+) -> crate::grpc::LoginParams {
+    crate::grpc::LoginParams {
+        setup_key: setup_key.to_string(),
+        jwt_token: jwt_token.to_string(),
+        peer_keys: peer_keys.clone(),
+        meta: meta.clone(),
+        ..Default::default()
     }
 }
 
@@ -454,7 +481,13 @@ async fn login_with_jwt(
         )
         .await
         .map_err(|_| "network-error")?;
-        let verdict = login_action(&mut client, &config.meta, &jwt)
+        // L5: the interactive login reports the SAME `authPubKey` the connect
+        // path will: the shared switch rule decides, no second copy of it.
+        let peer_keys = crate::connector::peer_login_keys(
+            config.peer_auth_enabled,
+            config.peer_auth_key.as_ref(),
+        );
+        let verdict = login_action_with_peer_keys(&mut client, &config.meta, &jwt, &peer_keys)
             .await
             .map_err(|e| login_error_token(&e))?;
         Ok(match verdict {
@@ -829,6 +862,44 @@ mod tests {
         }
         assert!(!register_refusal(&ManagementError::Timeout));
         assert!(!register_refusal(&ManagementError::Server { status: 13 }));
+    }
+
+    /// L5: the UI-process interactive login reports the SAME `authPubKey`
+    /// the connector's connect login does — switch ON + identity key ⇒ the 32
+    /// raw Ed25519 public-key bytes, switch OFF ⇒ the field absent. The two
+    /// entry points share [`crate::connector::peer_login_keys`].
+    #[test]
+    fn interactive_login_carries_auth_pub_key_exactly_when_the_switch_is_on() {
+        use base64::Engine as _;
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = key.to_pkcs8_pem();
+        let pem = crate::util::json_escape(&pem);
+        let private_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let config = |enabled: bool| {
+            crate::connector::ConnectorConfig::from_json(&format!(
+                "{{\"management_url\":\"http://mgmt.example\",\"private_key\":\"{private_key}\",\
+                  \"hostname\":\"ohos-account\",\"peer_auth_enabled\":{enabled},\
+                  \"peer_auth_key\":\"{pem}\"}}"
+            ))
+            .expect("valid connector config")
+        };
+
+        let on = config(true);
+        let keys =
+            crate::connector::peer_login_keys(on.peer_auth_enabled, on.peer_auth_key.as_ref());
+        let meta = crate::grpc::PeerMeta::default();
+        let params = login_params(&keys, &meta, "", "jwt");
+        assert_eq!(params.peer_keys.auth_pub_key.len(), 32, "32 raw bytes, not base64");
+        assert_eq!(params.peer_keys.auth_pub_key, key.public_key().to_vec());
+
+        let off = config(false);
+        let keys =
+            crate::connector::peer_login_keys(off.peer_auth_enabled, off.peer_auth_key.as_ref());
+        let params = login_params(&keys, &meta, "", "jwt");
+        assert!(
+            params.peer_keys.auth_pub_key.is_empty(),
+            "switch off ⇒ legacy login without authPubKey"
+        );
     }
 
     // ---- 2026-10-13: the session extend --------------------------------

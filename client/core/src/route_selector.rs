@@ -70,13 +70,20 @@
 //! - `skip_auto_apply` is consulted **only** for exit nodes (upstream
 //!   `applyExitNodeFilter`); it never disables a plain subnet route, and this
 //!   module does not invent such a bypass.
+//! - The connector owns the wiring: every applied NetworkMap and every live
+//!   selection update goes through `connector.rs`'s ONE entry
+//!   `effective_routes` = [`RouteSelector::reconcile_exit_nodes`] then
+//!   [`RouteSelector::filter_selected_exit_nodes`] (upstream
+//!   `updateRouteSelectorFromManagement` → `FilterSelectedExitNodes`), so the
+//!   single active exit comes from the reconcile's state write.
 //!
 //! ## Out of scope (deliberately)
 //!
 //! No IPv6 and no `-v6` exit pairing: the management parser rejects IPv6
 //! prefixes today ([`crate::network_map`]), so upstream `SyncPairedSelection` /
 //! `mirrorV6ExitPairSelections` has no input here. No DNS, no persistence, no
-//! NAPI/connector wiring, no compatibility layer for the upstream Go document
+//! NAPI surface and no connector dependency (the connector calls in; this
+//! module never calls out), no compatibility layer for the upstream Go document
 //! shape (see below).
 //!
 //! ## Persisted JSON shape (local state, snake_case)
@@ -181,6 +188,12 @@ pub struct LogicalNetwork<'a> {
     pub enabled: bool,
     /// True when the network is an IPv4 exit node (`0.0.0.0/0`).
     pub is_exit: bool,
+    /// True when management lets this network be applied automatically: at
+    /// least one candidate row carries `skip_auto_apply == false` — the exact
+    /// predicate [`RouteSelector::reconcile_exit_nodes`] uses (`any`, not just
+    /// the first HA candidate). Only exits consume it upstream; for a non-exit
+    /// network it is still the honest per-group aggregate of the flag.
+    pub auto_apply: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +545,7 @@ impl RouteSelector {
                     net.prefixes.push(route.network);
                 }
                 net.is_exit |= is_exit_route(route);
+                net.auto_apply |= !route.skip_auto_apply;
             } else {
                 out.push(LogicalNetwork {
                     net_id: route.net_id.as_str(),
@@ -539,6 +553,7 @@ impl RouteSelector {
                     candidate_count: 1,
                     enabled: self.is_selected(&route.net_id),
                     is_exit: is_exit_route(route),
+                    auto_apply: !route.skip_auto_apply,
                 });
             }
         }
@@ -1153,11 +1168,33 @@ mod tests {
         assert_eq!(view[0].prefixes, vec![Route { addr: [192, 168, 50, 0], prefix_len: 24 }]);
         assert!(!view[0].enabled);
         assert!(!view[0].is_exit);
+        assert!(view[0].auto_apply, "both HA candidates are auto-applicable");
         assert_eq!(view[1].net_id, "exit-a");
         assert_eq!(view[1].candidate_count, 1);
         assert!(view[1].enabled);
         assert!(view[1].is_exit);
+        assert!(view[1].auto_apply);
         assert_eq!(view[1].prefixes, vec![Route { addr: [0, 0, 0, 0], prefix_len: 0 }]);
+    }
+
+    /// `auto_apply` is the aggregate `reconcile_exit_nodes` uses: ANY candidate
+    /// row without `skip_auto_apply` makes the whole group auto-applicable, and
+    /// a group whose rows are all flagged reports false.
+    #[test]
+    fn logical_networks_auto_apply_aggregates_any_candidate() {
+        let routes = vec![
+            exit("exit-mixed", "id-skip", true),
+            exit("exit-mixed", "id-auto", false),
+            exit("exit-manual", "id-manual-1", true),
+            exit("exit-manual", "id-manual-2", true),
+        ];
+        let view = RouteSelector::new().logical_networks(&routes);
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].net_id, "exit-mixed");
+        assert_eq!(view[0].candidate_count, 2);
+        assert!(view[0].auto_apply, "one auto-applicable row is enough");
+        assert_eq!(view[1].net_id, "exit-manual");
+        assert!(!view[1].auto_apply, "every row is skip_auto_apply");
     }
 
     #[test]

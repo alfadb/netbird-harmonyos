@@ -467,6 +467,12 @@ export const PUBLIC_FIELD_KEYS: string[] = [
   'ice_sessions', 'ice_stopped', 'icesock_queued', 'icesock_ready',
   'icesock_taken', 'relay_foreign', 'relay_lanes', 'relay_opens',
   'relay_ready', 'supply_installed', 'supply_pending', 'supply_queued',
+  // L5 peer-auth diagnostics (the `peer_auth` section of the same native
+  // document): two booleans, the bound-token presence and the relay protocol
+  // token — NEVER the identity key or the token itself. They ride a THIRD
+  // `native_resource_sample` record, same closed-set discipline.
+  'peer_auth_bound_token', 'peer_auth_enabled', 'peer_auth_has_key',
+  'peer_auth_relay_protocol',
   // 2026-10-13 observability increment (device report §C/D/G1): the three
   // facts the shell could not persist before — `purpose` (the socket a supply
   // request asked for: dns/management/signal/relay), `mtu` (the effective
@@ -697,7 +703,31 @@ function isOpaqueRun(value: string): boolean {
   return true;
 }
 
+// The L5 peer-auth leaves are NAMED after credentials but are constructed as
+// booleans + one enum token only: client/core/src/connector.rs
+// `peer_auth_json()` emits {"enabled":bool,"has_key":bool,
+// "bound_token_present":bool|null,"relay_protocol":"v1"|"v2"|null}, and the
+// shell renders them as true/false/na/v1/v2. The key-name heuristic below
+// (/auth/, /key/, /token/) would otherwise redact all four of them on device.
+// The allowlist is EXACT names — never a prefix — so a future `peer_auth_key`
+// (the real PKCS#8 identity key) still hits the heuristic. Even an allowlisted
+// key is released only when its VALUE has one of the six safe shapes, so if the
+// core ever put key/token material under one of these four keys, it would not
+// pass this shape check.
+const PEER_AUTH_SAFE_KEYS: string[] = [
+  'peer_auth_enabled', 'peer_auth_has_key', 'peer_auth_bound_token',
+  'peer_auth_relay_protocol'
+];
+const PEER_AUTH_SAFE_VALUES: string[] = ['true', 'false', 'na', 'v1', 'v2', 'null'];
+
+function isPeerAuthSafeLeaf(key: string, value: string): boolean {
+  return PEER_AUTH_SAFE_KEYS.indexOf(key) >= 0 && PEER_AUTH_SAFE_VALUES.indexOf(value) >= 0;
+}
+
 export function looksSecret(key: string, value: string): boolean {
+  if (isPeerAuthSafeLeaf(key, value)) {
+    return false;
+  }
   const k: string = key.toLowerCase();
   if (k.indexOf('key') >= 0 || k.indexOf('token') >= 0 || k.indexOf('secret') >= 0 ||
     k.indexOf('pass') >= 0 || k.indexOf('credential') >= 0 || k.indexOf('auth') >= 0) {

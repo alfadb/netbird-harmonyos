@@ -106,8 +106,9 @@ import { RouteCatalog, RouteCatalogReadResult, RouteNetworkEntry, RouteSelection
   CATALOG_STATUS_UNAVAILABLE, CATALOG_STATUS_VERSION, REASON_UNKNOWN_ROUTE,
   RoutePreferencesError,
   routeSelectionClone, routeSelectionDefault, routeSelectionDeselectAll,
-  routeSelectionIsEnabled, routeSelectionKnownNetIds, routeSelectionRows,
-  routeSelectionSelectAll, routeSelectionToggle } from '../routes/NetBirdRoutePreferences';
+  routeSelectionIsEnabled, routeSelectionRows,
+  routeSelectionSelectAll, routeSelectionSelectAllReconciled,
+  routeSelectionToggleReconciled } from '../routes/NetBirdRoutePreferences';
 import { loadRouteSelection, readRouteCatalog,
   saveRouteSelection } from '../routes/NetBirdRouteStore';
 // The live-route IPC pair: the request is ONLY a notification (no selection copy
@@ -4047,7 +4048,12 @@ struct Index {
         ca_pem: caPem,
         relay_enabled: this.deviceRelayEnabled(),
         netbird_version: this.peerVersionName(),
-        os_version: this.peerOsVersion()
+        os_version: this.peerOsVersion(),
+        // S4 certificate posture: the app-private directory the enterprise
+        // delivers the posture PEM chain + PKCS#8 key to (shared filesDir, so
+        // the VPE start leg names the SAME directory). The shell never creates
+        // it; a missing/empty directory is the core's "no candidate" case.
+        cert_store_dir: `${getContext(this).filesDir}/netbird-cert-store`
       };
       const connectorConfig: string = buildConnectorConfigJson(device, false, null);
       this.accountLoginCommitting = true;
@@ -4259,7 +4265,10 @@ struct Index {
       ca_pem: caPem,
       relay_enabled: this.deviceRelayEnabled(),
       netbird_version: this.peerVersionName(),
-      os_version: this.peerOsVersion()
+      os_version: this.peerOsVersion(),
+      // S4 certificate posture: the SAME app-private directory the extension's
+      // start leg names (filesDir is shared by both processes).
+      cert_store_dir: `${getContext(this).filesDir}/netbird-cert-store`
     };
     return buildConnectorConfigJson(device, false, null);
   }
@@ -7150,7 +7159,8 @@ struct Index {
 
       Text('按网络（NetID）选择要走隧道的 IPv4 路由；同一网络的高可用候选始终一起开关。' +
         '改动立即保存并通知当前连接，离线时下次连接生效；切换瞬间可能短暂中断数据。' +
-        '当前版本不处理 DNS / IPv6，也不自动调整出口节点。')
+        '当前版本不处理 DNS / IPv6；出口节点由管理端按设置自动启用至多一个，' +
+        '手动选择优先，同一时刻只生效一个出口。')
         .fontSize(TYPE_CAPTION_FP)
         .fontColor($r('app.color.nb_text_secondary'))
         .width('100%')
@@ -7321,13 +7331,20 @@ struct Index {
     loadRouteSelection(getContext(this).filesDir, managementUrl)
       .then((stored: RouteSelection | null): void => {
         this.routeSelectionLoading = false;
-        if (this.routeUserEdited) {
-          // a switch was already moved while this read was in flight: the stored
-          // document is older than the user's wish and must not clobber it
+        if (this.routeUserEdited || this.routeWriteBusy) {
+          // a switch was already moved (or its write is in flight) while this
+          // read ran: the stored document is older than the user's wish and
+          // must not clobber it
           return;
         }
-        this.routeDraft = stored === null
-          ? routeSelectionDefault() : routeSelectionClone(stored);
+        // The catalog's `selection` is core's POST-RECONCILE state (at most one
+        // active exit). It outranks the raw persisted document here: the
+        // persisted document is pre-reconcile intent and would render two exits
+        // as on (or the auto-enabled one as off) until the user touches a switch.
+        const catalog: RouteCatalog | null = this.routeCatalog;
+        this.routeDraft = catalog !== null
+          ? routeSelectionClone(catalog.selection)
+          : (stored === null ? routeSelectionDefault() : routeSelectionClone(stored));
         this.routeLoadError = false;
         this.routeLoadErrorText = '';
       })
@@ -7342,8 +7359,10 @@ struct Index {
 
   // Offline catalog read (no native call), driven by the page's EXISTING 2 s
   // poll while the page is open plus one immediate read on open. It updates the
-  // list/status/stamp only — the LATEST DESIRED selection is never touched here,
-  // so a refresh can never discard a change the user just made.
+  // list/status/stamp, and — only while the user has not moved a switch and no
+  // write is in flight — re-seats the shown selection on core's post-reconcile
+  // `catalog.selection`. A refresh can therefore never discard a change the
+  // user just made; it just stops the exit rows from showing a stale verdict.
   private refreshRouteCatalog(): void {
     const managementUrl: string = this.configuredUrl;
     if (managementUrl.length === 0 || this.routeCatalogReading) {
@@ -7357,6 +7376,10 @@ struct Index {
         this.routeCatalogUrl = result.management_url;
         this.routeCatalogUpdatedAtMs = result.updated_at_ms;
         this.routeCatalog = result.catalog;
+        if (result.catalog !== null && !this.routeUserEdited && !this.routeWriteBusy &&
+          !this.routeLoadError) {
+          this.routeDraft = routeSelectionClone(result.catalog.selection);
+        }
       })
       .catch((_error: Error): void => {
         // readRouteCatalog answers a status token instead of throwing; this is
@@ -7502,8 +7525,16 @@ struct Index {
       return;
     }
     try {
-      this.routeApplyAction(routeSelectionToggle(this.routeDraft, netId,
-        routeSelectionKnownNetIds(catalog)));
+      // The switch target is the flip of the verdict currently shown. With the
+      // catalog in hand the toggle also enforces core's exit exclusivity: turning
+      // one exit ON deselects every other exit in the same write (upstream
+      // `select_routes_exclusive`), so the page cannot show two exits on and the
+      // persisted selection cannot make core's next reconcile pick the wrong one.
+      // Without a catalog this method keeps its original path (the early return
+      // above): it never guesses an exit verdict or a known-network set.
+      const enabled: boolean = !routeSelectionIsEnabled(this.routeDraft, netId);
+      this.routeApplyAction(
+        routeSelectionToggleReconciled(this.routeDraft, catalog, netId, enabled));
     } catch (error) {
       if (!(error instanceof RoutePreferencesError) || error.reason !== REASON_UNKNOWN_ROUTE) {
         // Not the known-network check: never dress another failure up as
@@ -7519,9 +7550,14 @@ struct Index {
   // 全部启用 / 全部停用 are GLOBAL verbs: they cover routes that do not exist
   // yet (the label under the stop button says exactly that). They are never a
   // batch over the currently visible NetIDs, and they write through just as
-  // immediately as a single switch.
+  // immediately as a single switch. 全部启用 mirrors core's immediate exit
+  // reconciliation (upstream `selectAllRoutes`): wiping the state must not
+  // re-activate two auto-applicable exits, so the auto-applicable one comes
+  // back alone and every management-disabled exit stays off.
   private routeEnableAll(): void {
-    this.routeApplyAction(routeSelectionSelectAll());
+    const catalog: RouteCatalog | null = this.routeCatalog;
+    this.routeApplyAction(catalog === null
+      ? routeSelectionSelectAll() : routeSelectionSelectAllReconciled(catalog));
   }
 
   private routeDisableAll(): void {

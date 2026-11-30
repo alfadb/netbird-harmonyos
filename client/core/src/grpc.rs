@@ -19,10 +19,11 @@
 //! | this API | wire field | evidence @ pinned commit |
 //! | --- | --- | --- |
 //! | `LoginParams::setup_key` | `LoginRequest.setupKey` (1) | management.proto L175-186 |
-//! | `LoginParams::meta` | `LoginRequest.meta: PeerSystemMeta` (2) | management.proto L257-278 |
+//! | `LoginParams::meta` | `LoginRequest.meta: PeerSystemMeta` (2) | management.proto L261-284 @v0.84.0 |
 //! | `LoginParams::jwt_token` | `LoginRequest.jwtToken` (3) | management.proto L181 |
 //! | `LoginParams::peer_keys.wg_pub_key` | `PeerKeys.wgPubKey: bytes` (2) | management.proto L190-196 |
 //! | `LoginParams::peer_keys.ssh_pub_key` | `PeerKeys.sshPubKey: bytes` (1) | management.proto L190-196 |
+//! | `LoginParams::peer_keys.auth_pub_key` | `PeerKeys.authPubKey: bytes` (3) | management.proto L196-197 (v0.84.0); 32 raw bytes, base64 only server-side (`peer_auth.go:25`) |
 //! | envelope `wgPubKey` | `EncryptedMessage.wgPubKey: string` (1) | `shared/management/client/grpc.go` `login()` (`c.key.PublicKey().String()`, i.e. base64) |
 //!
 //! Upstream quirk reproduced on purpose: `EncryptedMessage.wgPubKey` is the
@@ -33,12 +34,12 @@
 //! ## JWT reality (do not guess)
 //!
 //! `LoginResponse` = `{netbirdConfig, peerConfig, Checks, sessionExpiresAt}`
-//! (management.proto L280-293). It carries **no JWT**. The `jwtToken` is an
+//! (management.proto L286-299 @v0.84.0). It carries **no JWT**. The `jwtToken` is an
 //! INPUT (SSO token, management.proto L181); REST `/api/*` credentials come
 //! from the IdP/SSO flow (out of scope) or a PAT. "Session information" the
 //! response actually yields: `sessionExpiresAt` (3-state: unset → no info;
-//! set-zero → expiry disabled; set → absolute deadline; comment L288-291) and
-//! the peer's VPN config (`PeerConfig.address`, L404-426).
+//! set-zero → expiry disabled; set → absolute deadline; comment L294-297 @v0.84.0)
+//! and the peer's VPN config (`PeerConfig.address`, L414-436 @v0.84.0).
 //!
 //! ## Message-body encryption (N3-3): GetServerKey + NaCl crypto_box
 //!
@@ -118,13 +119,47 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::Status;
 
 /// Pinned upstream reference commit this module's protocol facts come from.
-pub const UPSTREAM_COMMIT: &str = "7e791d3e2972ddb763bb0e5c3bff4f9e14f70033";
+pub const UPSTREAM_COMMIT: &str = "22eac80ddcb056b2c4738309240bda2711bafd98";
 
 /// Generated protobuf + tonic stubs for `management.proto`
 /// (`$OUT_DIR/management.rs` — messages and client/server code in one
 /// file with tonic-prost-build 0.14 `compile_fds`).
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/management.rs"));
+}
+
+/// Maximum size of a DECODED incoming management gRPC message: 16 MiB.
+///
+/// Upstream raises the gRPC receive limit for the management client to
+/// `1024 * 1024 * 16` via `grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize
+/// (maxSize))` (`shared/management/client/grpc.go:38-45` — `EnvMaxRecvMsgSize`
+/// / `defaultMaxRecvMsgSize`, applied at :148-152 @ v0.84.0; already so in
+/// v0.81.4), overriding the gRPC library default of 4 MB. Only the RECV
+/// direction is raised upstream: `MaxCallSendMsgSize` is never set.
+///
+/// Why it matters here: tonic's client default is 4 MiB. A large account's
+/// legacy `NetworkMap` snapshot arrives as ONE `SyncResponse` frame; past
+/// 4 MiB tonic fails the frame with `OutOfRange`, which the sync loop treats
+/// as a stream break — it reconnects forever and never applies a snapshot.
+///
+/// tonic 0.14 exposes the limit on the GENERATED client
+/// (`ManagementServiceClient::max_decoding_message_size`), not on
+/// `Endpoint`; see [`management_stub`]. The signal client does NOT need it:
+/// upstream's `shared/signal/client/grpc.go` sets no `MaxCallRecvMsgSize`
+/// (v0.84.0), so its 4 MiB library default is intentional parity.
+pub const MAX_DECODING_MESSAGE_SIZE: usize = 1024 * 1024 * 16;
+
+/// Build the management stub with upstream's receive limit applied
+/// ([`MAX_DECODING_MESSAGE_SIZE`]). Both dial paths
+/// ([`ManagementGrpcClient::connect`],
+/// [`ManagementGrpcClient::connect_with_socket_source`]) go through this so
+/// the `Sync` stream — where the oversized frames actually show up — is
+/// covered too.
+fn management_stub(
+    channel: Channel,
+) -> proto::management_service_client::ManagementServiceClient<Channel> {
+    proto::management_service_client::ManagementServiceClient::new(channel)
+        .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,10 +231,16 @@ pub struct PeerKeySet {
     pub wg_pub_key: Vec<u8>,
     /// SSH public key (optional). Empty = omit.
     pub ssh_pub_key: Vec<u8>,
+    /// L2 peer-auth Ed25519 public key: **32 raw bytes**, NOT base64
+    /// (`PeerKeys.authPubKey`, management.proto field 3; management does the
+    /// base64 encoding server-side, `peer_auth.go:25`). Empty = omit (legacy
+    /// login). Whether it is populated is the connector's
+    /// `peer_auth_enabled` decision — this module only maps the field.
+    pub auth_pub_key: Vec<u8>,
 }
 
 /// Minimal peer system metadata (`PeerSystemMeta` subset,
-/// management.proto L257-278; unknown-to-us fields are simply not set).
+/// management.proto L261-284 @v0.84.0; unknown-to-us fields are simply not set).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerMeta {
     pub hostname: String,
@@ -225,6 +266,28 @@ pub struct LoginParams {
     pub meta: PeerMeta,
 }
 
+/// S1/S2（证书姿态）：从下发的 `repeated Checks` 里取出 certificate-posture
+/// 的 **challenge**（nonce + CA PEM）。
+///
+/// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 挂在
+/// `Checks.certificateChallenge` 上（management.proto L771-791），下发点是
+/// Login 响应（`server.go:795`）、首个 Sync 响应（`:1035`）与每次推送的
+/// update（`peer_update_handler.go:131`），全部 @v0.84.0。S1 只存 nonce；
+/// S2 需要 `caCertificates` 才能选链（`shared/management/certposture/chain.go:15-22`），
+/// 所以这里连同 CA 一起交出去（S3 才签名/上送）。
+///
+/// 一次响应可带多个 `Checks`（proto 是 repeated）：取第一个带非空 nonce 的
+/// challenge；空 nonce 视同未下发，不覆盖已有的有效 challenge。
+pub(crate) fn certificate_challenge(
+    checks: &[proto::Checks],
+) -> Option<proto::CertificateChallenge> {
+    checks
+        .iter()
+        .filter_map(|check| check.certificate_challenge.as_ref())
+        .find(|challenge| !challenge.nonce.is_empty())
+        .cloned()
+}
+
 /// How the `EncryptedMessage.body` is produced/consumed on `login`.
 ///
 /// Upstream ALWAYS encrypts (`grpc.go:595` `EncryptMessage`); the plaintext
@@ -245,13 +308,20 @@ pub enum LoginBodyMode {
 pub struct LoginOutcome {
     /// Full decoded response (netbirdConfig / peerConfig / checks included).
     pub response: proto::LoginResponse,
-    /// `sessionExpiresAt`, 3-state per management.proto L288-291:
+    /// `sessionExpiresAt`, 3-state per management.proto L294-297 @v0.84.0:
     /// `None` = field unset (no info — keep any deadline you had);
     /// `Some(0)` = explicit "expiry disabled"; `Some(t)` = absolute deadline
     /// in unix seconds.
     pub session_deadline_unix: Option<i64>,
-    /// The peer's assigned VPN IP (`PeerConfig.address`, L404-406), if set.
+    /// The peer's assigned VPN IP (`PeerConfig.address`, L414-416 @v0.84.0), if set.
     pub peer_address: Option<String>,
+    /// S1/S2（证书姿态）: the management certificate-posture challenge
+    /// (`LoginResponse.Checks.certificateChallenge`, management.proto
+    /// L771-791; upstream stamps it on the login reply at `server.go:795`
+    /// @v0.84.0). `None` = no challenge in this reply. S1 only stores it;
+    /// S2 uses `ca_certificates` to pick chains and `nonce` to sign — the
+    /// proof itself is sent by S3, nothing here signs.
+    pub certificate_challenge: Option<proto::CertificateChallenge>,
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +333,7 @@ pub struct LoginOutcome {
 ///
 /// | gRPC code | class | rationale |
 /// | --- | --- | --- |
-/// | Unauthenticated, PermissionDenied | `Auth` | credential/authorization rejected (upstream: invalid setup key → PermissionDenied, management.proto L33-35) |
+/// | Unauthenticated, PermissionDenied | `Auth` | credential/authorization rejected (upstream: invalid setup key → PermissionDenied, management.proto L12-14 @v0.84.0) |
 /// | InvalidArgument, NotFound, AlreadyExists, FailedPrecondition, OutOfRange, Aborted, Cancelled, Unimplemented | `Request` | the call itself was rejected |
 /// | Internal, Unknown, DataLoss, ResourceExhausted | `Server` | server-side failure |
 /// | Unavailable | `Network` | transient connectivity (server unreachable) |
@@ -416,7 +486,7 @@ impl ManagementGrpcClient {
             map_transport_error("connect", e)
         })?;
         Ok(ManagementGrpcClient {
-            stub: proto::management_service_client::ManagementServiceClient::new(channel),
+            stub: management_stub(channel),
             envelope_keys,
             request_timeout,
         })
@@ -451,7 +521,7 @@ impl ManagementGrpcClient {
             map_transport_error("connect(protected mgmt socket)", e)
         })?;
         Ok(ManagementGrpcClient {
-            stub: proto::management_service_client::ManagementServiceClient::new(channel),
+            stub: management_stub(channel),
             envelope_keys,
             request_timeout,
         })
@@ -465,7 +535,7 @@ impl ManagementGrpcClient {
         self.envelope_keys.clone()
     }
 
-    /// `ManagementService/GetServerKey` (management.proto L24, L314-320):
+    /// `ManagementService/GetServerKey` (management.proto L24, L320-327 @v0.84.0):
     /// the server's base64 WireGuard public key, used as the envelope peer
     /// key. Upstream wraps this with a 5s context (grpc.go:537-549); the
     /// deadline here is the client-wide `request_timeout` (Timeout class),
@@ -498,7 +568,7 @@ impl ManagementGrpcClient {
     /// flow (`client/internal/auth/auth.go` GetOAuthFlow).
     ///
     /// The `sessionExtend` parameter is provided natively by the pin
-    /// (v0.81.4, [`UPSTREAM_COMMIT`]); `proto/README.md` records the
+    /// (v0.84.0, [`UPSTREAM_COMMIT`]); `proto/README.md` records the
     /// byte-identical copy and its sha256.
     pub async fn get_pkce_authorization_flow(
         &mut self,
@@ -537,7 +607,7 @@ impl ManagementGrpcClient {
         self.login_with_mode(params, LoginBodyMode::Encrypted).await
     }
 
-    /// `ManagementService/Login` (management.proto L33-36, L175-186) with an
+    /// `ManagementService/Login` (management.proto L14, L175-186 @v0.84.0) with an
     /// explicit body mode. The encrypted path mirrors upstream
     /// `GrpcClient::login` (grpc.go:585-637): `GetServerKey` → seal body →
     /// send → open reply with the same server key. The peer identity on the
@@ -608,14 +678,24 @@ impl ManagementGrpcClient {
         }
         .map_err(|e| ManagementError::Parse(format!("LoginResponse decode failed: {e}")))?;
 
-        // 3-state sessionExpiresAt (management.proto L288-291).
+        // 3-state sessionExpiresAt (management.proto L294-297 @v0.84.0).
         let session_deadline_unix = response.session_expires_at.as_ref().map(|ts| ts.seconds);
         let peer_address = response
             .peer_config
             .as_ref()
             .map(|cfg| cfg.address.clone())
             .filter(|addr| !addr.is_empty());
-        Ok(LoginOutcome { response, session_deadline_unix, peer_address })
+        // S1/S2（证书姿态）: the same challenge the Sync stream carries rides
+        // the login reply's `Checks` (upstream `stampCertificateChallenges` on
+        // the login response, server.go:795 @v0.84.0). The whole challenge
+        // (nonce + CA PEM) is kept: S2 needs the CAs to pick a chain.
+        let certificate_challenge = certificate_challenge(&response.checks);
+        Ok(LoginOutcome {
+            response,
+            session_deadline_unix,
+            peer_address,
+            certificate_challenge,
+        })
     }
 
     /// `ManagementService/Register` — upstream `GrpcClient.Register`
@@ -649,6 +729,9 @@ impl ManagementGrpcClient {
             peer_keys: Some(proto::PeerKeys {
                 ssh_pub_key: params.peer_keys.ssh_pub_key.clone(),
                 wg_pub_key: params.peer_keys.wg_pub_key.clone(),
+                // L2: caller-decided (empty = legacy login; 32 raw bytes =
+                // peer-auth enabled with an identity key). NOT base64 here.
+                auth_pub_key: params.peer_keys.auth_pub_key.clone(),
             }),
             meta: Some(build_peer_system_meta(&params.meta)),
             dns_labels: Vec::new(),
@@ -666,12 +749,24 @@ impl ManagementGrpcClient {
     /// This only opens the stream (headers + first frame sent); frame
     /// consumption, decoding and reconnect policy live in
     /// [`crate::sync::SyncSession`].
+    ///
+    /// S3（证书姿态）: `certificate_proofs` is the proof cache of the current
+    /// challenge generation (`crate::connector::CertProofCache`). It rides the
+    /// first frame of EVERY (re)connect (upstream `attachCertificateProofs` in
+    /// the sync info callback, `engine.go:1352-1375`, `:1577` @v0.84.0). An
+    /// empty slice keeps the frame byte-identical to before S3.
     pub async fn open_sync_stream(
         &mut self,
         meta: &PeerMeta,
+        certificate_proofs: &[proto::CertificateProof],
         server_key: &EnvelopePublicKey,
     ) -> Result<tonic::Streaming<proto::EncryptedMessage>, ManagementError> {
-        let request = proto::SyncRequest { meta: Some(build_peer_system_meta(meta)) };
+        let request = proto::SyncRequest {
+            meta: Some(build_peer_system_meta_with_proofs(
+                meta,
+                certificate_proofs.to_vec(),
+            )),
+        };
         let body = crate::envelope::seal(server_key, &self.envelope_keys, &request.encode_to_vec())?;
         let envelope = proto::EncryptedMessage {
             wg_pub_key: self.envelope_keys.public_key_base64(),
@@ -689,6 +784,40 @@ impl ManagementGrpcClient {
         .await
         .map_err(|_| ManagementError::Timeout)??;
         Ok(response.into_inner())
+    }
+
+    /// `ManagementService/SyncMeta` — upstream `GrpcClient.SyncMeta`
+    /// (`shared/management/client/grpc.go:803-828` @v0.84.0): fetch the server
+    /// key, seal `SyncMetaRequest{meta}` (management.proto L170-173), send it,
+    /// and discard the PLAIN `Empty` reply (this RPC returns `Empty`, not an
+    /// envelope — `server.go:1250-1276`).
+    ///
+    /// S3（证书姿态）: `meta.certificate_proofs` carries the cache; management
+    /// verifies each proof and stores the PEM chains (`grpc/certposture.go:64-90`).
+    /// A failure is the caller's to swallow — the connector only logs it, the
+    /// Sync stream is a different RPC.
+    pub async fn sync_meta(&mut self, meta: proto::PeerSystemMeta) -> Result<(), ManagementError> {
+        let server_key = self.get_server_key().await?;
+        let request = proto::SyncMetaRequest { meta: Some(meta) };
+        let body = crate::envelope::seal(
+            &server_key,
+            &self.envelope_keys,
+            &request.encode_to_vec(),
+        )?;
+        let envelope = proto::EncryptedMessage {
+            wg_pub_key: self.envelope_keys.public_key_base64(),
+            body,
+            version: 0,
+        };
+        let _reply = tokio::time::timeout(self.request_timeout, async {
+            self.stub
+                .sync_meta(tonic::Request::new(envelope))
+                .await
+                .map_err(map_grpc_status)
+        })
+        .await
+        .map_err(|_| ManagementError::Timeout)??;
+        Ok(())
     }
 
     /// `ManagementService/Logout` — upstream `GrpcClient.Logout`
@@ -727,8 +856,8 @@ impl ManagementGrpcClient {
     /// `ManagementService/ExtendAuthSession` — upstream
     /// `GrpcClient.ExtendAuthSession` (grpc.go:662-699): seal
     /// `ExtendAuthSessionRequest{jwtToken, meta}` (fields 1/2,
-    /// management.proto L298-304) and open the sealed
-    /// `ExtendAuthSessionResponse{sessionExpiresAt}` (L306-310). Refreshes
+    /// management.proto L304-309 @v0.84.0) and open the sealed
+    /// `ExtendAuthSessionResponse{sessionExpiresAt}` (L312-318 @v0.84.0). Refreshes
     /// only the SSO session deadline; no network-map sync, no tunnel churn
     /// (grpc.go:658-661 comment, engine_authsession.go:72-107).
     ///
@@ -785,7 +914,7 @@ impl ManagementGrpcClient {
 /// 3-state semantics: `None` = field unset (no info — keep the deadline
 /// already anchored), `Some(0)` = explicit "expiry disabled / not SSO",
 /// `Some(t)` = absolute deadline in unix seconds
-/// (management.proto L306-310; decoding at engine_authsession.go:32-66).
+/// (management.proto L312-318 @v0.84.0; decoding at engine_authsession.go:32-66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtendAuthSessionOutcome {
     pub session_deadline_unix: Option<i64>,
@@ -828,6 +957,23 @@ pub fn build_peer_system_meta(meta: &PeerMeta) -> proto::PeerSystemMeta {
         netbird_version: meta.netbird_version.clone(),
         ..Default::default()
     }
+}
+
+/// [`build_peer_system_meta`] plus the certificate-posture proofs (S3).
+///
+/// Attached ONLY where upstream attaches them: the Sync first frame
+/// (`engine.go:1352-1375`, `:1577` @v0.84.0) and the `SyncMeta` request
+/// (`engine_certposture.go:375-390`). Login and ExtendAuthSession keep the
+/// proof-free [`build_peer_system_meta`] (upstream Login uses the un-attached
+/// `system.GetInfo`, `connect.go:826`). An empty `certificate_proofs` makes the
+/// wire bytes identical to a pre-S3 meta.
+pub fn build_peer_system_meta_with_proofs(
+    meta: &PeerMeta,
+    certificate_proofs: Vec<proto::CertificateProof>,
+) -> proto::PeerSystemMeta {
+    let mut wire = build_peer_system_meta(meta);
+    wire.certificate_proofs = certificate_proofs;
+    wire
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +1053,7 @@ mod tests {
             peer_keys: PeerKeySet {
                 wg_pub_key: b"BASE64WGKEY".to_vec(),
                 ssh_pub_key: b"SSHPUB".to_vec(),
+                auth_pub_key: Vec::new(),
             },
             meta: PeerMeta {
                 hostname: "ohos-dev".into(),
@@ -921,6 +1068,7 @@ mod tests {
         let keys = req.peer_keys.as_ref().expect("peer keys set");
         assert_eq!(keys.wg_pub_key, b"BASE64WGKEY".to_vec());
         assert_eq!(keys.ssh_pub_key, b"SSHPUB".to_vec());
+        assert!(keys.auth_pub_key.is_empty(), "authPubKey stays absent when not set");
         let meta = req.meta.as_ref().expect("meta set");
         assert_eq!(meta.hostname, "ohos-dev");
         assert_eq!(meta.go_os, "harmonyos");
@@ -930,12 +1078,73 @@ mod tests {
         assert_eq!(meta.os, "HarmonyOS");
         assert_eq!(meta.os_version, "26.0.0");
         assert_eq!(meta.netbird_version, "0.1.0");
+        assert!(
+            meta.certificate_proofs.is_empty(),
+            "Login never attaches certificate proofs (upstream connect.go:826 uses the un-attached GetInfo)"
+        );
         assert!(req.dns_labels.is_empty());
 
         // round-trip through the wire encoding used for EncryptedMessage.body
         let bytes = req.encode_to_vec();
         let decoded = proto::LoginRequest::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded.setup_key, "SETUP-KEY-1");
+    }
+
+    // L2: `PeerKeys.authPubKey` 是公钥的 **32 字节原始字节**（management 侧才
+    // base64，peer_auth.go:25）；不设置时保持空（legacy）。
+    #[test]
+    fn login_request_carries_raw_auth_pub_key() {
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pubkey = key.public_key();
+        assert_eq!(pubkey.len(), crate::peer_auth::AUTH_PUB_KEY_LEN);
+        let params = LoginParams {
+            peer_keys: PeerKeySet {
+                auth_pub_key: pubkey.to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let req = ManagementGrpcClient::build_login_request(&params);
+        let keys = req.peer_keys.as_ref().expect("peer keys set");
+        assert_eq!(keys.auth_pub_key.len(), 32, "32 raw bytes, not base64");
+        assert_eq!(keys.auth_pub_key, pubkey.to_vec());
+        assert_eq!(keys.auth_pub_key, key.public_key().to_vec());
+
+        // switch OFF path: no key set on the request
+        let off = ManagementGrpcClient::build_login_request(&LoginParams::default());
+        assert!(off.peer_keys.expect("peer keys set").auth_pub_key.is_empty());
+    }
+
+    /// S3（证书姿态）: the Sync first frame and the `SyncMeta` request carry the
+    /// cached proofs; the plain identity builder (Login / ExtendAuthSession)
+    /// stays proof-free, so those requests are byte-identical to before S3.
+    #[test]
+    fn peer_system_meta_proof_variant_attaches_only_when_asked() {
+        let meta = PeerMeta {
+            hostname: "ohos-dev".into(),
+            os_name: "harmonyos".into(),
+            os_version: "26.0.0".into(),
+            netbird_version: "0.1.0".into(),
+        };
+        let proofs = vec![proto::CertificateProof {
+            nonce: vec![0x5a; 40],
+            chain: vec![b"leaf-der".to_vec()],
+            sig_alg: "ed25519".into(),
+            signature: vec![1, 2, 3],
+        }];
+
+        let with = build_peer_system_meta_with_proofs(&meta, proofs.clone());
+        assert_eq!(with.hostname, "ohos-dev");
+        assert_eq!(with.certificate_proofs, proofs);
+
+        let plain = build_peer_system_meta(&meta);
+        assert!(
+            plain.certificate_proofs.is_empty(),
+            "the identity builder never attaches proofs"
+        );
+        // Protobuf encoding of an empty repeated field is byte-identical to a
+        // meta built before S3 — the no-cache path stays unchanged on the wire.
+        assert_eq!(plain.encode_to_vec(), build_peer_system_meta(&meta).encode_to_vec());
     }
 
     #[test]

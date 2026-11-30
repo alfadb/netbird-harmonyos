@@ -1035,7 +1035,7 @@ fn spawn_connector(
         )),
         wg,
         host.clone(),
-        ConnectorSecrets { setup_key: "SETUP-KEY-TEST-OK".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-TEST-OK".into(), ..Default::default() },
         PeerMeta {
             hostname: "ohos-n13-test".into(),
             os_name: "harmonyos".into(),
@@ -1053,6 +1053,7 @@ fn spawn_connector(
         relay_enabled,
         relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: test_private_key_b64(7),
+            peer_auth_key: None,
             materials: real_clock_materials(),
         }),
     );

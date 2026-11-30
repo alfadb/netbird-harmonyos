@@ -28,6 +28,18 @@
 //!   subscribe / graceful close) and clock deadlines (35s keepalive, token
 //!   expiry, `OpenConn` 30s timeouts).
 //!
+//! ## Protocol v2 (peer-auth L4) — credential form is connection state
+//!
+//! A [`RelayCredential::Legacy`] HMAC token advertises protocol v1 and sends
+//! the pre-v2 `Auth` frame byte for byte. A [`RelayCredential::Bound`]
+//! Management token advertises v2 and sends the length-prefixed envelope with
+//! a proof signed on EVERY dial over `(service=Relay, token, ts, dialed
+//! host)`; it never dials v1 (spec §3.5, upstream `client.go:487-513`). The
+//! server's AuthResponse version must not exceed the advertised one, and the
+//! version it selects stamps every later frame of the session. A credential
+//! refresh only replaces the stored value — the live session is NOT
+//! reconnected (the protocol has no in-band re-auth).
+//!
 //! ## Fail-closed decisions (each is deliberate and documented)
 //!
 //! - **URL**: only `rel://`→ws and `rels://`→wss, path pinned `/relay`.
@@ -42,7 +54,7 @@
 //! - **Token**: expiry is judged against the injected clock. An expired (or
 //!   malformed) token NEVER reaches the wire: the worker holds in
 //!   `Reconnecting` with class `TokenExpired` and dials nothing until
-//!   [`RelayClient::update_token`] supplies a fresh one (wakes instantly via
+//!   [`RelayClient::update_credential`] supplies a fresh one (wakes instantly via
 //!   a watch channel, otherwise re-checks on a bounded 60s cadence). While
 //!   Ready, an expiring token CLOSES the session (fail-closed). This is
 //!   STRICTER than upstream — NetBird keeps established sessions (the server
@@ -53,6 +65,13 @@
 //!   (`KeepaliveTimeout`) ⇒ reconnect. HealthChecks are answered with the
 //!   exact `01 05` echo (§5); the client never initiates one (the server
 //!   does, §5).
+//! - **Stalled writes**: every relay write is bounded by [`WRITE_TIMEOUT`]
+//!   (10s — upstream #8675 `dialer/ws/conn.go:17` and
+//!   `dialer/quic/conn.go:22`): a peer that stops draining ends the
+//!   session with `WriteTimeout`, the socket is dropped and the client
+//!   redials instead of parking forever. The reader task's `JoinHandle` is
+//!   owned by the session (`ReaderTask`), so no reader — and therefore no
+//!   socket — outlives a session that is stopped/aborted.
 //! - **Oversized frames**: a WS message > 8820 is a hard typed error ending
 //!   the session (increment-A decision inherited from `ws.rs`, not silently
 //!   dropped); outbound payloads exceeding the Transport ceiling are
@@ -90,8 +109,11 @@
 //! time); tests wire [`VirtualClock`], whose time moves ONLY when the test
 //! calls [`VirtualClock::advance`] — so "35s 判死", the 8s auth budget and
 //! the exact backoff sequence are asserted with zero real waiting and no
-//! sleep-masked races. Every wait is bounded (a clock deadline) and
-//! cancellable (drop / `stop()` / token-watch wake).
+//! sleep-masked races. Every session-level wait is bounded (a clock deadline)
+//! and cancellable (drop / `stop()` / token-watch wake). The ONE deliberate
+//! exception is [`WRITE_TIMEOUT`]: the socket write deadline models upstream's
+//! wall-clock timer on a stream that may not be draining at all, so it uses
+//! tokio's timer — the unit test drives it with `tokio::time::pause()`.
 //!
 //! ## Increment-D integration points (carrier for WG)
 //!
@@ -149,9 +171,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::hilog::emit;
+use crate::peer_auth::{build_proof_message, PeerAuthKey, SERVICE_RELAY};
 use crate::relay::{
-    AuthToken, Frame, PeerId, RelayError, MAX_MESSAGE_SIZE, MSG_AUTH, MSG_AUTH_RESPONSE,
-    HEADER_LEN, PEER_ID_SIZE,
+    encode_proof_extension, AuthToken, BoundAuthToken, Frame, PeerId, ProtocolVersion, RelayError,
+    RelayProof, HEADER_LEN, MAX_MESSAGE_SIZE, MSG_AUTH, MSG_AUTH_RESPONSE, PEER_ID_SIZE,
 };
 use crate::ws::{client_handshake, random_sec_websocket_key, WsClient, WsError, WsMessage};
 
@@ -177,6 +200,16 @@ pub const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// §6.2: `maxConcurrentServers` — concurrent dials per round, first win.
 pub const MAX_CONCURRENT_URLS: usize = 7;
+
+/// Per-write deadline on the relay socket (upstream #8675, v0.84.0):
+/// `shared/relay/client/dialer/ws/conn.go:17` — `const writeTimeout = 10 *
+/// time.Second` — with the SAME 10s deadline on the QUIC conn
+/// (`dialer/quic/conn.go:22`). Upstream arms `AfterFunc(writeTimeout,
+/// closeOnWriteTimeout)` (`ws/conn.go:46`, `quic/conn.go:52`) and CLOSES the
+/// connection when a write stalls; here a write that cannot complete in 10s
+/// ends the session typed ([`RelayErrorClass::WriteTimeout`]) and the client
+/// redials instead of pinning the reader task and the socket forever.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Transport frame fixed overhead: 2B header + 36B dst/sender id (§2.5).
 pub const TRANSPORT_FRAME_OVERHEAD: usize = HEADER_LEN + PEER_ID_SIZE;
@@ -207,9 +240,11 @@ pub fn backoff_delay(round: u32) -> Duration {
 // clock seam — the single time primitive of this module
 // ---------------------------------------------------------------------------
 
-/// Injectable clock/sleep seam. EVERY wait in this module goes through
-/// `sleep_until`; `now()` and `unix_now()` back the keepalive/backoff and
-/// token-expiry arithmetic respectively.
+/// Injectable clock/sleep seam. EVERY wait in this module's connection logic
+/// goes through `sleep_until`; `now()` and `unix_now()` back the
+/// keepalive/backoff and token-expiry arithmetic respectively. The single
+/// exception is [`WRITE_TIMEOUT`] (a wall-clock socket deadline — tokio's
+/// timer), see the module docs.
 pub trait RelayClock: Send + Sync + 'static {
     /// Monotonic logical time (keepalive deadlines, backoff, budgets).
     fn now(&self) -> Instant;
@@ -550,6 +585,9 @@ pub enum RelayErrorClass {
     ServerClosed,
     Io,
     KeepaliveTimeout,
+    /// A socket write did not complete within [`WRITE_TIMEOUT`] (upstream
+    /// #8675 write deadline): the session is dead and redials.
+    WriteTimeout,
     TokenExpired,
     ConnectionLost,
     OpenConnTimeout,
@@ -780,6 +818,25 @@ pub fn token_expiry_unix(token: &AuthToken) -> Option<u64> {
 
 pub fn token_validity(token: &AuthToken, unix_now: u64) -> TokenValidity {
     match token_expiry_unix(token) {
+        None => TokenValidity::Malformed,
+        Some(expires_at) => {
+            if unix_now >= expires_at {
+                TokenValidity::Expired { expired_for: Duration::from_secs(unix_now - expires_at) }
+            } else {
+                TokenValidity::Valid {
+                    expires_at_unix: expires_at,
+                    remaining: Duration::from_secs(expires_at - unix_now),
+                }
+            }
+        }
+    }
+}
+
+/// Token validity of EITHER credential form: the legacy ASCII payload parse
+/// or the bound token's `expiry u64be` (`token.go:25-29`). The gate itself is
+/// form-independent — an expired credential never reaches the wire.
+pub fn credential_validity(credential: &RelayCredential, unix_now: u64) -> TokenValidity {
+    match credential.expiry_unix() {
         None => TokenValidity::Malformed,
         Some(expires_at) => {
             if unix_now >= expires_at {
@@ -1213,6 +1270,10 @@ pub struct RelayStats {
     /// Outbound frames dropped before the wire (queue full / encode or
     /// write failure — bounded queues, upstream WG retransmits).
     pub outbound_dropped: u64,
+    /// Outbound writes abandoned at the [`WRITE_TIMEOUT`] deadline
+    /// (upstream #8675). The frame may be partially on the wire; the session
+    /// redials rather than reusing an undefined socket.
+    pub write_timeouts: u64,
     /// `send_to_peer` refused locally because the peer was offline.
     pub send_rejected_offline: u64,
     /// Inbound frames with an illegal type byte (dropped + kept,
@@ -1252,6 +1313,7 @@ impl Default for RelayStats {
             transport_tx_bytes: 0,
             inbound_dropped_full: 0,
             outbound_dropped: 0,
+            write_timeouts: 0,
             send_rejected_offline: 0,
             unknown_frames_rx: 0,
             peers_online_rx: 0,
@@ -1323,7 +1385,10 @@ struct SessionSlot {
 struct Shared {
     cfg: RelayClientConfig,
     stats: Mutex<RelayStats>,
-    token: Mutex<Option<AuthToken>>,
+    /// The current credential form. A refresh REPLACES it in place; a live
+    /// session is not reconnected (the protocol has no in-band re-auth), and
+    /// the next dial reads whatever is current.
+    credential: Mutex<Option<RelayCredential>>,
     token_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<bool>,
     network_tx: watch::Sender<u64>,
@@ -1335,6 +1400,11 @@ struct Shared {
     presence: Mutex<HashMap<PeerId, bool>>,
     /// Receiver half of the inbound Transport queue (`recv()` consumer).
     inbound: tokio::sync::Mutex<mpsc::Receiver<(PeerId, Vec<u8>)>>,
+    /// Test-only live reader-task count (drop-guard probe). The write-deadline
+    /// test proves the reader TASK disappeared, not merely that the reported
+    /// state moved away from `Ready`.
+    #[cfg(test)]
+    readers_alive: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -1406,6 +1476,80 @@ impl Shared {
     }
 }
 
+/// L5 diagnostic text — bound-token handshake refused by the relay.
+pub const PEER_AUTH_REJECTED_BOUND_DIAG: &str = "relay: peer-auth rejected — server closed \
+     on the v2 bound-token handshake (token signature, proof, hostname or peerID binding); \
+     check the relay's --peer-auth-public-keys / --peer-auth-hostnames";
+/// L5 diagnostic text — legacy v1 handshake refused (a relay with
+/// `--peer-auth-required` refuses every proof-less client).
+pub const PEER_AUTH_REJECTED_LEGACY_DIAG: &str = "relay: peer-auth rejected — server closed \
+     the legacy v1 handshake with no proof; a relay started with --peer-auth-required \
+     refuses every client that has no bound token (the peer-auth flag day is server-driven)";
+
+/// The credential a relay client presents, in exactly ONE form (upstream
+/// `auth/hmac/store.go:17-60`: one store holds either the legacy HMAC token
+/// or the Management bound token, never both).
+///
+/// The form decides the ADVERTISED protocol version and the handshake shape:
+/// a client holding a bound token advertises v2 and never dials v1
+/// (spec §3.5; upstream `client.go:487-513`).
+#[derive(Clone)]
+pub enum RelayCredential {
+    /// Legacy HMAC relay token (`[algo=1][sig 32B][ASCII expiry]`) → v1 Auth.
+    Legacy(AuthToken),
+    /// Management-issued bound token + our Ed25519 peer-auth key + the
+    /// canonical relay host the credential was built for → v2 Auth envelope
+    /// with a proof signed fresh on EVERY dial.
+    ///
+    /// The proof signs the host ACTUALLY dialed (`proof.go:42-56`), so a
+    /// multi-URL relay list produces one proof per host; the stored host is
+    /// the connector-observed one (config identity / diagnostics).
+    Bound(BoundAuthToken, PeerAuthKey, String),
+}
+
+impl RelayCredential {
+    /// Version this credential advertises on the wire: legacy ⇒ 1, bound ⇒ 2
+    /// (`client.go:489-513` returns exactly this as the advertised version).
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        match self {
+            RelayCredential::Legacy(_) => ProtocolVersion::V1,
+            RelayCredential::Bound(..) => ProtocolVersion::V2,
+        }
+    }
+
+    /// Expiry second for the fail-closed "never dial an expired credential"
+    /// gate. `None` = malformed legacy payload (fail-closed like expired).
+    pub fn expiry_unix(&self) -> Option<u64> {
+        match self {
+            RelayCredential::Legacy(token) => token_expiry_unix(token),
+            // The bound token carries `expiry u64be` (token.go:25-29); the
+            // client reads it without verifying the signature.
+            RelayCredential::Bound(token, _, _) => Some(token.expiry_unix()),
+        }
+    }
+
+    /// True when this credential must be presented in a v2 envelope. The
+    /// session path uses it to refuse a v1 dial outright.
+    pub fn is_bound(&self) -> bool {
+        matches!(self, RelayCredential::Bound(..))
+    }
+}
+
+/// Sensitive discipline: shape only — never token or key bytes.
+impl fmt::Debug for RelayCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RelayCredential::Legacy(_) => f.write_str("RelayCredential::Legacy(<redacted>)"),
+            RelayCredential::Bound(_, _, host) => f
+                .debug_struct("RelayCredential::Bound")
+                .field("token", &"<redacted>")
+                .field("key", &"<redacted>")
+                .field("host", host)
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for [`RelayClient::start`]. Defaults: [`SystemClock`] +
 /// [`ProtectedRelayDialer`] without a broker (fail closed until injected), no
 /// TLS connector — so `rels://` fails closed until one is injected.
@@ -1413,7 +1557,10 @@ pub struct RelayClientConfig {
     pub urls: Vec<RelayUrl>,
     /// Local peer id, derived from OUR WireGuard public key (§3.2).
     pub peer_id: PeerId,
-    pub token: AuthToken,
+    /// The ONE credential form this client presents (legacy v1 token or the
+    /// bound v2 token + proof key). Replaced on token refresh WITHOUT
+    /// reconnecting (`RelayClient::update_credential`).
+    pub credential: RelayCredential,
     pub clock: Arc<dyn RelayClock>,
     pub dialer: Arc<dyn RelayDialer>,
     pub tls: Option<Arc<dyn RelayTlsConnector>>,
@@ -1422,11 +1569,23 @@ pub struct RelayClientConfig {
 impl RelayClientConfig {
     /// Build from the management-synced `RelayServers` shape: `urls` as
     /// delivered, the local WG public key (base64 string form) and the
-    /// assembled token.
+    /// assembled LEGACY token (protocol v1). Bound-token clients use
+    /// [`RelayClientConfig::new_with_credential`].
     pub fn new(
         urls: &[String],
         wg_pubkey_b64: &str,
         token: AuthToken,
+    ) -> Result<Self, RelayClientError> {
+        Self::new_with_credential(urls, wg_pubkey_b64, RelayCredential::Legacy(token))
+    }
+
+    /// [`RelayClientConfig::new`] with an explicit credential form: a
+    /// [`RelayCredential::Bound`] client advertises protocol v2 and signs a
+    /// proof per dial; a [`RelayCredential::Legacy`] client stays v1.
+    pub fn new_with_credential(
+        urls: &[String],
+        wg_pubkey_b64: &str,
+        credential: RelayCredential,
     ) -> Result<Self, RelayClientError> {
         let mut parsed = Vec::with_capacity(urls.len());
         for url in urls {
@@ -1435,7 +1594,7 @@ impl RelayClientConfig {
         Ok(RelayClientConfig {
             urls: parsed,
             peer_id: PeerId::from_wg_pubkey_string(wg_pubkey_b64),
-            token,
+            credential,
             clock: Arc::new(SystemClock),
             dialer: Arc::new(ProtectedRelayDialer::default()),
             tls: None,
@@ -1465,7 +1624,7 @@ impl fmt::Debug for RelayClientConfig {
         f.debug_struct("RelayClientConfig")
             .field("urls", &self.urls.iter().map(|u| u.config_string()).collect::<Vec<_>>())
             .field("peer_id", &self.peer_id)
-            .field("token", &"<redacted>")
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -1490,7 +1649,7 @@ impl RelayClient {
         let (stop_tx, _stop_rx) = watch::channel(false);
         let (network_tx, _network_rx) = watch::channel(0u64);
         let shared = Arc::new(Shared {
-            token: Mutex::new(Some(cfg.token.clone())),
+            credential: Mutex::new(Some(cfg.credential.clone())),
             token_epoch_tx,
             stop_tx,
             network_tx,
@@ -1501,6 +1660,8 @@ impl RelayClient {
             session: Mutex::new(SessionSlot::default()),
             presence: Mutex::new(HashMap::new()),
             inbound: tokio::sync::Mutex::new(inbound_rx),
+            #[cfg(test)]
+            readers_alive: std::sync::atomic::AtomicUsize::new(0),
             cfg,
         });
         tokio::spawn(worker_main(shared.clone(), inbound_tx));
@@ -1548,17 +1709,39 @@ impl RelayClient {
     /// expired-token hold instantly. Per spec §6.1 a fresh token does NOT
     /// force a reconnect of a live session.
     pub fn update_token(&self, token: AuthToken) {
-        *self.shared.token.lock().expect("relay token lock") = Some(token);
+        self.update_credential(RelayCredential::Legacy(token));
+    }
+
+    /// Accept a freshly-synced credential of EITHER form (protocol v2 entry
+    /// point). Wakes the fail-closed expired-token hold instantly; per spec
+    /// §6.1 a fresh token does NOT force a reconnect of a live session.
+    pub fn update_credential(&self, credential: RelayCredential) {
+        *self.shared.credential.lock().expect("relay token lock") = Some(credential);
         let _ = self.shared.token_epoch_tx.send(1); // any change wakes holders
     }
 
     /// Judgement of the current token against the injected clock.
     pub fn token_validity(&self) -> TokenValidity {
-        let guard = self.shared.token.lock().expect("relay token lock");
+        let guard = self.shared.credential.lock().expect("relay token lock");
         match guard.as_ref() {
             None => TokenValidity::Missing,
-            Some(t) => token_validity(t, self.shared.clock().unix_now()),
+            Some(credential) => {
+                credential_validity(credential, self.shared.clock().unix_now())
+            }
         }
+    }
+
+    /// Whether the CURRENT credential is the bound (v2) form. `None` = no
+    /// credential is installed. The connector uses it to tell a same-form
+    /// renewal (refresh only) from a credential FORM change, which must
+    /// reconnect so the new form takes effect now (blocker D).
+    pub fn credential_is_bound(&self) -> Option<bool> {
+        self.shared
+            .credential
+            .lock()
+            .expect("relay token lock")
+            .as_ref()
+            .map(|credential| credential.is_bound())
     }
 
     /// Queue one outbound WG packet for `peer` (increment-D WG bind write
@@ -1770,6 +1953,7 @@ fn relay_class_token(class: RelayErrorClass) -> &'static str {
         RelayErrorClass::ServerClosed => "server-closed",
         RelayErrorClass::Io => "io",
         RelayErrorClass::KeepaliveTimeout => "keepalive-timeout",
+        RelayErrorClass::WriteTimeout => "write-timeout",
         RelayErrorClass::TokenExpired => "token-expired",
         RelayErrorClass::ConnectionLost => "connection-lost",
         RelayErrorClass::OpenConnTimeout => "open-conn-timeout",
@@ -1821,9 +2005,9 @@ async fn worker_main(shared: Arc<Shared>, inbound_tx: mpsc::Sender<(PeerId, Vec<
         }
         // ---- token gate: fail-closed BEFORE any wire byte ----
         'gate: loop {
-            let current = shared.token.lock().expect("relay token lock").clone();
+            let current = shared.credential.lock().expect("relay token lock").clone();
             let verdict =
-                current.as_ref().map(|t| token_validity(t, shared.clock().unix_now()));
+                current.as_ref().map(|c| credential_validity(c, shared.clock().unix_now()));
             match verdict {
                 Some(TokenValidity::Valid { .. }) => break 'gate,
                 _ => {
@@ -2072,6 +2256,97 @@ struct SessionCtx {
     inbound_tx: mpsc::Sender<(PeerId, Vec<u8>)>,
 }
 
+/// Canonical proof hostname from the host of the URL being dialed.
+///
+/// Blocker C: this is NOT a local implementation any more — it delegates to
+/// [`crate::peer_auth::normalize_proof_host`], the ONE rule the Signal path
+/// uses too. The port and IPv6 brackets are already gone by [`RelayUrl::host`];
+/// the shared rule then trims, lower-cases, drops one trailing dot and takes
+/// an address's canonical `netip` form, which is exactly what upstream
+/// `VerifyProof` demands of the WIRE host before the allow-list check
+/// (`proof.go:62-69`). An IDN host is refused (this crate has no punycode,
+/// spec §8 U4) instead of being signed in a spelling the server never accepts.
+pub(crate) fn normalize_proof_host(host: &str) -> Option<String> {
+    crate::peer_auth::normalize_proof_host(host).ok()
+}
+
+/// Build the ONE Auth frame of a dial (§3.5; upstream `client.go:487-513`).
+///
+/// - Legacy credential ⇒ v1 `Auth` with the assembled HMAC token.
+/// - Bound credential ⇒ v2 `AuthV2`: the bound token is length-prefixed and
+///   the extension area carries a proof signed NOW over
+///   `(SERVICE_RELAY = 1, token, ts, canonical host)` — the same message the
+///   Signal path signs, with `service = 1` separating the two so one cannot
+///   be replayed as the other (`proof.go:17-20`).
+///
+/// The proof is re-signed on EVERY dial (upstream `client.go:503`); a cached
+/// proof would carry a stale timestamp. The host signed is the host dialed,
+/// not the config's first URL: a multi-relay advertisement yields one proof
+/// per relay host.
+fn build_auth_frame(
+    peer_id: &PeerId,
+    credential: &RelayCredential,
+    url: &RelayUrl,
+    now_unix: u64,
+) -> Result<Frame, RelayError> {
+    match credential {
+        RelayCredential::Legacy(token) => {
+            Ok(Frame::Auth { peer_id: peer_id.clone(), token: token.clone() })
+        }
+        RelayCredential::Bound(token, key, _) => {
+            let host =
+                normalize_proof_host(url.host()).ok_or(RelayError::BadExtension("host-empty"))?;
+            // `build_proof_message` carries the host length in ONE byte
+            // (upstream `NormalizeHostname` rejects >255 before signing).
+            if host.len() > u8::MAX as usize {
+                return Err(RelayError::BadExtension("host-too-long"));
+            }
+            // Blocker B: proof assembly reports impossible lengths as ERRORS
+            // (the release build is `panic = "abort"`), never as assertions.
+            let msg = build_proof_message(SERVICE_RELAY, token.as_bytes(), now_unix, &host)
+                .map_err(|e| RelayError::BadExtension(match e {
+                    crate::peer_auth::PeerAuthError::TokenTooLong(_) => "token-too-long",
+                    crate::peer_auth::PeerAuthError::HostTooLong(_) => "host-too-long",
+                    crate::peer_auth::PeerAuthError::HostNotAscii => "host-not-ascii",
+                    _ => "proof-message",
+                }))?;
+            let signature = key.sign(&msg);
+            let ext =
+                encode_proof_extension(&RelayProof { timestamp_secs: now_unix, signature, host })?;
+            Ok(Frame::AuthV2 { peer_id: peer_id.clone(), token: token.clone(), ext })
+        }
+    }
+}
+
+/// Owns the reader task for the lifetime of one session.
+///
+/// The reader is the ONLY task touching the socket after the handshake, so a
+/// reader that outlives its session keeps the SOCKET alive with it — exactly
+/// what happened when `tokio::spawn(reader_loop(..))` was fire-and-forget:
+/// the worker's `join.abort()` cancelled only `run_session`, while a reader
+/// parked in a stalled write (and its socket) lived on forever.
+///
+/// Dropping this guard aborts the task, and an abort DROPS the session
+/// future, so the guard fires on EVERY exit path:
+/// 1. every `break` of the Ready loop in [`run_session`] (server close,
+///    keepalive death, token expiry, codec error, write timeout,
+///    `GracefulClose`, closed command channel);
+/// 2. the worker's network-switch `join.abort()` (`worker_main`);
+/// 3. the worker's stop fuse `join.abort()` after the 2s grace;
+/// 4. a panic/unwind inside the session task.
+///
+/// The reader normally exits FIRST by itself (dropping `io_tx`/`msg_tx`
+/// closes both of its channels); aborting an already finished task is a
+/// no-op. Deliberately NOT "wait the write deadline out" on teardown: the
+/// session is already over, so its socket is reclaimed now.
+struct ReaderTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Drive one connection to completion. Returns `(end_class, reached_ready)`
 /// — the second flag separates true reconnects (an established session
 /// broke) from failed attempts.
@@ -2113,13 +2388,13 @@ async fn run_session(
     // ---- Authenticating (§3) ----
     let auth_anchor = clock.now();
     shared.set_state(RelayState::Authenticating);
-    let token = match shared.token.lock().expect("relay token lock").clone() {
-        Some(t) => t,
+    let credential = match shared.credential.lock().expect("relay token lock").clone() {
+        Some(c) => c,
         None => return (RelayErrorClass::TokenExpired, false),
     };
-    let expires_at_unix = match token_validity(&token, clock.unix_now()) {
+    let expires_at_unix = match credential_validity(&credential, clock.unix_now()) {
         TokenValidity::Valid { expires_at_unix, .. } => expires_at_unix,
-        // Re-checked here so a token that expired between the worker gate
+        // Re-checked here so a credential that expired between the worker gate
         // and this point still never touches the wire.
         _ => {
             shared.observe_error(RelayErrorClass::TokenExpired);
@@ -2127,10 +2402,33 @@ async fn run_session(
             return (RelayErrorClass::TokenExpired, false);
         }
     };
-    let ws = {
+    // Spec §3.5: the advertised version is a property of the CREDENTIAL FORM.
+    // A bound token advertises 2 and its Auth is the v2 envelope; it can
+    // never be presented in a v1 frame.
+    let advertised = credential.protocol_version();
+    // §3.6: a failed handshake is a SILENT close. On the peer-auth path that
+    // silence is unhelpful, so name the mechanism in the log (no token or
+    // signature bytes — the class alone is the diagnostic).
+    //
+    // L5: the LEGACY form gets the same treatment. A relay started with
+    // `--peer-auth-required` refuses every client that presents no proof — a
+    // silent close that is indistinguishable from a bad HMAC on the wire, so
+    // the two most likely operational causes are named in the log.
+    let auth_rejected = || {
+        if credential.is_bound() {
+            emit(PEER_AUTH_REJECTED_BOUND_DIAG);
+        } else {
+            emit(PEER_AUTH_REJECTED_LEGACY_DIAG);
+        }
+        RelayErrorClass::AuthRejected
+    };
+    let (ws, selected) = {
         let mut ws = ws;
-        let auth = Frame::Auth { peer_id, token };
-        let bytes = match auth.encode() {
+        let auth = match build_auth_frame(&peer_id, &credential, &url, clock.unix_now()) {
+            Ok(frame) => frame,
+            Err(_) => return (RelayErrorClass::Codec, false),
+        };
+        let bytes = match auth.encode_with_version(advertised) {
             Ok(bytes) => bytes,
             Err(_) => return (RelayErrorClass::Codec, false),
         };
@@ -2153,7 +2451,7 @@ async fn run_session(
                 // the server says no); other transports errors keep their
                 // own classes.
                 let class = match &e {
-                    WsError::Eof => RelayErrorClass::AuthRejected,
+                    WsError::Eof => auth_rejected(),
                     other => ws_error_class(other),
                 };
                 return (class, false);
@@ -2165,8 +2463,24 @@ async fn run_session(
             // only read cancellation in this module). A WS ping arriving in
             // that exact window would poison the session — fail-closed
             // redial, by construction.
-            WsMessage::Binary(bytes) => match Frame::decode(&bytes) {
-                Ok(Frame::AuthResponse { instance_url }) => {
+            WsMessage::Binary(bytes) => {
+                // Verify the server selected no version above the one we
+                // advertised, then let the response's OWN version pick the
+                // layout (`ValidateSelectedVersion`, message.go:251-262).
+                let (frame, selected) = match Frame::decode_auth_response(&bytes, advertised) {
+                    Ok(pair) => pair,
+                    Err(RelayError::UnexpectedType(_)) | Err(RelayError::BadVersion(_)) => {
+                        return (RelayErrorClass::AuthProtocol, false);
+                    }
+                    Err(_) => return (RelayErrorClass::Codec, false),
+                };
+                let instance_url = match frame {
+                    Frame::AuthResponse { instance_url }
+                    | Frame::AuthResponseV2 { instance_url, .. } => instance_url,
+                    // Unreachable: decode_auth_response type-checks the frame.
+                    _ => return (RelayErrorClass::AuthProtocol, false),
+                };
+                {
                     // 0.0.34 (peer-status lag REPORT §5 F1): `relay.current_url`
                     // is rendered (详情页中继地址) — a REAL change of the
                     // effective session URL is an edge. The flag is set inside
@@ -2185,12 +2499,10 @@ async fn run_session(
                     if url_changed {
                         crate::status_events::edge("relay-url");
                     }
-                    ws
+                    (ws, selected)
                 }
-                Ok(_) => return (RelayErrorClass::AuthProtocol, false),
-                Err(_) => return (RelayErrorClass::Codec, false),
-            },
-            WsMessage::Closed(_) => return (RelayErrorClass::AuthRejected, false),
+            }
+            WsMessage::Closed(_) => return (auth_rejected(), false),
             WsMessage::Text(_) | WsMessage::Pong(_) => {
                 return (RelayErrorClass::AuthProtocol, false)
             }
@@ -2209,7 +2521,10 @@ async fn run_session(
     let (io_tx, io_rx) = mpsc::channel::<IoReq>(IO_CAP);
     // The reader owns the WsClient and ALL socket I/O from here on; the
     // session (and through it every caller) only sends I/O requests.
-    tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone()));
+    // `reader` OWNS the join handle: dropping it aborts the reader, so the
+    // reader can never outlive this session (see [`ReaderTask`]).
+    let reader =
+        ReaderTask(tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone(), selected)));
     let mut last_inbound = anchor;
     // Token expiry mapped onto the monotonic domain for the wake trigger,
     // anchored to the same instant (the authoritative check re-reads the
@@ -2309,9 +2624,32 @@ async fn run_session(
                     // the wire (the reader owns all frames_tx counting); if
                     // the reader died first, the teardown decision is
                     // unchanged.
+                    //
+                    // BOTH steps are bounded by [`WRITE_TIMEOUT`] (upstream
+                    // #8675): the close frame rides the same socket as every
+                    // other write, so a stalled wire must not keep this
+                    // session (and its socket) alive past the write
+                    // deadline. A timeout still exits with `Stopped` — the
+                    // teardown happened, only the close frame did not.
                     let (ack_tx, ack_rx) = oneshot::channel();
-                    if io_tx.send(IoReq::WriteCloseAndStop(Frame::Close, ack_tx)).await.is_ok() {
-                        let _ = ack_rx.await;
+                    let mut write_stalled = false;
+                    match tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        io_tx.send(IoReq::WriteCloseAndStop(Frame::Close, ack_tx)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => match tokio::time::timeout(WRITE_TIMEOUT, ack_rx).await {
+                            // Acked, or the reader died before acking: the
+                            // teardown decision is unchanged either way.
+                            Ok(_acked) => {}
+                            Err(_elapsed) => write_stalled = true,
+                        },
+                        Ok(Err(_reader_gone)) => {}
+                        Err(_elapsed) => write_stalled = true,
+                    }
+                    if write_stalled {
+                        shared.bump(|s| s.write_timeouts += 1);
                     }
                     break RelayErrorClass::Stopped;
                 }
@@ -2376,10 +2714,13 @@ async fn run_session(
             }
         }
     };
-    // The reader exits on its own once `io_tx`/`msg_tx` drop with this
-    // function (both channel-closes break its loop) — no abort, so an
-    // in-flight queued write always gets its chance before shutdown.
+    // Reap the reader: it owns the socket, so its task must not outlive this
+    // function (every exit path is listed on [`ReaderTask`]). Dropping
+    // `io_tx` first is the ordinary stop signal; the guard is the backstop
+    // for a reader parked in a stalled write. Frames still queued are dropped
+    // — the session is already over.
     drop(io_tx);
+    drop(reader);
     // Any op still parked on a waiter learns the session ended.
     for (_, (replies, _)) in waiters.drain() {
         for reply in replies {
@@ -2394,18 +2735,26 @@ async fn run_session(
 /// handshake. Reads are never cancelled mid-parse unless the session itself
 /// is over (the select below re-polls both arms; a write request simply
 /// interleaves between complete inbound messages — the wire is FIFO, so a
-/// Subscribe is always out before any answer can be processed).
+/// Subscribe is always out before any answer can be processed). Every WRITE
+/// is bounded by [`WRITE_TIMEOUT`]; a stalled write breaks the loop and ends
+/// the session (the socket is unusable after a cancelled write).
 async fn reader_loop(
     mut ws: WsClient<BoxStream>,
     msg_tx: mpsc::Sender<SessionMsg>,
     mut io_rx: mpsc::Receiver<IoReq>,
     shared: Arc<Shared>,
+    version: ProtocolVersion,
 ) {
+    // Test-only drop-guard probe: the write-deadline test asserts this reader
+    // TASK disappeared, not merely that the reported state moved.
+    #[cfg(test)]
+    let _probe = ReaderProbe::new(&shared);
     loop {
         tokio::select! {
             msg = ws.read_message() => {
                 let out = match msg {
-                    Ok(WsMessage::Binary(bytes)) => match Frame::decode(&bytes) {
+                    Ok(WsMessage::Binary(bytes)) => match Frame::decode_with_version(&bytes, version)
+                    {
                         Ok(frame) => SessionMsg::Frame(frame),
                         Err(RelayError::UnknownType(_)) => SessionMsg::UnknownFrame,
                         // §2.6: one relay frame per binary WS message;
@@ -2425,10 +2774,33 @@ async fn reader_loop(
             req = io_rx.recv() => match req {
                 None => break, // session over: stop owning the socket
                 Some(IoReq::Write(frame)) => {
-                    write_owned(&mut ws, &shared, frame).await;
+                    if matches!(
+                        write_owned(&mut ws, &shared, frame, version).await,
+                        WriteOutcome::TimedOut
+                    ) {
+                        // Upstream #8675: a write that cannot complete in 10s
+                        // means the peer stopped draining. Count it, tell the
+                        // session, and break so the socket is dropped.
+                        shared.bump(|s| s.write_timeouts += 1);
+                        let _ = msg_tx
+                            .send(SessionMsg::Ended(RelayErrorClass::WriteTimeout))
+                            .await;
+                        break;
+                    }
                 }
                 Some(IoReq::WriteCloseAndStop(frame, ack)) => {
-                    let _ = write_owned(&mut ws, &shared, frame).await;
+                    // Graceful teardown stays BEST EFFORT and bounded: a
+                    // close that never reaches the wire must not keep the
+                    // session alive. No Ended message here — the session is
+                    // already leaving with `Stopped`, and sending would
+                    // deadlock against its ack await if the msg queue were
+                    // full.
+                    if matches!(
+                        write_owned(&mut ws, &shared, frame, version).await,
+                        WriteOutcome::TimedOut
+                    ) {
+                        shared.bump(|s| s.write_timeouts += 1);
+                    }
                     let _ = ack.send(());
                     break;
                 }
@@ -2437,27 +2809,77 @@ async fn reader_loop(
     }
 }
 
+/// Result of one queued relay write.
+enum WriteOutcome {
+    /// Frame fully on the wire (frame/byte counters bumped).
+    Sent,
+    /// Dropped before it was fully on the wire (encode or I/O error).
+    Dropped,
+    /// The socket stalled past [`WRITE_TIMEOUT`]. The frame may be PARTIALLY
+    /// on the wire and the WS state is undefined — the caller ends the
+    /// session and never reuses the socket (upstream closes the conn).
+    TimedOut,
+}
+
+/// Test-only live-reader probe (see `Shared::readers_alive`).
+#[cfg(test)]
+struct ReaderProbe {
+    shared: Arc<Shared>,
+}
+
+#[cfg(test)]
+impl ReaderProbe {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.readers_alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ReaderProbe { shared: shared.clone() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReaderProbe {
+    fn drop(&mut self) {
+        self.shared.readers_alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Write one queued frame, counting it only when it is fully on the wire.
-async fn write_owned(ws: &mut WsClient<BoxStream>, shared: &Shared, frame: Frame) {
+/// The write is bounded by [`WRITE_TIMEOUT`] (upstream #8675): a stalled
+/// socket never pins the reader forever. A timed-out write leaves the frame
+/// partially on the wire and the WS state undefined — the caller ends the
+/// session instead of reusing the socket.
+async fn write_owned(
+    ws: &mut WsClient<BoxStream>,
+    shared: &Shared,
+    frame: Frame,
+    version: ProtocolVersion,
+) -> WriteOutcome {
     let frame_type = frame.msg_type();
     let payload_len = match &frame {
         Frame::Transport { payload, .. } => payload.len() as u64,
         _ => 0,
     };
-    let bytes = match frame.encode() {
+    let bytes = match frame.encode_with_version(version) {
         Ok(bytes) => bytes,
         Err(_) => {
             shared.bump(|s| s.outbound_dropped += 1);
-            return;
+            return WriteOutcome::Dropped;
         }
     };
-    if ws.write_binary(&bytes).await.is_ok() {
-        shared.bump(move |s| {
-            s.frames_tx[frame_type as usize] += 1;
-            s.transport_tx_bytes += payload_len;
-        });
-    } else {
-        shared.bump(|s| s.outbound_dropped += 1);
+    match tokio::time::timeout(WRITE_TIMEOUT, ws.write_binary(&bytes)).await {
+        Ok(Ok(())) => {
+            shared.bump(move |s| {
+                s.frames_tx[frame_type as usize] += 1;
+                s.transport_tx_bytes += payload_len;
+            });
+            WriteOutcome::Sent
+        }
+        Ok(Err(_)) => {
+            shared.bump(|s| s.outbound_dropped += 1);
+            WriteOutcome::Dropped
+        }
+        // Counted by the caller (one write_timeout per timed-out write; the
+        // frame is neither "sent" nor a pre-wire drop).
+        Err(_elapsed) => WriteOutcome::TimedOut,
     }
 }
 
@@ -2501,7 +2923,9 @@ fn classify_inbound(frame: Frame) -> InboundAction {
         Frame::PeersWentOffline { peer_ids } => InboundAction::PeersWentOffline { peer_ids },
         Frame::Close => InboundAction::EndSession,
         Frame::Auth { .. }
+        | Frame::AuthV2 { .. }
         | Frame::AuthResponse { .. }
+        | Frame::AuthResponseV2 { .. }
         | Frame::SubscribePeerState { .. }
         | Frame::UnsubscribePeerState { .. } => InboundAction::Ignore,
     }
@@ -2519,6 +2943,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     // Trait-scope imports for poll-method syntax on the duplex helpers.
     use tokio::io::{AsyncRead, AsyncWrite};
+
+    /// L5: a refused handshake is silent on the wire; both credential forms
+    /// must say "peer-auth rejected" in the device log so a server-side
+    /// `--peer-auth-required` flag day is diagnosable from the client side.
+    #[test]
+    fn peer_auth_rejection_diagnostics_cover_both_credential_forms() {
+        assert!(PEER_AUTH_REJECTED_BOUND_DIAG.contains("peer-auth rejected"));
+        assert!(PEER_AUTH_REJECTED_BOUND_DIAG.contains("--peer-auth-public-keys"));
+        assert!(PEER_AUTH_REJECTED_LEGACY_DIAG.contains("peer-auth rejected"));
+        assert!(PEER_AUTH_REJECTED_LEGACY_DIAG.contains("--peer-auth-required"));
+    }
 
     // ---- URL parsing ------------------------------------------------------
 
@@ -2736,6 +3171,12 @@ mod tests {
         eof: bool,
         closed_for_write: bool,
         waker: Option<std::task::Waker>,
+        /// The peer stopped draining the socket: every write into this half
+        /// parks (poll_write → Pending) until woken. Drives the 10s
+        /// per-write deadline (upstream #8675).
+        block_writes: bool,
+        /// Waker of a writer parked on `block_writes`.
+        write_waker: Option<std::task::Waker>,
     }
 
     #[derive(Clone)]
@@ -2776,7 +3217,7 @@ mod tests {
     impl tokio::io::AsyncWrite for DuplexEnd {
         fn poll_write(
             self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let this = self.get_mut();
@@ -2784,6 +3225,12 @@ mod tests {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
             }
             let mut peer = this.peer.lock().unwrap();
+            // The peer stopped reading: the writer PARKS in the socket, like
+            // a real TCP send buffer whose receiver never drains.
+            if peer.block_writes {
+                peer.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
             peer.incoming.extend_from_slice(buf);
             if let Some(w) = peer.waker.take() {
                 w.wake();
@@ -2860,6 +3307,10 @@ mod tests {
         /// Complete upgrade, consume the Auth frame, then answer NOTHING:
         /// drives the 8s AuthResponse budget deterministically.
         StallAuth,
+        /// Complete upgrade+Auth, then STOP draining the socket: every client
+        /// write parks in poll_write. Drives the 10s write deadline
+        /// (upstream #8675) deterministically on tokio's paused clock.
+        StallWrites,
         /// Complete upgrade+Auth, then push a HealthCheck every 10ms REAL
         /// time (test scaffolding only — the CLIENT clock stays virtual):
         /// keeps liveness alive while virtual time advances, so token
@@ -2881,6 +3332,10 @@ mod tests {
 
     enum DialPlan {
         Fail(&'static str),
+        /// A connect that never settles: the worker stays inside the dial
+        /// phase (bounded by the injected-clock `DIAL_TIMEOUT`), so the
+        /// PREVIOUS session's typed end class survives for the assertion.
+        Stall,
         Serve(ScriptMode),
     }
 
@@ -2904,6 +3359,7 @@ mod tests {
                         why,
                     )))
                 }),
+                DialPlan::Stall => Box::pin(std::future::pending()),
                 DialPlan::Serve(mode) => {
                     let (client_end, server_end) = duplex_pair();
                     let expect_peer = self.peer_id.clone();
@@ -3034,6 +3490,11 @@ mod tests {
                     .encode()
                     .expect("auth response encodes");
                     let _ = server_send(&mut io, &reply).await;
+                    if mode == ScriptMode::StallWrites {
+                        // Peer stops reading: the relay client's next write
+                        // parks in poll_write with no wake-up.
+                        io.my.lock().unwrap().block_writes = true;
+                    }
                     if mode == ScriptMode::Heartbeat {
                         // §5 server-side sender, shrunk for the test; dies
                         // with the duplex when the session/runtime ends.
@@ -3182,13 +3643,15 @@ mod tests {
         let shared = Arc::new(Shared {
             cfg,
             stats: Mutex::new(RelayStats { state, ..RelayStats::default() }),
-            token: Mutex::new(None),
+            credential: Mutex::new(None),
             token_epoch_tx: epoch_tx,
             network_tx,
             stop_tx,
             session: Mutex::new(SessionSlot::default()),
             presence: Mutex::new(HashMap::new()),
             inbound: tokio::sync::Mutex::new(in_rx),
+            #[cfg(test)]
+            readers_alive: std::sync::atomic::AtomicUsize::new(0),
         });
         drop(in_tx);
         (RelayClient { shared: shared.clone() }, shared)
@@ -3733,6 +4196,142 @@ mod tests {
         client.stop();
     }
 
+    // ---- upstream #8675: relay write deadline ------------------------------
+
+    /// v0.84.0 (#8675) gives every relay ws/quic write a 10s deadline. A peer
+    /// that stops draining must end the session typed and let the reader task
+    /// (the socket owner) be reaped — not park it forever.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_times_out_and_reaps_the_reader() {
+        let clock = VirtualClock::new(1_770_000_000);
+        let dialer = Arc::new(ScriptedDialer::new(PeerId::from_wg_pubkey_string(WG_PUBKEY)));
+        // Session 1 stalls; the fast reconnect's dial never settles, so no new
+        // reader is spawned and the previous session's class is not
+        // overwritten by a failed dial.
+        dialer.plan(
+            "stall-write",
+            [DialPlan::Serve(ScriptMode::StallWrites), DialPlan::Stall],
+        );
+        let client = started(&["rel://stall-write:1"], unit_token(1_770_003_600), &dialer, &clock);
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Ready, "ready").await;
+        assert_eq!(
+            client.shared.readers_alive.load(Ordering::SeqCst),
+            1,
+            "the live session owns exactly one reader task"
+        );
+
+        client.send_to_peer(&fixture_peer(41), b"never-drained").expect("send accepted");
+
+        // The write parks in the socket; drive tokio's paused clock one full
+        // deadline at a time (the first advance may land before the reader
+        // picked the write out of the queue, so repeat — bounded).
+        let mut ended = false;
+        for _ in 0..8 {
+            tokio::time::advance(WRITE_TIMEOUT).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if client.stats().last_error_class.is_some() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(
+            ended,
+            "a peer that stopped reading must end the session within WRITE_TIMEOUT \
+             (stats: {:?})",
+            client.stats()
+        );
+
+        // The worker records the typed class and re-dials; the stalled redial
+        // parks the worker INSIDE the dial phase, so no second reader is
+        // spawned and `last_error_class` is not overwritten.
+        let mut settled = false;
+        for _ in 0..1000 {
+            if client.stats().dial_attempts == 2
+                && client.state() == RelayState::Dialing
+                && client.shared.readers_alive.load(Ordering::SeqCst) == 0
+            {
+                settled = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(settled, "write-timeout session not fully reaped (stats: {:?})", client.stats());
+
+        let stats = client.stats();
+        assert_eq!(stats.last_error_class, Some(RelayErrorClass::WriteTimeout));
+        assert_eq!(stats.write_timeouts, 1, "exactly one write hit the deadline");
+        assert_eq!(stats.reconnects, 1, "a Ready session ended ⇒ reconnect");
+        assert_eq!(stats.dial_attempts, 2, "fast re-dial after the timeout");
+        assert_eq!(
+            stats.frames_tx[MSG_TRANSPORT as usize], 0,
+            "the frame never fully reached the wire"
+        );
+        // Receiver-side evidence: the stalled peer never read the datagram.
+        assert_eq!(dialer.session_rx_counts(), vec![0], "peer never drained the socket");
+        // No reader task (and therefore no socket) outlived the session.
+        assert_eq!(client.shared.readers_alive.load(Ordering::SeqCst), 0);
+
+        client.stop();
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Dead, "terminal dead").await;
+    }
+
+    /// The other half of the orphan-reader bug: `stop()`'s 2s join fuse calls
+    /// `join.abort()` on `run_session` while the reader is parked in a stalled
+    /// write. The session-owned guard must abort the READER too (before its
+    /// own write deadline would fire) — otherwise the reader and the socket
+    /// survive the stop.
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_a_write_is_stalled_reaps_the_reader() {
+        let clock = VirtualClock::new(1_770_000_000);
+        let dialer = Arc::new(ScriptedDialer::new(PeerId::from_wg_pubkey_string(WG_PUBKEY)));
+        dialer.plan("stall-stop", [DialPlan::Serve(ScriptMode::StallWrites)]);
+        let client = started(&["rel://stall-stop:1"], unit_token(1_770_003_600), &dialer, &clock);
+        wait_for(Duration::from_secs(5), || client.state() == RelayState::Ready, "ready").await;
+
+        client.send_to_peer(&fixture_peer(42), b"never-drained").expect("send accepted");
+        // 1s < WRITE_TIMEOUT: the write is parked, not timed out.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            client.shared.readers_alive.load(Ordering::SeqCst),
+            1,
+            "the reader is parked in the stalled write, still alive"
+        );
+
+        client.stop();
+        // Stop propagation + the worker's 2s join fuse + teardown all fit in
+        // 8s virtual, i.e. BEFORE the parked write's own 10s deadline: the
+        // reader can only disappear because the abort reaped it.
+        let mut reaped = false;
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            if client.state() == RelayState::Dead
+                && client.shared.readers_alive.load(Ordering::SeqCst) == 0
+            {
+                reaped = true;
+                break;
+            }
+        }
+        assert!(
+            reaped,
+            "stop must abort the reader parked in a write (stats: {:?})",
+            client.stats()
+        );
+        let stats = client.stats();
+        assert_eq!(stats.last_error_class, Some(RelayErrorClass::Stopped));
+        assert_eq!(
+            stats.write_timeouts, 0,
+            "the reader was aborted BEFORE its own write deadline"
+        );
+    }
+
     // ---- sensitive discipline ----------------------------------------------
 
     #[test]
@@ -3754,13 +4353,15 @@ mod tests {
             shared: Arc::new(Shared {
                 cfg,
                 stats: Mutex::new(RelayStats::default()),
-                token: Mutex::new(Some(token)),
+                credential: Mutex::new(Some(RelayCredential::Legacy(token))),
                 token_epoch_tx: epoch_tx,
                 network_tx,
                 stop_tx,
                 session: Mutex::new(SessionSlot::default()),
                 presence: Mutex::new(HashMap::new()),
                 inbound: tokio::sync::Mutex::new(in_rx),
+                #[cfg(test)]
+                readers_alive: std::sync::atomic::AtomicUsize::new(0),
             }),
         };
         drop(in_tx);
@@ -3796,4 +4397,192 @@ mod tests {
         }
     }
     impl<T> Pipe for T {}
+
+    // ---- L4b: credential form → advertised version → proof per dial ------
+
+    /// Fabricated 141-byte bound token binding `wg_pub` and `auth_pub`
+    /// (algo 2, keyID 42, expiry 1_780_000_000). NOT signed — the codec never
+    /// verifies it; the e2e tests mint a real Management-signed one.
+    fn unit_bound_token(wg_pub: &[u8; 32], auth_pub: &[u8; 32]) -> BoundAuthToken {
+        let mut bytes = vec![0u8; 141];
+        bytes[0] = crate::peer_auth::ALGO_ED25519;
+        bytes[1..65].copy_from_slice(&[0x5A; 64]);
+        bytes[65..69].copy_from_slice(&42u32.to_be_bytes());
+        bytes[69..77].copy_from_slice(&1_780_000_000u64.to_be_bytes());
+        bytes[77..109].copy_from_slice(wg_pub);
+        bytes[109..141].copy_from_slice(auth_pub);
+        BoundAuthToken::from_bytes(&bytes).expect("fabricated bound token")
+    }
+
+    #[test]
+    fn credential_form_decides_the_advertised_version() {
+        let key = PeerAuthKey::generate().expect("key");
+        let legacy = RelayCredential::Legacy(unit_token(1_770_003_600));
+        let bound =
+            RelayCredential::Bound(unit_bound_token(&[7u8; 32], &key.public_key()), key, "r".into());
+        assert_eq!(legacy.protocol_version(), ProtocolVersion::V1);
+        assert_eq!(bound.protocol_version(), ProtocolVersion::V2);
+        assert!(!legacy.is_bound());
+        assert!(bound.is_bound());
+
+        // Bound expiry comes from the payload u64be, legacy from the ASCII
+        // payload: both feed the SAME fail-closed gate.
+        assert_eq!(bound.expiry_unix(), Some(1_780_000_000));
+        assert_eq!(legacy.expiry_unix(), Some(1_770_003_600));
+        assert!(matches!(
+            credential_validity(&bound, 1_780_000_000),
+            TokenValidity::Expired { .. }
+        ));
+        assert!(matches!(
+            credential_validity(&bound, 1_779_999_999),
+            TokenValidity::Valid { .. }
+        ));
+    }
+
+    #[test]
+    fn proof_host_is_lower_cased_and_stripped_of_the_trailing_dot() {
+        assert_eq!(normalize_proof_host("Relay.Example.COM."), Some("relay.example.com".into()));
+        assert_eq!(normalize_proof_host("  relay.example.com  "), Some("relay.example.com".into()));
+        assert_eq!(normalize_proof_host("127.0.0.1"), Some("127.0.0.1".into()));
+        // IPv6 literals keep their colons (brackets/port are gone upstream of
+        // this helper: RelayUrl::host strips them) and take the canonical
+        // compressed form — blocker C: the Signal path signs the same bytes.
+        assert_eq!(normalize_proof_host("::1"), Some("::1".into()));
+        assert_eq!(normalize_proof_host("2001:0DB8:0:0:0:0:0:1"), Some("2001:db8::1".into()));
+        assert_eq!(normalize_proof_host("::ffff:10.0.0.1"), Some("10.0.0.1".into()));
+        assert_eq!(normalize_proof_host(" . "), None);
+        assert_eq!(normalize_proof_host(""), None);
+        // A host that still carries brackets is not a proof host (the caller
+        // strips them); the shared rule refuses it instead of reinterpreting.
+        assert_eq!(normalize_proof_host("[::1]"), None);
+    }
+
+    /// Blocker C on the PRODUCTION relay path: the AuthV2 proof signs the same
+    /// canonical host the Signal path signs for an expanded IPv6 literal.
+    #[test]
+    fn bound_credential_signs_the_canonical_ipv6_host() {
+        use crate::relay::decode_proof_extension;
+
+        let key = PeerAuthKey::generate().expect("key");
+        let token = unit_bound_token(&[7u8; 32], &key.public_key());
+        let credential = RelayCredential::Bound(token, key, String::new());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+        let url = RelayUrl::parse("rels://[2001:0db8:0:0:0:0:0:1]:443").expect("url");
+        let frame = build_auth_frame(&peer_id, &credential, &url, 1_770_000_000).expect("frame");
+        let Frame::AuthV2 { ext, .. } = frame else {
+            panic!("a bound credential always builds AuthV2");
+        };
+        let proof = decode_proof_extension(&ext)
+            .expect("extension parses")
+            .expect("proof entry present");
+        assert_eq!(
+            proof.host, "2001:db8::1",
+            "the relay proof must sign the canonical host, not the dialed spelling"
+        );
+        // And the same input spells identically through the shared rule the
+        // Signal proof uses.
+        assert_eq!(
+            crate::signal::normalize_signal_hostname("2001:0db8:0:0:0:0:0:1").unwrap(),
+            proof.host
+        );
+    }
+
+    #[test]
+    fn bound_credential_builds_the_v2_envelope_with_a_fresh_verifiable_proof() {
+        use crate::peer_auth::build_proof_message;
+        use crate::relay::decode_proof_extension;
+        use ring::signature::{UnparsedPublicKey, ED25519};
+
+        let key = PeerAuthKey::generate().expect("key");
+        let auth_pub = key.public_key();
+        let wg_pub = [7u8; 32];
+        let token = unit_bound_token(&wg_pub, &auth_pub);
+        let credential =
+            RelayCredential::Bound(token.clone(), key, "first.example".to_string());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+
+        // Dialed host in UPPER CASE with a trailing dot and a non-default
+        // port: the proof must carry the canonical host only.
+        let url = RelayUrl::parse("rels://Relay.Example.COM.:28443").expect("url");
+        let frame = build_auth_frame(&peer_id, &credential, &url, 1_770_000_000).expect("frame");
+        assert_eq!(frame.version(), ProtocolVersion::V2, "bound ⇒ v2, never v1");
+        let (ext, bytes) = match &frame {
+            Frame::AuthV2 { peer_id: id, token: tok, ext } => {
+                assert_eq!(id, &peer_id);
+                assert_eq!(tok.as_bytes(), token.as_bytes());
+                (ext.clone(), tok.to_bytes())
+            }
+            other => panic!("bound credential must build AuthV2, got {other:?}"),
+        };
+        let proof = decode_proof_extension(&ext)
+            .expect("extension parses")
+            .expect("proof entry present");
+        assert_eq!(proof.host, "relay.example.com");
+        assert_eq!(proof.timestamp_secs, 1_770_000_000);
+        // The signature is over the SAME message the Signal path signs, with
+        // service=Relay (1) — replaying it as a Signal proof fails.
+        let msg = build_proof_message(
+            crate::peer_auth::SERVICE_RELAY,
+            &bytes,
+            1_770_000_000,
+            "relay.example.com",
+        )
+        .expect("proof message");
+        UnparsedPublicKey::new(&ED25519, auth_pub)
+            .verify(&msg, &proof.signature)
+            .expect("proof verifies against the credential key");
+        let signal_msg = build_proof_message(
+            crate::peer_auth::SERVICE_SIGNAL,
+            &bytes,
+            1_770_000_000,
+            "relay.example.com",
+        )
+        .expect("proof message");
+        assert!(UnparsedPublicKey::new(&ED25519, auth_pub)
+            .verify(&signal_msg, &proof.signature)
+            .is_err());
+
+        // A v2 envelope can never be stamped v1 and vice versa.
+        assert_eq!(frame.encode_with_version(ProtocolVersion::V1), Err(RelayError::BadVersion(1)));
+        let legacy_frame = build_auth_frame(
+            &peer_id,
+            &RelayCredential::Legacy(unit_token(1_770_003_600)),
+            &url,
+            1_770_000_000,
+        )
+        .expect("legacy frame");
+        assert_eq!(legacy_frame.version(), ProtocolVersion::V1);
+        assert_eq!(
+            legacy_frame.encode_with_version(ProtocolVersion::V2),
+            Err(RelayError::BadVersion(2))
+        );
+    }
+
+    #[test]
+    fn each_dial_signs_its_own_timestamp_and_dialed_host() {
+        use crate::relay::decode_proof_extension;
+
+        let key = PeerAuthKey::generate().expect("key");
+        let token = unit_bound_token(&[7u8; 32], &key.public_key());
+        let credential = RelayCredential::Bound(token, key, "first.example".into());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+        let one = RelayUrl::parse("rel://relay-one.example:80").unwrap();
+        let two = RelayUrl::parse("rel://relay-two.example:80").unwrap();
+
+        let first =
+            build_auth_frame(&peer_id, &credential, &one, 1_770_000_000).expect("first dial");
+        let second =
+            build_auth_frame(&peer_id, &credential, &two, 1_770_000_005).expect("second dial");
+        let (Frame::AuthV2 { ext: ext1, .. }, Frame::AuthV2 { ext: ext2, .. }) = (&first, &second)
+        else {
+            panic!("both dials must be v2 Auth frames");
+        };
+        let p1 = decode_proof_extension(ext1).unwrap().unwrap();
+        let p2 = decode_proof_extension(ext2).unwrap().unwrap();
+        assert_eq!(p1.host, "relay-one.example");
+        assert_eq!(p2.host, "relay-two.example");
+        assert_eq!(p1.timestamp_secs, 1_770_000_000);
+        assert_eq!(p2.timestamp_secs, 1_770_000_005);
+        assert_ne!(p1.signature, p2.signature, "a host/ts change must re-sign");
+    }
 }

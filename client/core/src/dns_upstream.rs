@@ -6,6 +6,7 @@ use hickory_proto::{
     serialize::binary::{BinDecodable, BinDecoder},
 };
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     os::fd::{FromRawFd, IntoRawFd},
@@ -15,11 +16,28 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, UdpSocket},
+    task::JoinSet,
+    time::Instant,
 };
 
 // Official upstream.go:92 UpstreamTimeout; shared by supply, I/O and TC retry.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
+// `pub(crate)` for the group-query observation: a lone member keeps ONLY this
+// bound (Official upstream.go:407-425 tryRace), and its line must state it.
+pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
+// Official upstream.go:100-107 (@v0.84.0, #8643): one race per group shares
+// this deadline, and raceMinPerUpstreamTimeout floors the stagger between
+// members so the first two never start back to back.
+pub(crate) const GROUP_DEADLINE: Duration = Duration::from_secs(5);
+const MIN_STAGGER: Duration = Duration::from_secs(2);
 const MAX_WIRE: usize = u16::MAX as usize;
+
+/// The stagger share of one group race: `max(deadline / len, 2 s)`
+/// (Official upstream.go:100-107 `raceMinPerUpstreamTimeout`). Shared with the
+/// group-start observation line so the reported `stagger_ms=` is exactly the
+/// value the race uses — never a second, drifting copy of the formula.
+pub(crate) fn stagger_share(len: usize, deadline: Duration) -> Duration {
+    (deadline / len.max(1) as u32).max(MIN_STAGGER)
+}
 
 #[derive(Debug)]
 pub struct DnsExchange {
@@ -227,6 +245,67 @@ impl DnsUpstream {
             if matches(&wire, header, questions) {
                 return Ok(wire);
             }
+        }
+    }
+}
+/// Official upstream.go:405-460 (@v0.84.0, #8643) staggered group race.
+///
+/// The first member starts at once; each later one starts when its predecessor
+/// fails or `max(deadline / len, raceMinPerUpstreamTimeout 2 s)` elapses. An
+/// earlier member keeps waiting when a later one starts, so a reply slower than
+/// its stagger share is still used; the first `Some` wins and cancels the rest.
+/// `None` means the whole group spent `deadline` without a usable answer.
+/// A group of one keeps only its per-exchange bound (callers skip this path).
+pub(crate) async fn race_staggered<T, F, Fut>(
+    len: usize,
+    deadline: Duration,
+    mut attempt: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = Option<T>> + Send + 'static,
+{
+    if len == 0 {
+        return None;
+    }
+    let deadline_at = Instant::now() + deadline;
+    let stagger = stagger_share(len, deadline);
+    let mut tasks = JoinSet::new();
+    let mut next = 0usize;
+    let mut next_start = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= deadline_at {
+            // The group deadline ends the race even with members in flight.
+            tasks.abort_all();
+            return None;
+        }
+        if next < len && now >= next_start {
+            tasks.spawn(attempt(next));
+            next += 1;
+            next_start = now + stagger;
+            continue;
+        }
+        if tasks.is_empty() {
+            return None;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline_at) => {
+                tasks.abort_all();
+                return None;
+            }
+            _ = tokio::time::sleep_until(next_start), if next < len => {}
+            result = tasks.join_next() => match result {
+                Some(Ok(Some(answer))) => {
+                    // First usable answer wins; the rest are cancelled.
+                    tasks.abort_all();
+                    return Some(answer);
+                }
+                // A failure frees the next slot immediately (upstream startNext).
+                Some(Ok(None)) | Some(Err(_)) => next_start = Instant::now(),
+                None => {}
+            },
         }
     }
 }

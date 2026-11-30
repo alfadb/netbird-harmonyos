@@ -205,7 +205,12 @@ pub struct NameServer {
 
 /// Connection servers from `SyncResponse.netbirdConfig` (`NetbirdConfig`
 /// message; consumed upstream in updateNetbirdConfig engine.go:1128-1186).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `Debug` is hand-written (T0 review §6, suggestion E): `auth_token` and the
+/// legacy relay pair are credentials, so they are reduced to lengths. The TURN
+/// list is reduced to a count for the same reason (each entry carries a
+/// `password`); the STUN/signal server values are public routing material.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct NetbirdServers {
     /// STUN URIs (`stuns[].uri`).
     pub stuns: Vec<String>,
@@ -217,6 +222,28 @@ pub struct NetbirdServers {
     pub signal: Option<String>,
     /// Relay servers (`relay`, consumed upstream at engine.go:1144).
     pub relay: Option<RelayServers>,
+    /// Bound peer-auth token (`NetbirdConfig.authToken`, v0.84.0 field 7,
+    /// proto L347-349): opaque bytes issued by management, **empty = none**.
+    /// Kept next to the signal URI so L3 can read it from the SAME config the
+    /// signal link is armed from (L2 only carries it; it injects no metadata).
+    /// When set it replaces the legacy relay token fields — the priority is
+    /// decided by the connector's `peer_auth_enabled` switch, not here.
+    pub auth_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for NetbirdServers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NetbirdServers")
+            .field("stuns", &self.stuns)
+            .field("turns", &format_args!("<redacted {} servers>", self.turns.len()))
+            .field("signal", &self.signal)
+            .field("relay", &self.relay.as_ref().map(|relay| format!("{relay:?}")))
+            .field(
+                "auth_token",
+                &format_args!("<redacted {} bytes>", self.auth_token.len()),
+            )
+            .finish()
+    }
 }
 
 /// One TURN server (`ProtectedHostConfig`).
@@ -231,7 +258,11 @@ pub struct TurnServer {
 }
 
 /// Relay server set (`RelayConfig`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written (T0 review §6, suggestion E): the bound `auth_token`
+/// and the legacy `token_payload`/`token_signature` pair are credentials —
+/// lengths only, never content. The URL list is public routing material.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayServers {
     /// Relay URLs (`urls`, field 1).
     pub urls: Vec<String>,
@@ -239,6 +270,31 @@ pub struct RelayServers {
     pub token_payload: String,
     /// Auth token signature (`tokenSignature`, field 3).
     pub token_signature: String,
+    /// Bound peer-auth token copied from `NetbirdConfig.authToken` (the
+    /// `RelayConfig` message itself has no such field). Empty = none. Both
+    /// forms may be retained at once (defensive: upstream never double-sends,
+    /// `peer_auth.go:39-46`); the connector picks one by its switch.
+    pub auth_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for RelayServers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RelayServers")
+            .field("urls", &self.urls)
+            .field(
+                "token_payload",
+                &format_args!("<redacted {} chars>", self.token_payload.len()),
+            )
+            .field(
+                "token_signature",
+                &format_args!("<redacted {} chars>", self.token_signature.len()),
+            )
+            .field(
+                "auth_token",
+                &format_args!("<redacted {} bytes>", self.auth_token.len()),
+            )
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +491,11 @@ impl NetbirdServers {
                 urls: r.urls.clone(),
                 token_payload: r.token_payload.clone(),
                 token_signature: r.token_signature.clone(),
+                // field 7 of NetbirdConfig, NOT of RelayConfig — carried on the
+                // relay seam so `relay_apply` can see both forms at once.
+                auth_token: cfg.auth_token.clone(),
             }),
+            auth_token: cfg.auth_token.clone(),
         }
     }
 }
@@ -733,6 +793,8 @@ mod tests {
             }),
             flow: None,
             metrics: None,
+            // v0.84.0 field: empty = no bound token (legacy)
+            auth_token: Vec::new(),
         };
         let servers = NetbirdServers::from_proto(&cfg);
         assert_eq!(servers.stuns, vec!["stun:stun.netbird.io:3478"]);
@@ -743,7 +805,94 @@ mod tests {
         let relay = servers.relay.expect("relay");
         assert_eq!(relay.urls, vec!["rels://relay.netbird.io:443"]);
         assert_eq!(relay.token_payload, "payload");
+        assert!(relay.auth_token.is_empty(), "no bound token in this config");
+        assert!(servers.auth_token.is_empty(), "no bound token in this config");
         // default has no servers at all
         assert_eq!(NetbirdServers::from_proto(&proto::NetbirdConfig::default()), NetbirdServers::default());
+    }
+
+    // L2: `NetbirdConfig.authToken`（v0.84.0 field 7）原样解码成不透明字节；
+    // legacy relay 两字段缺失时它们保持空（由 connector 决定走绑定路径）。
+    #[test]
+    fn auth_token_is_decoded_without_legacy_token_fields() {
+        let token: Vec<u8> = (0..crate::peer_auth::AUTH_TOKEN_SIZE as u8).collect();
+        let cfg = proto::NetbirdConfig {
+            relay: Some(proto::RelayConfig {
+                urls: vec!["rels://relay.netbird.io:443".into()],
+                ..Default::default()
+            }),
+            auth_token: token.clone(),
+            ..Default::default()
+        };
+        let servers = NetbirdServers::from_proto(&cfg);
+        assert_eq!(servers.auth_token, token, "NetbirdConfig.authToken decoded verbatim");
+        let relay = servers.relay.expect("relay");
+        assert_eq!(relay.urls, vec!["rels://relay.netbird.io:443"]);
+        assert!(relay.token_payload.is_empty(), "legacy payload absent");
+        assert!(relay.token_signature.is_empty(), "legacy signature absent");
+        assert_eq!(relay.auth_token, token, "relay seam carries the bound token");
+    }
+
+    // L2: 上游永不双发（peer_auth.go:39-46），但本仓防御性定义：两者同现时
+    // 都保留在结构里，由 connector 按开关决定优先级。
+    #[test]
+    fn auth_token_and_legacy_token_fields_are_both_retained() {
+        let token = vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        let cfg = proto::NetbirdConfig {
+            relay: Some(proto::RelayConfig {
+                urls: vec!["rels://relay.netbird.io:443".into()],
+                token_payload: "legacy-payload".into(),
+                token_signature: "legacy-signature".into(),
+            }),
+            auth_token: token.clone(),
+            ..Default::default()
+        };
+        let servers = NetbirdServers::from_proto(&cfg);
+        assert_eq!(servers.auth_token, token);
+        let relay = servers.relay.expect("relay");
+        assert_eq!(relay.token_payload, "legacy-payload");
+        assert_eq!(relay.token_signature, "legacy-signature");
+        assert_eq!(relay.auth_token, token);
+    }
+
+    /// 建议 E（T0 评审 §6）：派生的 Debug 会把绑定 token 与 legacy 签名的
+    /// 正文整个打印出来。两处都要手写脱敏 Debug：只留长度/类型。
+    #[test]
+    fn server_debug_never_prints_token_or_signature_material() {
+        let bound = vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        let servers = NetbirdServers {
+            stuns: vec!["stun:stun.example.net:3478".into()],
+            turns: Vec::new(),
+            signal: Some("https://signal.example.net:10000".into()),
+            relay: Some(RelayServers {
+                urls: vec!["rels://relay.example.net:443".into()],
+                token_payload: "1700000000".into(),
+                token_signature: "bGVnYWN5LXNpZ25hdHVyZS1ieXRlcw==".into(),
+                auth_token: bound.clone(),
+            }),
+            auth_token: bound.clone(),
+        };
+
+        let debug = format!("{servers:?}");
+        // The derived form printed `auth_token: [165, 165, ...]` and the whole
+        // legacy pair; none of that may survive.
+        assert!(!debug.contains("165, 165"), "Debug leaked the bound token: {debug}");
+        assert!(
+            !debug.contains("bGVnYWN5LXNpZ25hdHVyZS1ieXRlcw"),
+            "Debug leaked the legacy signature: {debug}"
+        );
+        assert!(!debug.contains("1700000000"), "Debug leaked the legacy payload: {debug}");
+        // Allowed: field names, lengths and the public routing material.
+        assert!(debug.contains("auth_token"), "{debug}");
+        assert!(debug.contains("141"), "the redacted token reports its length: {debug}");
+        assert!(debug.contains("rels://relay.example.net:443"), "{debug}");
+        assert!(debug.contains("https://signal.example.net:10000"), "{debug}");
+
+        // The relay set is redacted on its own too (it is a public model).
+        let relay_debug = format!("{:?}", servers.relay.as_ref().expect("relay"));
+        assert!(!relay_debug.contains("165, 165"), "{relay_debug}");
+        assert!(!relay_debug.contains("bGVnYWN5LXNpZ25hdHVyZS1ieXRlcw"), "{relay_debug}");
+        assert!(!relay_debug.contains("1700000000"), "{relay_debug}");
+        assert!(relay_debug.contains("141"), "{relay_debug}");
     }
 }

@@ -592,7 +592,7 @@ async fn connector_status_reflects_fed_device_and_stop_tears_it_down() {
         Arc::new(NeverFactory),
         slot_end.slot.clone(),
         Arc::new(netbird_core::connector::LoggingConfigApplier),
-        ConnectorSecrets { setup_key: "N7-TEST-SETUP-KEY".into() },
+        ConnectorSecrets { setup_key: "N7-TEST-SETUP-KEY".into(), ..Default::default() },
         netbird_core::grpc::PeerMeta {
             hostname: "n7-test".into(),
             os_name: "harmonyos".into(),
@@ -819,7 +819,7 @@ async fn status_json_attributes_the_session_to_the_right_peer() {
         Arc::new(NeverFactory),
         slot_end.slot.clone(),
         Arc::new(netbird_core::connector::LoggingConfigApplier),
-        ConnectorSecrets { setup_key: "N7-TEST-SETUP-KEY".into() },
+        ConnectorSecrets { setup_key: "N7-TEST-SETUP-KEY".into(), ..Default::default() },
         netbird_core::grpc::PeerMeta {
             hostname: "n7-test".into(),
             os_name: "harmonyos".into(),

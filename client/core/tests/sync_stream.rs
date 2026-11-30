@@ -31,6 +31,11 @@
 //! 6. the components wire format (`version=1` + NetworkMapEnvelope) is an
 //!    explicit error; a SyncResponse without NetworkMap yields
 //!    `network_map: None` with the 3-state deadline semantics preserved
+//! 7. a single frame LARGER than tonic's 4 MiB default decodes: the
+//!    management channel carries upstream's 16 MiB receive limit
+//!    (`defaultMaxRecvMsgSize`, `shared/management/client/grpc.go:38-45`
+//!    @ v0.84.0), so a large-account legacy NetworkMap does not fail the
+//!    stream with `OutOfRange` → `Closed` → endless reconnect
 //!
 //! NetworkMap decode boundaries (empty peers / unknown future fields /
 //! missing fields) are pinned at the unit level in `src/network_map.rs`.
@@ -44,12 +49,14 @@ use netbird_core::backoff::{Clock, ExponentialBackoff, Rng};
 use netbird_core::envelope::{self, EnvelopeKeyPair, EnvelopePublicKey};
 use netbird_core::grpc::proto::management_service_server::{ManagementService, ManagementServiceServer};
 use netbird_core::grpc::proto::{
-    Empty, EncryptedMessage, ExtendAuthSessionRequest, ExtendAuthSessionResponse, PeerSystemMeta,
-    ServerKeyResponse, SyncRequest, SyncResponse,
+    CertificateProof, Empty, EncryptedMessage, ExtendAuthSessionRequest, ExtendAuthSessionResponse,
+    PeerSystemMeta, ServerKeyResponse, SyncMetaRequest, SyncRequest, SyncResponse,
 };
-use netbird_core::grpc::{GrpcTransport, ManagementGrpcClient, PeerMeta};
+use netbird_core::grpc::{
+    build_peer_system_meta_with_proofs, GrpcTransport, ManagementGrpcClient, PeerMeta,
+};
 use netbird_core::management::ManagementError;
-use netbird_core::sync::{SyncSession, SyncStreamError, SyncUpdate};
+use netbird_core::sync::{CertificateProofSource, SyncSession, SyncStreamError, SyncUpdate};
 use prost::Message as _;
 use prost_types::Timestamp;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -162,6 +169,24 @@ fn client_keys() -> EnvelopeKeyPair {
     EnvelopeKeyPair::generate().expect("client key pair")
 }
 
+/// S3 证书姿态: a fixed proof cache for the first-frame attachment tests.
+struct FixedProofSource(Vec<CertificateProof>);
+
+impl CertificateProofSource for FixedProofSource {
+    fn certificate_proofs(&self) -> Vec<CertificateProof> {
+        self.0.clone()
+    }
+}
+
+fn cached_proof(nonce: u8) -> CertificateProof {
+    CertificateProof {
+        nonce: vec![nonce; 40],
+        chain: vec![b"leaf-der".to_vec()],
+        sig_alg: "ed25519".into(),
+        signature: b"signature".to_vec(),
+    }
+}
+
 async fn connect_plain(addr: std::net::SocketAddr, keys: EnvelopeKeyPair) -> ManagementGrpcClient {
     ManagementGrpcClient::connect(
         &format!("http://{addr}"),
@@ -264,6 +289,10 @@ struct SyncMock {
     extend_calls: Arc<Mutex<Vec<CapturedExtend>>>,
     /// None → reply the default sealed response; Some → fail with status.
     extend_fail: Arc<Mutex<Option<Status>>>,
+    /// Decoded `SyncMetaRequest.meta` per SyncMeta call (S3 证书姿态).
+    sync_meta_calls: Arc<Mutex<Vec<PeerSystemMeta>>>,
+    /// None → reply Plain `Empty`; Some → fail with this status.
+    sync_meta_fail: Arc<Mutex<Option<Status>>>,
 }
 
 impl Default for SyncMock {
@@ -276,6 +305,8 @@ impl Default for SyncMock {
             logout_fail: Arc::new(Mutex::new(None)),
             extend_calls: Arc::new(Mutex::new(Vec::new())),
             extend_fail: Arc::new(Mutex::new(None)),
+            sync_meta_calls: Arc::new(Mutex::new(Vec::new())),
+            sync_meta_fail: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -335,6 +366,23 @@ impl ManagementService for SyncMock {
             });
         }
         Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
+
+    /// S3 证书姿态: upstream `Server.SyncMeta` decodes `SyncMetaRequest{meta}`
+    /// (`server.go:1250-1276` @v0.84.0) and replies a PLAIN `Empty`.
+    async fn sync_meta(&self, request: Request<EncryptedMessage>) -> Result<Response<Empty>, Status> {
+        let env = request.into_inner();
+        if let Some(status) = self.sync_meta_fail.lock().expect("sync meta fail lock").clone() {
+            return Err(status);
+        }
+        let plaintext = decrypt_body(&self.keys, &env)?;
+        let req = SyncMetaRequest::decode(plaintext.as_slice()).map_err(|e| {
+            Status::invalid_argument(format!("body is not SyncMetaRequest: {e}"))
+        })?;
+        if let Some(meta) = req.meta {
+            self.sync_meta_calls.lock().expect("sync meta calls lock").push(meta);
+        }
+        Ok(Response::new(Empty {}))
     }
 
     async fn logout(&self, request: Request<EncryptedMessage>) -> Result<Response<Empty>, Status> {
@@ -438,6 +486,8 @@ fn base_snapshot() -> SyncResponse {
             }),
             flow: None,
             metrics: None,
+            // v0.84.0 field; this client does not implement peer-auth.
+            auth_token: Vec::new(),
         }),
         network_map: Some(netbird_core::grpc::proto::NetworkMap {
             serial: 5,
@@ -571,6 +621,10 @@ async fn sync_first_frame_and_updates_decode_in_order() {
         meta.capabilities.is_empty(),
         "we do not advertise PeerCapabilityComponentNetworkMap"
     );
+    assert!(
+        meta.certificate_proofs.is_empty(),
+        "no proof cache → the first frame carries no certificate proofs (S3 boundary)"
+    );
     drop(seen);
 
     // three updates, in order, decoded into the minimal model
@@ -625,6 +679,62 @@ async fn sync_first_frame_and_updates_decode_in_order() {
     let dns3 = map3.dns.as_ref().expect("dns 3");
     assert!(!dns3.service_enable);
     assert!(dns3.name_server_groups.is_empty());
+}
+
+/// S3 证书姿态: the Sync first frame carries the cached certificate proofs
+/// (`attachCertificateProofs`, `engine_certposture.go:204-214` @v0.84.0); the
+/// server REALLY decrypts them from the sealed first frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_first_frame_carries_cached_certificate_proofs() {
+    let mock = SyncMock::default();
+    mock.sync_script.lock().expect("script").push_back(SyncStep::UpdatesThen(
+        vec![base_snapshot()],
+        None,
+    ));
+    let addr = spawn_mock(mock.clone()).await;
+
+    let proof = cached_proof(0x66);
+    let mut session = SyncSession::new(connect_plain(addr, client_keys()).await, peer_meta())
+        .with_certificate_proofs(Arc::new(FixedProofSource(vec![proof.clone()])));
+    session.connect().await.expect("connect");
+
+    let seen = mock.sync_connects.lock().expect("connects");
+    let meta = seen[0].meta.as_ref().expect("meta present");
+    assert_eq!(
+        meta.certificate_proofs,
+        vec![proof],
+        "the cached certificate proof rides the Sync first frame"
+    );
+    drop(seen);
+
+    let update = session.next_update().await.expect("updates still decode");
+    assert_eq!(update.network_map.as_ref().expect("map").serial, 5);
+}
+
+/// S3 证书姿态: SyncMeta is its own RPC — a server rejection of the proofs
+/// surfaces the mapped class and leaves the Sync stream delivering updates
+/// (the connector only logs the failure; `engine_certposture.go:375-390`).
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_sync_meta_does_not_disturb_the_sync_stream() {
+    let mock = SyncMock::default();
+    *mock.sync_meta_fail.lock().expect("sync meta fail") = Some(Status::internal("bad proof"));
+    mock.sync_script.lock().expect("script").push_back(SyncStep::UpdatesThen(
+        vec![base_snapshot()],
+        None,
+    ));
+    let addr = spawn_mock(mock.clone()).await;
+
+    let client = connect_plain(addr, client_keys()).await;
+    let mut meta_client = client.clone();
+    let mut session = SyncSession::new(client, peer_meta());
+    session.connect().await.expect("connect");
+
+    let meta = build_peer_system_meta_with_proofs(&peer_meta(), vec![cached_proof(0x42)]);
+    let err = meta_client.sync_meta(meta).await.expect_err("the server rejects SyncMeta");
+    assert!(matches!(err, ManagementError::Server { status: 13 }), "got {err:?}");
+
+    let update = session.next_update().await.expect("the Sync stream still delivers");
+    assert_eq!(update.network_map.as_ref().expect("map").serial, 5);
 }
 
 /// A mid-stream break surfaces as a `Closed` error carrying the mapped gRPC
@@ -908,5 +1018,56 @@ async fn response_without_network_map_keeps_deadline_semantics() {
         update.session_deadline_unix,
         Some(0),
         "set-zero is Some(0) = explicit expiry-disabled (3-state)"
+    );
+}
+
+/// One Sync frame larger than tonic's 4 MiB default must still decode.
+///
+/// Upstream's management client raises the gRPC receive limit to 16 MiB
+/// (`EnvMaxRecvMsgSize` / `defaultMaxRecvMsgSize = 1024*1024*16`,
+/// `shared/management/client/grpc.go:38-45` @ v0.84.0; also so in v0.81.4),
+/// overriding the gRPC library default of 4 MB. A large account's legacy
+/// NetworkMap snapshot exceeds 4 MiB in a SINGLE frame; with the tonic
+/// default the client fails that frame with `OutOfRange` (`Closed` here),
+/// which the retry loop treats as just another stream break — it reconnects
+/// forever and never applies a snapshot.
+///
+/// The oversized peer FQDN is payload only: conversion keeps it verbatim
+/// (`PeerInfo::from_proto`), so what this test pins is the decode boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_sync_frame_decodes() {
+    const BIG_FQDN: usize = 5 * 1024 * 1024;
+    let mut snapshot = base_snapshot();
+    if let Some(map) = snapshot.network_map.as_mut() {
+        map.serial = 9;
+        map.remote_peers =
+            vec![mgmt_peer("UEVFUjFBQQ==", "10.30.30.1", &"f".repeat(BIG_FQDN))];
+    }
+    let encoded_len = snapshot.encoded_len();
+    assert!(
+        encoded_len > 4 * 1024 * 1024,
+        "fixture must exceed tonic's 4 MiB default decode limit, got {encoded_len} bytes"
+    );
+
+    let mock = SyncMock::default();
+    mock.sync_script
+        .lock()
+        .expect("script")
+        .push_back(SyncStep::UpdatesThen(vec![snapshot], None));
+    let addr = spawn_mock(mock).await;
+
+    let mut session = SyncSession::new(connect_plain(addr, client_keys()).await, peer_meta());
+    session.connect().await.expect("connect");
+    let update = session
+        .next_update()
+        .await
+        .expect("a >4 MiB frame must decode (upstream max recv is 16 MiB)");
+    let map = update.network_map.as_ref().expect("network map");
+    assert_eq!(map.serial, 9);
+    assert_eq!(map.peers.len(), 1);
+    assert_eq!(
+        map.peers[0].fqdn.as_deref().map(str::len),
+        Some(BIG_FQDN),
+        "the whole oversized payload is applied, not truncated"
     );
 }

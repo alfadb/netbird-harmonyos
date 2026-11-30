@@ -25,7 +25,7 @@
 //!   unchanged).
 //! - **Entry URL / TLS**: the URI + protocol come from the management
 //!   LoginResponse `NetbirdConfig.signal` (`HostConfig`, management.proto
-//!   L341-355: `uri` L348, `protocol` L349 with `HTTPS = 3` L352). Upstream:
+//!   L353-365 @v0.84.0: `uri` L355, `protocol` L356 with `HTTPS = 3` L362). Upstream:
 //!   `client/internal/connect.go:715-731 connectToSignal` — TLS enabled iff
 //!   `wtConfig.Signal.Protocol == HTTPS` (L717-721), then
 //!   `signal.NewClient(ctx, wtConfig.Signal.Uri, ourPrivateKey, sigTLSEnabled)`
@@ -73,6 +73,18 @@
 //!   probe does not return within 10s (constants L29-41, watchdog
 //!   L522-553). Transport keepalive: `dialer.go:53-56` (Time 30s / Timeout
 //!   10s).
+//! - **Registration-time probe (PR #8380, v0.83.0)**: an L7 proxy such as
+//!   AWS ALB withholds gRPC response headers until the FIRST message on the
+//!   stream, so the `x-wiretrustee-peer-registered` confirm header never
+//!   reaches a passive [`SignalClient::register`] wait. While the header is
+//!   awaited the client sends a self-addressed HEARTBEAT every
+//!   [`REGISTRATION_PROBE_INTERVAL`] (3 s) through the unary `Send` — the
+//!   same probe shape as the receive watchdog — and the server forwards it
+//!   back onto the stream, which releases the header
+//!   (`shared/signal/client/grpc.go:36-50` constants, `:394-437`
+//!   probeUntilRegistered/awaitRegistration, `:682-689` sendReceiveProbe
+//!   @v0.84.0). The probe is cancelled on EVERY exit (Ok / Err / Timeout),
+//!   so a registered stream never carries probe traffic.
 //! - **Receive watchdog (implemented, P8)**: the registered receive loop
 //!   measures silence from the newest received frame and sends ONE
 //!   self-addressed HEARTBEAT through [`SignalClient::send_heartbeat`] after
@@ -226,6 +238,23 @@ pub const HEADER_REGISTERED: &str = "x-wiretrustee-peer-registered";
 /// `netBirdVersion` stamped into outgoing `Body`s (upstream
 /// `version.NetbirdVersion()`, client.go:79).
 pub const SIGNAL_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------------------------------------------------------------------
+// registration-time probe (upstream PR #8380, v0.83.0)
+// ---------------------------------------------------------------------------
+
+/// How often [`SignalClient::register`] sends a self-addressed HEARTBEAT while
+/// it waits for the `x-wiretrustee-peer-registered` confirm header (upstream
+/// `defaultRegistrationProbeInterval`, grpc.go:44-51).
+///
+/// L7 proxies such as AWS ALB withhold gRPC response headers until the first
+/// message on the stream, so the confirm header alone never arrives; the
+/// server forwards the heartbeat back onto our stream and the proxy treats it
+/// as that first message. The probe is repeated because one that reaches the
+/// server before the stream is registered is dropped there, and it is spaced
+/// so the production 10 s registration wait
+/// ([`crate::connector::DEFAULT_REQUEST_TIMEOUT`]) sends at most three.
+pub const REGISTRATION_PROBE_INTERVAL: core::time::Duration = core::time::Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // receive watchdog (P8; preregistration v4.1 §4 A-column `S` row)
@@ -398,7 +427,10 @@ pub enum SignalStreamError {
 impl SignalStreamError {
     fn from_management(err: ManagementError) -> Self {
         match err {
-            e @ ManagementError::Auth { .. } => SignalStreamError::Fatal(e),
+            e @ ManagementError::Auth { .. } => {
+                note_peer_auth_rejection(&e);
+                SignalStreamError::Fatal(e)
+            }
             e => SignalStreamError::Closed(e),
         }
     }
@@ -411,6 +443,24 @@ impl SignalStreamError {
     }
 }
 
+/// L3 diagnostic: a Signal `Unauthenticated` (16) is exactly what the server
+/// returns when peer-auth is REQUIRED and the proof was rejected (bad token
+/// signature/hostname) or absent (client not enabled). The error CLASS is
+/// unchanged (still Fatal/Auth); this only makes the operational cause
+/// legible in the device log (upstream logs `errPeerAuthRequired`,
+/// `signal/server/peer_auth.go:103-126`).
+pub const PEER_AUTH_REQUIRED_DIAG: &str =
+    "signal: server requires peer authentication (peer-auth-required): \
+     this client's proof was rejected or not enabled";
+
+fn note_peer_auth_rejection(err: &ManagementError) {
+    if let ManagementError::Auth { status, .. } = err {
+        if *status == crate::grpc::GRPC_UNAUTHENTICATED {
+            crate::hilog::emit(PEER_AUTH_REQUIRED_DIAG);
+        }
+    }
+}
+
 /// One decoded receive-side outcome: a good message, or a frame that could
 /// not be opened/decoded (the stream STAYS UP — upstream decrypt-worker
 /// behavior, grpc.go:600-602; surfaced instead of silently dropped).
@@ -418,6 +468,265 @@ impl SignalStreamError {
 pub enum IncomingFrame {
     Message(SignalMessage),
     Malformed(ManagementError),
+}
+
+// ---------------------------------------------------------------------------
+// L3 peer-auth: the 4 metadata + the Ed25519 proof (NetBird v0.84.0)
+// ---------------------------------------------------------------------------
+
+/// gRPC metadata keys carrying the bound token and the peer's proof to
+/// Signal — upstream `shared/peerauth/wire.go:12-18`. The two `-bin` keys are
+/// BINARY metadata: tonic requires `insert_bin` +
+/// `MetadataValue::from_bytes` for them (an ASCII value under a `-bin` key
+/// panics, and raw token/signature bytes are not header-safe text).
+pub const METADATA_TOKEN: &str = "x-netbird-auth-token-bin";
+/// Proof timestamp, decimal unix SECONDS (`strconv.FormatInt(ts.Unix(),10)`).
+pub const METADATA_TIMESTAMP: &str = "x-netbird-auth-ts";
+/// Normalized hostname (lower-case, no trailing dot, IP canonical form).
+pub const METADATA_HOSTNAME: &str = "x-netbird-auth-host";
+/// Ed25519 signature over the proof message, raw 64 bytes.
+pub const METADATA_SIGNATURE: &str = "x-netbird-auth-sig-bin";
+
+/// Upstream `proofRefreshInterval = 5 * time.Minute`
+/// (`shared/signal/client/auth.go:16-18`), well below the verifier's default
+/// 10-minute skew so a cached proof never approaches staleness.
+pub const PROOF_REFRESH_SECS: u64 = 300;
+
+/// Hostname normalization failure. The non-ASCII case is explicit: this
+/// build declares no IDNA/punycode crate (Cargo.lock's `idna` is only a
+/// transitive dependency of hickory-proto), so an A-label cannot be derived
+/// locally. Refusing is the honest alternative to signing a host the server
+/// can never match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignalAuthError {
+    /// The dialed host is not ASCII (would need `domain.PunycodeString`).
+    NonAsciiHost,
+    /// Empty host, a forbidden character (`/[] `), or >255 bytes
+    /// (`shared/peerauth/proof.go:86-96`).
+    MalformedHost(String),
+    /// The proof message cannot be assembled (token > u16 / host > u8). A
+    /// RECOVERABLE error, never a panic: the release build is
+    /// `panic = "abort"` (T0 review §2, blocker B).
+    Proof(crate::peer_auth::PeerAuthError),
+    /// The normalized host still cannot be a gRPC metadata value (it must be
+    /// ASCII visible, no control bytes) — `x-netbird-auth-host` is an ASCII
+    /// metadata key.
+    HostNotHeaderSafe(String),
+}
+
+impl core::fmt::Display for SignalAuthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SignalAuthError::NonAsciiHost => {
+                write!(f, "non-ASCII signal host unsupported")
+            }
+            SignalAuthError::MalformedHost(host) => {
+                write!(f, "malformed signal host {host:?}")
+            }
+            SignalAuthError::Proof(err) => write!(f, "signal peer-auth proof unavailable: {err}"),
+            SignalAuthError::HostNotHeaderSafe(host) => {
+                write!(f, "signal host {host:?} is not header-safe ASCII")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SignalAuthError {}
+
+/// Reduce a dialed Signal host to the form both sides sign, mirroring
+/// upstream `NormalizeHostname` (`shared/peerauth/proof.go:86-107`):
+/// TrimSpace → lower-case → strip ONE trailing dot; reject empty,
+/// `"/[]"` or space; an IP address takes `netip.Addr.Unmap()` canonical form
+/// (v4-mapped IPv6 → IPv4, IPv6 compressed); ASCII domains are already their
+/// own A-label. Total length ≤255 (the proof's u8 host-length field).
+///
+/// Blocker C: this is a THIN WRAPPER around
+/// [`crate::peer_auth::normalize_proof_host`] — the Relay path calls the very
+/// same function, so the same address can never be signed in two spellings
+/// (upstream requires the wire host to be normalized, `proof.go:62-69`). The
+/// result is additionally guaranteed to be an ASCII gRPC metadata value
+/// (`x-netbird-auth-host`): control bytes are refused by the shared rule.
+///
+/// **Deliberate deviation**: upstream converts a non-ASCII (IDN) host to its
+/// punycode A-label via `netbirdio/domain`. No IDNA crate is declared here
+/// (and adding one is out of scope), so a non-ASCII host is REFUSED with
+/// [`SignalAuthError::NonAsciiHost`] instead — only IDN deployments differ.
+pub fn normalize_signal_hostname(host: &str) -> Result<String, SignalAuthError> {
+    crate::peer_auth::normalize_proof_host(host).map_err(|err| match err {
+        crate::peer_auth::PeerAuthError::HostNotAscii => SignalAuthError::NonAsciiHost,
+        _ => SignalAuthError::MalformedHost(host.to_string()),
+    })
+}
+
+/// Mutable proof state: the current token and the cached `(ts, signature)`.
+struct AuthProofState {
+    token: Vec<u8>,
+    cached: Option<(u64, [u8; 64])>,
+}
+
+/// The Signal-side peer-auth credential: the bound Management token, the
+/// peer's Ed25519 identity key and the normalized hostname the proof signs.
+///
+/// It is shared (`Arc`) by the connector runtime — which pushes token
+/// updates from `netbird_config.authToken` — and by the signal session/client,
+/// which reads it per RPC. A token appearance or withdrawal bumps a `watch`
+/// generation so the session takes the EXISTING break → backoff →
+/// re-register path (upstream `UpdateAuthToken`, grpc.go:195-211); a content
+/// replacement alone only invalidates the cached proof.
+pub struct SignalAuth {
+    state: std::sync::Mutex<AuthProofState>,
+    key: crate::peer_auth::PeerAuthKey,
+    hostname: String,
+    /// Token-appearance/withdrawal generation (`watch`, so a change that
+    /// happens between registrations is never missed).
+    generation: tokio::sync::watch::Sender<u64>,
+}
+
+// The key material is sensitive: never format the token or the private key.
+impl core::fmt::Debug for SignalAuth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignalAuth")
+            .field("hostname", &self.hostname)
+            .field("auth_public_key", &self.key.public_key())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignalAuth {
+    /// Build the credential once: the hostname is normalized and validated
+    /// HERE (a failure is a configuration error, not a per-RPC error); the
+    /// token may be empty (legacy), which emits no metadata until Management
+    /// pushes one.
+    pub fn new(
+        token: &[u8],
+        key: crate::peer_auth::PeerAuthKey,
+        hostname: &str,
+    ) -> Result<Self, SignalAuthError> {
+        let hostname = normalize_signal_hostname(hostname)?;
+        Ok(SignalAuth {
+            state: std::sync::Mutex::new(AuthProofState {
+                token: token.to_vec(),
+                cached: None,
+            }),
+            key,
+            hostname,
+            generation: tokio::sync::watch::channel(0u64).0,
+        })
+    }
+
+    /// The normalized hostname the proof signs.
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Replace the token. Returns `true` ONLY when a token appeared or was
+    /// withdrawn (upstream `authCredentials.update`, auth.go:31-45): content
+    /// replacements are common (Management re-sends on every config update,
+    /// and refreshes the same token every 3/4 TTL) and must not churn the
+    /// stream. Any change invalidates the cached proof — it signs the token.
+    pub fn set_token(&self, token: &[u8]) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.token.as_slice() == token {
+            return false;
+        }
+        let had = !state.token.is_empty();
+        state.token.clear();
+        state.token.extend_from_slice(token);
+        state.cached = None;
+        let now = !state.token.is_empty();
+        drop(state);
+        if had != now {
+            self.generation.send_modify(|generation| *generation += 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Subscribe to token-appearance/withdrawal generations (the session
+    /// watches this to re-register; `changed()` also reports a change that
+    /// landed before the wait began).
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    /// Attach the 4 metadata to one request. Without a token NOTHING is
+    /// added (legacy RPCs stay byte-for-byte unchanged). Otherwise the proof
+    /// is (re)signed when there is no cached one, the clock stepped back
+    /// (`age < 0`), or the cached proof is 5 minutes old
+    /// (`age >= PROOF_REFRESH_SECS`) — upstream auth.go:58-64.
+    ///
+    /// Returns a RECOVERABLE error instead of panicking (T0 review §2,
+    /// blocker B): an over-long token/host or a host that is not header-safe
+    /// ASCII leaves the request without auth material and the caller maps the
+    /// error onto its existing error class. The release build is
+    /// `panic = "abort"`, so a proof-assembly assertion would kill the whole
+    /// extension process.
+    pub fn apply_metadata(
+        &self,
+        metadata: &mut tonic::metadata::MetadataMap,
+        now_unix: u64,
+    ) -> Result<(), SignalAuthError> {
+        use tonic::metadata::MetadataValue;
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.token.is_empty() {
+            return Ok(());
+        }
+        let refresh = match state.cached {
+            None => true,
+            Some((cached_ts, _)) => {
+                // age < 0 (clock stepped back) or age >= 5 min
+                now_unix < cached_ts || now_unix - cached_ts >= PROOF_REFRESH_SECS
+            }
+        };
+        if refresh {
+            let message = crate::peer_auth::build_proof_message(
+                crate::peer_auth::SERVICE_SIGNAL,
+                &state.token,
+                now_unix,
+                &self.hostname,
+            )
+            .map_err(SignalAuthError::Proof)?;
+            state.cached = Some((now_unix, self.key.sign(&message)));
+        }
+        let (timestamp, signature) = state.cached.expect("cached proof set above");
+        metadata.insert(METADATA_TIMESTAMP, MetadataValue::from(timestamp));
+        let hostname = MetadataValue::try_from(self.hostname.as_str())
+            .map_err(|_| SignalAuthError::HostNotHeaderSafe(self.hostname.clone()))?;
+        metadata.insert(METADATA_HOSTNAME, hostname);
+        metadata.insert_bin(METADATA_TOKEN, MetadataValue::from_bytes(&state.token));
+        metadata.insert_bin(METADATA_SIGNATURE, MetadataValue::from_bytes(&signature));
+        Ok(())
+    }
+}
+
+/// Wall clock in unix SECONDS (the proof's time resolution). Tests inject
+/// their own timestamp through [`SignalAuth::apply_metadata`].
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Resolves when a token appeared/was withdrawn; pends forever when this
+/// session has no [`SignalAuth`] (or the sender is gone — the `Arc` keeps it
+/// alive for the client's lifetime).
+async fn wait_auth_change(watch: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    let Some(receiver) = watch.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if receiver.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +746,10 @@ pub struct SignalClient {
     /// Per-RPC deadline for the unary `Send` (tokio::time::timeout →
     /// [`ManagementError::Timeout`]), the established N3-2 contract.
     request_timeout: core::time::Duration,
+    /// L3 peer-auth credential (token + Ed25519 proof). `None` = legacy: NOT
+    /// ONE `x-netbird-auth-*` metadata is attached (the pre-L3 RPCs are
+    /// byte-for-byte unchanged).
+    auth: Option<Arc<SignalAuth>>,
 }
 
 /// A registered `ConnectStream`: the inbound frame source (upstream
@@ -488,7 +801,16 @@ impl SignalClient {
             stub: proto::signal_exchange_client::SignalExchangeClient::new(channel),
             keys,
             request_timeout,
+            auth: None,
         })
+    }
+
+    /// Attach the L3 peer-auth credential: every `ConnectStream` and every
+    /// unary `Send` then carries the 4 metadata (upstream `metadataPairs` is
+    /// called before both RPCs, auth.go:58-64).
+    pub fn with_signal_auth(mut self, auth: Arc<SignalAuth>) -> Self {
+        self.auth = Some(auth);
+        self
     }
 
     /// Our base64 WireGuard public key — the `x-wiretrustee-peer-id`
@@ -516,6 +838,14 @@ impl SignalClient {
     /// for the server→client half while making stream-side sends
     /// structurally impossible (the N10b silent-black-hole path is gone by
     /// construction, not by discipline).
+    ///
+    /// While the confirm header is awaited a self-addressed HEARTBEAT is sent
+    /// every [`REGISTRATION_PROBE_INTERVAL`] (upstream
+    /// `probeUntilRegistered`, grpc.go:394-437 @v0.84.0) so an L7 proxy that
+    /// withholds gRPC response headers until the first message releases them
+    /// (PR #8380). A probe that reaches the server before the stream is
+    /// registered is dropped there — upstream's expected behavior, not an
+    /// error.
     pub async fn register(&mut self) -> Result<RegisteredStream, ManagementError> {
         let mut request = tonic::Request::new(PendingStream);
         let id = self.keys.public_key_base64();
@@ -528,6 +858,15 @@ impl SignalClient {
                 }
             })?;
         request.metadata_mut().insert(HEADER_ID, value);
+        if let Some(auth) = self.auth.as_ref() {
+            // A proof that cannot be assembled is a RECOVERABLE request-level
+            // failure (blocker B), never a process abort.
+            auth.apply_metadata(request.metadata_mut(), unix_now_secs())
+                .map_err(|e| ManagementError::Request {
+                    status: 0,
+                    message: e.to_string(),
+                })?;
+        }
 
         // The registration WAIT is bounded by the client-wide request
         // timeout (`DEFAULT_REQUEST_TIMEOUT` = 10 s in production; upstream
@@ -542,8 +881,38 @@ impl SignalClient {
         // `Timeout` is deliberately non-Auth, so `run_events` sends the
         // session down Broken → backoff → re-register (see the error
         // classification in `run_events_with_outbox_ref`).
-        let response = tokio::time::timeout(self.request_timeout, self.stub.connect_stream(request))
-            .await
+        //
+        // While the header is awaited, probe the stream with a self-addressed
+        // HEARTBEAT every `REGISTRATION_PROBE_INTERVAL` (upstream
+        // `probeUntilRegistered`, grpc.go:394-437 @v0.84.0): an L7 proxy that
+        // holds gRPC response headers until the first message (AWS ALB,
+        // PR #8380) releases them as soon as the server forwards our probe
+        // back onto the stream. The probe uses a CLONED client, so no `&mut
+        // self` borrow is shared with the pending `connect_stream`; both
+        // futures ride the same pooled channel. `select!` DROPS the probe
+        // future on every exit (Ok / Err / Timeout) — nothing to abort, no
+        // probe frame after registration, no task to leak.
+        let mut probe_client = self.clone();
+        let probe = async move {
+            let mut ticker = tokio::time::interval(REGISTRATION_PROBE_INTERVAL);
+            // the first tick is immediate: skip it so the first probe is one
+            // full interval into the wait (upstream `time.NewTicker` spacing)
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                // A failed probe is expected before the stream is registered
+                // (the server drops it) and must not abort the wait.
+                let _ = probe_client.send_heartbeat().await;
+            }
+        };
+        let response = tokio::select! {
+            response = tokio::time::timeout(
+                self.request_timeout,
+                self.stub.connect_stream(request),
+            ) => response,
+            _ = probe => unreachable!("the registration probe never completes"),
+        };
+        let response = response
             .map_err(|_| ManagementError::Timeout)?
             .map_err(map_grpc_status)?;
         let registered = response.metadata().get(HEADER_REGISTERED).ok_or_else(|| {
@@ -657,11 +1026,16 @@ impl SignalClient {
     /// empty `EncryptedMessage` (signal.go:100) and is discarded.
     pub async fn send(&mut self, msg: &proto::Message) -> Result<(), ManagementError> {
         let wire = self.encrypt_message(msg)?;
+        let mut request = tonic::Request::new(wire);
+        if let Some(auth) = self.auth.as_ref() {
+            auth.apply_metadata(request.metadata_mut(), unix_now_secs())
+                .map_err(|e| ManagementError::Request {
+                    status: 0,
+                    message: e.to_string(),
+                })?;
+        }
         let _reply = tokio::time::timeout(self.request_timeout, async {
-            self.stub
-                .send(tonic::Request::new(wire))
-                .await
-                .map_err(map_grpc_status)
+            self.stub.send(request).await.map_err(map_grpc_status)
         })
         .await
         .map_err(|_| ManagementError::Timeout)??;
@@ -986,11 +1360,18 @@ impl SignalSession {
             Probe(Option<ProbeRequest>),
             /// P8: the receive watchdog's silence deadline expired.
             Silence,
+            /// L3: the token appeared/was withdrawn; take the existing
+            /// break → backoff → re-register path (upstream
+            /// `UpdateAuthToken` cancels the stream, grpc.go:195-211).
+            AuthChanged,
         }
         // P8: the receive watchdog's outside-probe channel. One channel per
         // session (it survives reconnects); the handle below publishes it only
         // while a stream is registered.
         let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel::<ProbeRequest>();
+        // L3: the token-appearance/withdrawal watch, resolved once per
+        // session; `None` (legacy) pends forever inside the select.
+        let mut auth_change = self.client.auth.as_ref().map(|auth| auth.subscribe());
         loop {
             match self.connect().await {
                 Ok(()) => {
@@ -1011,6 +1392,7 @@ impl SignalSession {
                             frame = self.next_frame() => Step::Inbound(frame),
                             out = outbox.recv() => Step::Outbound(out),
                             probe = probe_rx.recv() => Step::Probe(probe),
+                            _ = wait_auth_change(&mut auth_change) => Step::AuthChanged,
                             _ = tokio::time::sleep_until(deadline) => Step::Silence,
                         };
                         match step {
@@ -1099,6 +1481,23 @@ impl SignalSession {
                                     }
                                 }
                             }
+                            Step::AuthChanged => {
+                                // Upstream reconnects because Signal records at
+                                // REGISTRATION whether the peer authenticated
+                                // (grpc.go:195-199): a legacy registration and an
+                                // authenticated one are not interchangeable.
+                                crate::hilog::emit(
+                                    "signal: auth token issued or withdrawn, re-registering the stream",
+                                );
+                                self.note_stream_broken(
+                                    ManagementError::Network(
+                                        "signal auth token issued or withdrawn; re-registering"
+                                            .into(),
+                                    ),
+                                    &mut on_event,
+                                );
+                                break;
+                            }
                             Step::Silence if !probed => {
                                 // 20 s of silence: ONE self-addressed
                                 // HEARTBEAT on this stream (upstream
@@ -1158,6 +1557,7 @@ impl SignalSession {
                 }
                 Err(e) => {
                     if matches!(e, ManagementError::Auth { .. }) {
+                        note_peer_auth_rejection(&e);
                         return Err(e); // permanent — engine policy, connect.go:353-356
                     }
                     self.last_stream_error = Some(e);
@@ -1219,6 +1619,7 @@ mod tests {
             stub: build_dead_stub(),
             keys: EnvelopeKeyPair::generate().unwrap(),
             request_timeout: core::time::Duration::from_secs(5),
+            auth: None,
         }
     }
 
@@ -1485,5 +1886,277 @@ mod tests {
                 SignalStreamError::Closed(_)
             ));
         }
+    }
+
+    // -----------------------------------------------------------------
+    // L3 peer-auth: SignalAuth fixed vector, proof cache, host normalize
+    // -----------------------------------------------------------------
+
+    /// L5: the Signal-side "server requires peer authentication" diagnostic
+    /// is the stable text the truth table pins (an `Unauthenticated` alone is
+    /// class-only and would not name the cause).
+    #[test]
+    fn peer_auth_required_diagnostic_names_the_cause() {
+        assert!(PEER_AUTH_REQUIRED_DIAG.contains("server requires peer authentication"));
+        assert!(PEER_AUTH_REQUIRED_DIAG.contains("peer-auth-required"));
+    }
+
+    /// Fixed PKCS#8 Ed25519 key (openssl `genpkey -algorithm ed25519`), used
+    /// for the byte-exact proof vector. The golden signature below was
+    /// produced by `openssl pkeyutl -sign -rawin` over the SAME proof message
+    /// (an implementation independent of this crate) — not by ring.
+    const FIXED_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
+-----END PRIVATE KEY-----\n";
+    /// `openssl pkey -pubout -outform DER | tail -c 32` for [`FIXED_PEM`].
+    const FIXED_PUB_HEX: &str = "b1636f6e96c93073bbc172960724801bc994a0e73a7bfef864a582aed2b1d62e";
+    /// `openssl pkeyutl -sign -rawin` over the proof message for
+    /// token 0..141, ts 1_700_000_000, host `signal.example.com`,
+    /// service Signal(2). 64 bytes.
+    const FIXED_SIG_HEX: &str = "e31e2714c6bf5d5fd59757ff0ad6b9ae1499373e8e4928b69fcdbd07845ae66f\
+5381751c6045f753aa309dbf553655cca457bff4132722f9c96748fed9a45b00";
+
+    fn fixed_key() -> crate::peer_auth::PeerAuthKey {
+        crate::peer_auth::PeerAuthKey::from_pkcs8(FIXED_PEM.as_bytes()).expect("fixed key PEM")
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0, "hex length");
+        s.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(core::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex pair")
+            })
+            .collect()
+    }
+
+    fn fixed_token() -> Vec<u8> {
+        (0u8..=140).collect()
+    }
+
+    fn map_for(auth: &SignalAuth, now: u64) -> tonic::metadata::MetadataMap {
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, now).expect("proof metadata");
+        map
+    }
+
+    fn ascii(map: &tonic::metadata::MetadataMap, key: &'static str) -> String {
+        map.get(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .to_str()
+            .expect("ascii metadata")
+            .to_string()
+    }
+
+    fn bin(map: &tonic::metadata::MetadataMap, key: &'static str) -> Vec<u8> {
+        map.get_bin(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .to_bytes()
+            .expect("binary metadata bytes")
+            .to_vec()
+    }
+
+    /// L3 fixed vector: the exact upstream proof message → the exact
+    /// openssl-produced signature, and the 4 gRPC metadata values. `-bin`
+    /// keys are asserted through the Binary side of the map (the tonic
+    /// representation the server actually receives).
+    #[test]
+    fn signal_auth_fixed_vector_matches_openssl_golden_and_metadata() {
+        use ring::signature::{UnparsedPublicKey, ED25519};
+
+        let token = fixed_token();
+        let key = fixed_key();
+        assert_eq!(
+            key.public_key().as_slice(),
+            unhex(FIXED_PUB_HEX).as_slice(),
+            "fixed PEM must yield the documented public key"
+        );
+        // hostname normalization happens at construction (once).
+        let auth = SignalAuth::new(&token, key.clone(), "Signal.Example.COM.").expect("fixed host");
+        let map = map_for(&auth, 1_700_000_000);
+
+        assert_eq!(bin(&map, METADATA_TOKEN), token, "raw token bytes");
+        assert_eq!(ascii(&map, METADATA_TIMESTAMP), "1700000000");
+        assert_eq!(ascii(&map, METADATA_HOSTNAME), "signal.example.com");
+        let sig = bin(&map, METADATA_SIGNATURE);
+        assert_eq!(sig.len(), 64, "Ed25519 signature is 64 bytes");
+        assert_eq!(unhex(FIXED_SIG_HEX), sig, "openssl golden signature");
+
+        // Independent ring verification over the upstream proof message.
+        let msg = crate::peer_auth::build_proof_message(
+            crate::peer_auth::SERVICE_SIGNAL,
+            &token,
+            1_700_000_000,
+            "signal.example.com",
+        )
+        .expect("proof message");
+        UnparsedPublicKey::new(&ED25519, key.public_key())
+            .verify(&msg, &sig)
+            .expect("ring must verify the signed proof message");
+
+        // the constants are the upstream wire names (`wire.go:12-18`)
+        assert_eq!(METADATA_TOKEN, "x-netbird-auth-token-bin");
+        assert_eq!(METADATA_TIMESTAMP, "x-netbird-auth-ts");
+        assert_eq!(METADATA_HOSTNAME, "x-netbird-auth-host");
+        assert_eq!(METADATA_SIGNATURE, "x-netbird-auth-sig-bin");
+    }
+
+    /// Every metadata is attached on a `-bin` key through `insert_bin`; a
+    /// non-binary insert of the token would panic (tonic contract). This
+    /// pins the presence of exactly the 4 keys and nothing else.
+    #[test]
+    fn signal_auth_metadata_is_exactly_the_four_upstream_keys() {
+        let auth =
+            SignalAuth::new(&fixed_token(), fixed_key(), "signal.example.com").expect("host");
+        let map = map_for(&auth, 1_700_000_000);
+        assert_eq!(map.len(), 4, "exactly 4 metadata entries");
+        assert_eq!(bin(&map, METADATA_TOKEN).len(), 141);
+        assert!(map.get(METADATA_TIMESTAMP).is_some());
+        assert!(map.get(METADATA_HOSTNAME).is_some());
+        assert_eq!(bin(&map, METADATA_SIGNATURE).len(), 64);
+    }
+
+    /// No token = legacy: NOT a single `x-netbird-auth-*` entry (the old
+    /// byte-for-byte RPC shape is untouched).
+    #[test]
+    fn signal_auth_empty_token_adds_no_metadata() {
+        let auth = SignalAuth::new(&[], fixed_key(), "signal.example.com").expect("host");
+        let map = map_for(&auth, 1_700_000_000);
+        assert!(map.is_empty(), "legacy call must carry no auth metadata");
+    }
+
+    /// Proof cache (`auth.go:58-64`): reused below 5 minutes, re-signed at
+    /// exactly 300 s, and re-signed on clock rollback (negative age).
+    #[test]
+    fn signal_auth_proof_reused_for_five_minutes_resigned_on_rollback_or_expiry() {
+        let auth =
+            SignalAuth::new(&fixed_token(), fixed_key(), "signal.example.com").expect("host");
+        let base = map_for(&auth, 1_700_000_000);
+        let ts = ascii(&base, METADATA_TIMESTAMP);
+        let sig = bin(&base, METADATA_SIGNATURE);
+
+        // 299 s later: same cached proof (same ts, same deterministic sig).
+        let inside = map_for(&auth, 1_700_000_299);
+        assert_eq!(ascii(&inside, METADATA_TIMESTAMP), ts);
+        assert_eq!(bin(&inside, METADATA_SIGNATURE), sig);
+
+        // exactly 300 s: age >= 5 min → fresh proof at the new timestamp.
+        let expired = map_for(&auth, 1_700_000_300);
+        assert_eq!(ascii(&expired, METADATA_TIMESTAMP), "1700000300");
+        assert_ne!(
+            bin(&expired, METADATA_SIGNATURE),
+            sig,
+            "a re-signed proof covers the new timestamp"
+        );
+
+        // clock stepped BACK (age < 0): the cached proof would look stale
+        // to Signal, so it is re-signed at the earlier timestamp.
+        let rolled_back = map_for(&auth, 1_700_000_100);
+        assert_eq!(ascii(&rolled_back, METADATA_TIMESTAMP), "1700000100");
+        assert_ne!(bin(&rolled_back, METADATA_SIGNATURE), sig);
+    }
+
+    /// A token CONTENT change invalidates the cached proof (it signs the
+    /// token) but does NOT by itself mean a re-registration; only an
+    /// appearance or withdrawal (`auth.go:31-45`) reports that.
+    #[test]
+    fn signal_auth_token_update_reports_only_appear_and_withdraw() {
+        let auth = SignalAuth::new(&[], fixed_key(), "signal.example.com").expect("host");
+        assert!(auth.set_token(&fixed_token()), "appearance");
+        assert!(!auth.set_token(&fixed_token()), "same token: no change");
+        let changed: Vec<u8> = fixed_token().iter().map(|b| b ^ 0xff).collect();
+        assert!(
+            !auth.set_token(&changed),
+            "content replacement is not appear/withdraw"
+        );
+        assert!(auth.set_token(&[]), "withdrawal");
+        assert!(!auth.set_token(&[]), "still absent: no change");
+    }
+
+    /// `proof.go:86-107` normalization, minus IDNA: lowercase, one trailing
+    /// dot stripped, IP canonical form (v4-mapped v6 unmapped).
+    #[test]
+    fn signal_host_normalizes_case_trailing_dot_and_ip_canonical_form() {
+        assert_eq!(
+            normalize_signal_hostname("Example.COM.").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_signal_hostname("  Signal.Example.COM.  ").unwrap(),
+            "signal.example.com"
+        );
+        assert_eq!(normalize_signal_hostname("10.0.0.1").unwrap(), "10.0.0.1");
+        assert_eq!(
+            normalize_signal_hostname("::ffff:10.0.0.1").unwrap(),
+            "10.0.0.1",
+            "v4-mapped IPv6 takes the IPv4 canonical form (netip Unmap)"
+        );
+        assert_eq!(
+            normalize_signal_hostname("2001:0DB8:0000:0000:0000:0000:0000:0001").unwrap(),
+            "2001:db8::1",
+            "IPv6 is lower-case and zero-compressed"
+        );
+        assert_eq!(normalize_signal_hostname("::1").unwrap(), "::1");
+        assert_eq!(normalize_signal_hostname("localhost").unwrap(), "localhost");
+
+        for bad in ["", ".", "  ", "a/b", "[::1]", "a b"] {
+            assert!(
+                normalize_signal_hostname(bad).is_err(),
+                "{bad:?} must be rejected (proof.go:88-90)"
+            );
+        }
+        assert!(
+            normalize_signal_hostname(&"a".repeat(256)).is_err(),
+            ">255 bytes"
+        );
+    }
+
+    /// Non-ASCII (IDN) hosts: this build has NO usable IDNA/punycode crate
+    /// (Cargo.lock's `idna` is a transitive dep of hickory, not declared),
+    /// so A-label conversion is not available — refuse with the documented
+    /// message instead of signing a host the server can never match.
+    #[test]
+    fn signal_host_non_ascii_is_refused_with_explicit_error() {
+        let err = normalize_signal_hostname("bücher.example").expect_err("IDN refused");
+        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+        let err = SignalAuth::new(&fixed_token(), fixed_key(), "сигнал.example")
+            .expect_err("IDN refused at construction");
+        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+    }
+
+    /// Blocker C: a host that cannot be a gRPC ASCII metadata value (control
+    /// bytes) is refused AT CONSTRUCTION, so `apply_metadata` never has to
+    /// paper over an unrepresentable `x-netbird-auth-host`.
+    #[test]
+    fn signal_host_with_control_bytes_is_refused_at_construction() {
+        for bad in ["relay\u{7}.example", "relay\u{1f}.example", "relay\u{7f}x"] {
+            let err =
+                SignalAuth::new(&fixed_token(), fixed_key(), bad).expect_err("control bytes refused");
+            assert!(matches!(err, SignalAuthError::MalformedHost(_)), "{bad:?}: {err:?}");
+        }
+    }
+
+    /// Blocker B: `apply_metadata` REPORTS a proof-assembly failure as an
+    /// error instead of panicking (release builds are `panic = "abort"`).
+    #[test]
+    fn apply_metadata_propagates_proof_assembly_errors() {
+        // A token that cannot be length-prefixed is never accepted by the
+        // connector, but the auth handler must still fail softly if it ever
+        // carries one.
+        let auth = SignalAuth::new(&vec![0x5Au8; 65_536], fixed_key(), "signal.example.com")
+            .expect("host is valid; the token is not checked at construction");
+        let mut map = tonic::metadata::MetadataMap::new();
+        let err = auth
+            .apply_metadata(&mut map, 1_700_000_000)
+            .expect_err("an unencodable token is an error, not a panic");
+        assert!(matches!(err, SignalAuthError::Proof(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "signal peer-auth proof unavailable: proof token length 65536 exceeds the u16 length \
+             field (upstream proof.go:133-135 rejects it)"
+        );
+        // No metadata was attached: the request carries no partial credential.
+        assert!(map.is_empty(), "a failed proof attaches NOTHING");
     }
 }

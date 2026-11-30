@@ -303,6 +303,33 @@ const PHYSICAL_RECOVERY_RETRY_MIN_MS: number = 15000;
 // box: a hang costs at most this window, then the EXISTING abort stage token is
 // reported and the retry takes over. No new abort token is introduced.
 const RECOVERY_STAGE_TIMEOUT_MS: number = 15000;
+// 0.0.60 V5 de-dupe (PC same-Wi-Fi switch 2026-11-30,
+// artifacts/diag-20261130-pc/netswitch/): the recovery chain ran TWICE for ONE
+// network generation. Pass 1 rebuilt the data plane on the switch trigger
+// (19:36:47.670-47.736: WG outer socket :53340, mux re-armed over it, every
+// stage `ok`, 15 ICE sessions established) and pass 2 re-opened, re-protected
+// and re-fed the WG socket and re-armed the mux 2.2 s later
+// (19:36:49.910-49.915, port :48939, `replaced=1`); that second arm tore down
+// all 19 ICE sessions pass 1 had just built (`N11_ICE|failed|
+// reason=ice-mux-replaced` x19) and the peers' online count fell 1 -> 0 before
+// re-climbing. No second switch existed (exactly ONE `vpn_net_switch` milestone):
+// the 15 s retry simply re-entered while this generation's data plane was
+// already rebuilt — pass 1 never printed `vpn_net_recovered` (it stopped right
+// after `ice-mux`), which is why the window is opened at that point too.
+//
+// So a rebuilt data plane (WG outer socket fed + mux re-armed, every stage so
+// far ok) opens this window on its own (netId + epoch) generation: a later
+// trigger inside it only VERIFIES the live generation (WG outer socket fed,
+// protected path live, mux present) and must NOT re-open / re-protect / re-feed
+// the WG socket or re-arm the mux. The full chain runs again when the check
+// proves the socket/path broken, after ANY stage failure (recoveryAbort clears
+// the stamp), and on a network-generation change (netId/epoch different), which
+// leaves the window entirely.
+// Window choice: long enough to cover the retry cadence that produced pass 2
+// (STATUS_POLL_MS x 3 = 15 s, and the observed 2.2 s), short enough that a
+// genuinely broken data plane still gets the next bounded retry / the 30 s
+// data-plane watchdog.
+const RECOVERY_DEDUPE_WINDOW_MS: number = 15000;
 // 0.0.59 data-plane escalation: at most this many in-process connector restarts
 // per stale EPISODE (the episode ends when the stale clock clears, or on a
 // suspend/wake edge). Past the budget the watchdog stops acting and leaves the
@@ -1221,6 +1248,20 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // F2: the wall-clock stamp of the last AUTOMATIC recovery retry (the bounded
   // window lives in retryPhysicalNetworkRecovery). 0 = none yet.
   private recoveryRetryAtMs: number = 0;
+  // 0.0.60 V5 de-dupe: the generation (netId + epoch) whose recovery already
+  // REBUILT its data plane (new WG outer socket fed + the shared mux re-armed
+  // over it) and when (0 = none in this process). Stamped at `ice-mux ok` — not
+  // only at the chase's last line — because the 19:36 capture's pass 1 stopped
+  // right there with ALL its stages ok (sessions live on :53340) without printing
+  // `vpn_net_recovered`, and the later trigger then rebuilt the SAME generation
+  // into :48939. ANY stage failure clears the stamp (recoveryAbort), so a failed
+  // pass never opens the window. A later trigger inside
+  // RECOVERY_DEDUPE_WINDOW_MS that still names this generation takes the
+  // non-destructive check path (see recoveryDedupeApplies /
+  // recoveryGenerationCheck) instead of rebuilding the WG socket and the mux.
+  private recoverySocketsReadyAtMs: number = 0;
+  private recoverySocketsReadyNetId: number = 0;
+  private recoverySocketsReadyEpoch: number = 0;
   // 场景B roaming (LAN-ROUTE-ROAMING-ANALYSIS.md §4 step 2): the
   // LAN-exclusion signature merged into the LIVE platform VpnConfig —
   // recorded at each create() submit point (initial AND recreate legs), so a
@@ -1676,10 +1717,11 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // leaf then renders the explicit `na` — the probe can neither invent a zero
   // nor break the watcher.
   //
-  // TWO records, not one: the 22 scalar leaves do not fit one bounded
-  // (< MAX_LINE_CHARS) line, and the record builder would SILENTLY cut the
-  // tail. `stage` labels the group and `seq` its order, so no leaf is dropped;
-  // an extra interval or a per-5 s write is deliberately NOT added.
+  // THREE records, not one: the 22 scalar leaves plus the 4 L5 peer-auth
+  // leaves do not fit one bounded (< MAX_LINE_CHARS) line, and the record
+  // builder would SILENTLY cut the tail. `stage` labels the group and `seq`
+  // its order, so no leaf is dropped; an extra interval or a per-5 s write is
+  // deliberately NOT added.
   private sampleNativeResourceStatus(): void {
     const sample: NativeResourceSample = nativeResourceSample(connectorResourceStatus());
     const connectorFields: DiagFields = {
@@ -1702,6 +1744,18 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       'dns_pending': sample.dns_pending
     };
     this.diagMilestone('native_resource_sample', transportFields);
+    // L5 peer-auth: booleans + the relay protocol token, never the key or the
+    // bound token. Its own record because the two parts above are already at
+    // the 16-key bound; `stage=peer_auth|seq=3` keeps one 60 s tick readable
+    // as one sample.
+    const peerAuthFields: DiagFields = {
+      'stage': 'peer_auth', 'seq': 3,
+      'peer_auth_enabled': sample.peer_auth_enabled,
+      'peer_auth_has_key': sample.peer_auth_has_key,
+      'peer_auth_bound_token': sample.peer_auth_bound_token,
+      'peer_auth_relay_protocol': sample.peer_auth_relay_protocol
+    };
+    this.diagMilestone('native_resource_sample', peerAuthFields);
   }
 
   // F4 (REPORT.md §5, upstream android-client NetworkChangeDetector.java:211-230
@@ -2001,6 +2055,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // consumed) would otherwise be the last one ever made.
     this.recoveryRetryArmed = true;
     this.lastRecoveryOutcome = `aborted:${stage}`;
+    // 0.0.60 V5 de-dupe: a FAILED pass must never leave a "this generation is
+    // fine" window behind — the next trigger has to run the full chain
+    // (including the half this pass already built), which is what the retry is
+    // for. Cleared for EVERY stage token, early or late in the chase.
+    this.recoverySocketsReadyAtMs = 0;
+    this.recoverySocketsReadyNetId = 0;
+    this.recoverySocketsReadyEpoch = 0;
     // N1(iii): each attempt's outcome now carries the attempt ordinal and, for
     // this failure, the elapsed time since the attempt started — the figures
     // the next capture needs to measure the retry loop instead of inferring it
@@ -2118,6 +2179,59 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     this.recoverPhysicalNetwork().catch((error: Error): void => {
       this.n2NetworkRecoveryFail(error);
     });
+  }
+
+  // 0.0.60 V5 de-dupe, part 1 — does the window apply to THIS trigger? True
+  // only when this generation's data plane was REBUILT by an earlier pass (same
+  // netId AND same epoch, no stage failure since) and less than
+  // RECOVERY_DEDUPE_WINDOW_MS ago. A switch bumps `networkNetId` and
+  // `networkEpoch` together before its own recovery runs, so a moved generation
+  // can never be swallowed here.
+  private recoveryDedupeApplies(nowMs: number): boolean {
+    if (this.recoverySocketsReadyAtMs <= 0) { return false; }
+    if (this.recoverySocketsReadyNetId !== this.networkNetId ||
+      this.recoverySocketsReadyEpoch !== this.networkEpoch) { return false; }
+    const age: number = nowMs - this.recoverySocketsReadyAtMs;
+    return age >= 0 && age < RECOVERY_DEDUPE_WINDOW_MS;
+  }
+
+  // 0.0.60 V5 de-dupe, part 2 — the one NON-DESTRUCTIVE verdict on the
+  // generation whose data plane was already rebuilt: '' = still healthy (the
+  // trigger must keep its hands off the data plane), otherwise the fixed token
+  // naming the fact that failed (the full chain is then owed). No socket is
+  // opened, protected or fed and no mux is armed here; the verdict is built from
+  // facts the extension already keeps plus ONE status read of the same document
+  // the watcher polls.
+  //   * the platform's current physical default network must still BE the
+  //     generation the chain recovered (a move is not a "broken socket");
+  //   * the protected path must be live by the SAME two facts the supply gate
+  //     reads (the core's own EPERM fast-fail + this shell's last protect), i.e.
+  //     the `socket-supply-rejected` class of failure;
+  //   * the core must report the connector running and connected with the WG
+  //     device up — the socket fact that says the outer socket is still fed on
+  //     this generation. Since STAGE 3 the shared mux is armed OVER that very
+  //     WG outer socket (`armIceMux`, source=wg-socket), so `device_up` is the
+  //     socket BOTH planes ride; the status' `ice_mux` counters are a positive
+  //     extra fact only, and their `null` is the core's own "no mux OR state
+  //     lock busy at the sample instant" UNKNOWN — an unreadable fact must
+  //     never force a destructive rerun (same leniency as the interface probe).
+  // Signal/peer-session freshness is deliberately NOT part of this verdict: it
+  // is the data-plane watchdog's subject, and its own 30 s stale window outlives
+  // this 15 s one, so a genuinely lost data plane still gets the full chain.
+  private recoveryGenerationCheck(): string {
+    const netId: number = physicalDefaultNetId();
+    if (netId === 0) { return 'network-lost'; }
+    if (netId !== this.networkNetId) { return 'generation-moved'; }
+    if (this.dnsPathUnusableNow()) { return 'protected-path'; }
+    const live: ConnectorStatusResult | null = pollStatusOrNull();
+    if (live === null) { return 'status-unreachable'; }
+    if (live.running !== true || live.state !== 'connected') {
+      return 'state-not-connected';
+    }
+    if (live.wg === undefined || live.wg === null || live.wg.device_up !== true) {
+      return 'wg-device-down';
+    }
+    return '';
   }
 
   // 0.0.50 A (10-18/19 capture Q2): the retry's four early returns above were
@@ -2321,6 +2435,56 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       this.networkRecoveryPending = true;
       return;
     }
+    // 0.0.60 V5 de-dupe (see RECOVERY_DEDUPE_WINDOW_MS): a trigger that arrives
+    // while THIS generation's data plane is already freshly rebuilt must not
+    // rebuild it again. The capture's pass 2 re-opened/re-fed the WG socket and
+    // re-armed the mux 2.2 s after pass 1 rebuilt them on the same netId and
+    // epoch (`mux-arm replaced=1`), destroying the 19 sessions pass 1 had just
+    // built. Inside the window the trigger does one non-destructive check
+    // instead; only a check that PROVES the socket/path broken falls through to
+    // the full chain (and a moved generation never enters this branch). This is
+    // placed after the in-flight guard (an ongoing attempt still owns the
+    // pending mechanism) and BEFORE `networkRecoveryActive`/the attempt
+    // ordinals: the check is not an attempt and builds nothing.
+    const nowMs: number = Date.now();
+    // A tunnel the status ALREADY shows as flowing is settled by the cheaper
+    // `already-flowing` shortcut below (that outcome token is its own pinned
+    // evidence), so this check only owns the other half: the window in which
+    // the status has not caught up with the rebuilt generation — exactly the
+    // shape that produced pass 2 in the capture (the last read still said
+    // `reconnecting` while pass 1's socket was already rebuilt).
+    const flowingNow: boolean = !this.networkDirty && this.connectorFlowingNow;
+    if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {
+      const failure: string = this.recoveryGenerationCheck();
+      if (failure.length === 0) {
+        // The generation is still live: release this trigger's bookkeeping and
+        // leave every socket/mux exactly as the completed chain left it. The
+        // persisted trace is the SAME `vpn_recovery_skip` record every other
+        // "this trigger did not attempt a recovery" reason uses (the reviewed
+        // milestone surface stays closed); the attempt line carries the token
+        // on the shell/HiLog channel.
+        this.networkDirty = false;
+        this.recoveryRetryArmed = false;
+        if (this.lastRecoveryOutcome !== 'recently-recovered') {
+          this.lastRecoveryOutcome = 'recently-recovered';
+          const dedupeLine: string = `VPN_NETWORK_RECOVERY_ATTEMPT|requestId=${this.requestId}|` +
+            `attempt=${String(this.recoveryAttemptCount)}|netId=${String(this.networkNetId)}|` +
+            `epoch=${String(this.networkEpoch)}|result=recently-recovered`;
+          hilog.info(DOMAIN, TAG, '%{public}s', dedupeLine);
+          this.n2RingAppend(dedupeLine);
+        }
+        this.noteRecoverySkip('recently-recovered');
+        return;
+      }
+      // The check PROVED the generation broken: say which fact on the shell
+      // channel (the chain's own stage records are the persisted evidence) and
+      // fall through to the full chain exactly as before.
+      const staleLine: string = `VPN_NETWORK_RECOVERY_ATTEMPT|requestId=${this.requestId}|` +
+        `attempt=${String(this.recoveryAttemptCount)}|netId=${String(this.networkNetId)}|` +
+        `epoch=${String(this.networkEpoch)}|result=dedupe-check:${failure}`;
+      hilog.warn(DOMAIN, TAG, '%{public}s', staleLine);
+      this.n2RingAppend(staleLine);
+    }
     this.networkRecoveryActive = true;
     // N1(iii): one ordinal per ATTEMPT (not per tick — a tick inside the floor
     // never gets here), plus its start timestamp. `recoveryAbort` and the
@@ -2441,6 +2605,16 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
           break;
         }
         this.recoveryStageRecord('ice-mux', 'ok');
+        // 0.0.60 V5 de-dupe: the DESTRUCTIVE half of this generation's recovery
+        // is done — the WG outer socket was re-opened/protected/fed and the
+        // shared mux re-armed OVER it. Stamp the generation HERE: the 19:36
+        // capture's pass 1 ended exactly at this point with every stage ok and
+        // its sessions live, without reaching the chase's last line, and the
+        // later trigger then rebuilt the SAME generation. A stage failure later
+        // in the chase clears the stamp (recoveryAbort).
+        this.recoverySocketsReadyAtMs = Date.now();
+        this.recoverySocketsReadyNetId = netId;
+        this.recoverySocketsReadyEpoch = epoch;
         if (epoch !== this.networkEpoch || this.destroyRequested || this.recreateInFlight ||
           this.connection !== vpn || this.n2CdProductionBlocked(epoch)) { continue; }
         if (this.signalUri.length > 0) {
@@ -2489,6 +2663,12 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         // by the already-flowing guard above) and nowhere else.
         this.recoveryRetryArmed = false;
         this.lastRecoveryOutcome = 'recovered';
+        // 0.0.60 V5 de-dupe: the whole chain finished on this generation —
+        // refresh the window's clock (it was already opened at `ice-mux ok`) so
+        // the 15 s are measured from the chain's END.
+        this.recoverySocketsReadyAtMs = Date.now();
+        this.recoverySocketsReadyNetId = netId;
+        this.recoverySocketsReadyEpoch = epoch;
         const recoveredLine: string = `VPN_NETWORK_RECOVERED|requestId=${this.requestId}|` +
           `netId=${String(netId)}|attempt=${String(this.recoveryAttemptCount)}|` +
           `elapsedMs=${String(this.recoveryAttemptStartedMs > 0 ?
@@ -2916,6 +3096,14 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // 'unknown'), injected into the SAME config document the page builds.
     device.netbird_version = appVersionName();
     device.os_version = osVersionName();
+    // S4 certificate posture: hand the core the app-private cert store
+    // directory the enterprise delivers the posture PEM chain + PKCS#8 key to
+    // (the page's login config names the SAME filesDir path — the UIAbility
+    // and this extension share filesDir). The shell ONLY names it: it neither
+    // creates nor reads that directory, and a missing/empty one is the core's
+    // own "no certificate candidate" case (never a start failure). The frozen
+    // start document keeps the value across the in-process connector restart.
+    device.cert_store_dir = `${filesDir}/netbird-cert-store`;
     // 0.0.59: the ONE config + credential document pair this start hands the
     // core. Kept verbatim on the instance: the in-process connector restart
     // (restartConnectorForDataPlane) must re-run THIS start — the per-server

@@ -457,6 +457,7 @@ fn spawn_connector(
         host.clone(),
         netbird_core::connector::ConnectorSecrets {
             setup_key: "SETUP-KEY-TEST-OK".into(),
+            ..Default::default()
         },
         PeerMeta {
             hostname: "ohos-connector-test".into(),
@@ -497,6 +498,7 @@ impl DecodeB64 for String {
 fn test_relay_attach(clock: &VirtualClock, tls: Option<RustlsRelayTlsConnector>) -> RelayAttach {
     RelayAttach {
         wg_pubkey_b64: "emlwdGVkLXRlc3QtbG9jYWwtd2drZXk=".to_string(),
+        peer_auth_key: None,
         materials: Arc::new(RelayMaterials {
             clock: Arc::new(clock.clone()),
             dialer: Arc::new(netbird_core::relay_client::TcpDialer),

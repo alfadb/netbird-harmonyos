@@ -140,7 +140,8 @@ use crate::backoff::{Clock, ExponentialBackoff, MonotonicClock, OsRandom, Rng};
 use crate::config::{self, ConfigError, Json};
 use crate::envelope::EnvelopeKeyPair;
 use crate::grpc::{
-    is_login_needed, GrpcTransport, LoginOutcome, LoginParams, ManagementGrpcClient, PeerMeta,
+    is_login_needed, GrpcTransport, LoginOutcome, LoginParams, ManagementGrpcClient, PeerKeySet,
+    PeerMeta,
 };
 use crate::hilog;
 use crate::management::ManagementError;
@@ -517,6 +518,20 @@ pub trait WgPeerApplier: Send + Sync + 'static {
         0
     }
 
+    /// ③a: hand the peer's smoothed ICE-path latency to the data-plane seam
+    /// (upstream `Status.UpdateLatency`, `client/internal/peer/status.go:1137`
+    /// @v0.84.0; the sample itself is folded in the ICE session, see
+    /// `crate::ice_session::IceSession::latency_sample`). The seam stores it
+    /// and re-runs HA selection on its next injected-clock tick — this call
+    /// carries no clock. Default: no-op — a seam that does not rank HA
+    /// routing peers has nothing to compare.
+    fn update_peer_latency(
+        &self,
+        _pub_key_b64: &str,
+        _sample: crate::ice_session::LatencySample,
+    ) {
+    }
+
     /// N13-D2: attach the peer's NON-UDP egress carrier — the relay bearer
     /// (upstream wgProxy equivalent). The carrier is a pure Rust handle
     /// (`crate::relay_client::RelayWgCarrier` → `send_to_peer`); no fd
@@ -763,6 +778,13 @@ pub trait ManagementFactory: Send + Sync + 'static {
     fn dial_address(&self) -> Option<SocketAddr> {
         None
     }
+    /// S3（证书姿态）: the peer's WireGuard public key BYTES (32), when the
+    /// factory knows the identity keys. Certificate proofs are signed over this
+    /// key; a factory that cannot name it (test stubs) yields `None`, which
+    /// disables proof collection exactly like a missing certificate store.
+    fn wg_pub_key_bytes(&self) -> Option<[u8; crate::certproof::WG_PUB_KEY_LEN]> {
+        None
+    }
 }
 
 /// Production factory: a fresh [`ManagementGrpcClient`] per call, TLS with
@@ -841,6 +863,10 @@ impl ManagementFactory for GrpcManagementFactory {
 
     fn dial_address(&self) -> Option<SocketAddr> {
         self.socket.as_ref().map(|(_source, addr)| *addr.lock_poison())
+    }
+
+    fn wg_pub_key_bytes(&self) -> Option<[u8; crate::certproof::WG_PUB_KEY_LEN]> {
+        Some(self.keys.public_key_bytes())
     }
 
     fn connect(
@@ -930,8 +956,9 @@ pub struct ConnectorConfig {
     pub relay_enabled: bool,
     /// Startup route selection (`route_selection`, optional, **decision B**):
     /// the per-NetID selection state applied to every NetworkMap route list of
-    /// THIS connector generation. Absent ⇒ [`RouteSelector::default`] =
-    /// everything selected (the pre-existing behavior, byte for byte).
+    /// THIS connector generation. Absent ⇒ [`RouteSelector::default`] = every
+    /// non-exit network selected; the exit-node reconciliation then activates
+    /// at most ONE auto-applicable exit (see the contract below).
     ///
     /// Parsed with the SAME reader/validator as the persisted state document
     /// ([`RouteSelector::from_value`]) — malformed values FAIL the whole config
@@ -944,11 +971,54 @@ pub struct ConnectorConfig {
     /// serialized with the map pipeline, so a toggle needs no restart. This
     /// field changes neither [`RECREATE_MAX`] nor the default-route gate.
     ///
-    /// v1 filters with [`RouteSelector::filter_selected`] EXACTLY: exit-node
-    /// reconciliation / `skip_auto_apply` / exclusive auto-selection are
-    /// deliberately NOT invoked, so a config without `route_selection` behaves
-    /// exactly as before this increment.
+    /// From this commit on, the connector filters through ONE effective entry,
+    /// [`effective_routes`] = [`RouteSelector::reconcile_exit_nodes`] THEN
+    /// [`RouteSelector::filter_selected_exit_nodes`]. That consumes
+    /// `skip_auto_apply` and enforces exit-node exclusivity exactly like
+    /// upstream v0.84.0 (`client/internal/routemanager/manager.go:724-846`,
+    /// `client/internal/routeselector/routeselector.go:229-256`): without a user
+    /// preference only the lexicographically first exit with at least one
+    /// auto-applicable row (`skip_auto_apply == false`) is activated; when every
+    /// exit is marked `skip_auto_apply` NONE is activated; an explicit user pick
+    /// (select or deselect) outranks the flag; `deselect_all` is never undone.
+    /// This INTENTIONALLY replaces the v1 "no exit semantics, all exits on"
+    /// contract — see `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md`
+    /// §7 step 1.
     pub route_selection: RouteSelector,
+    /// L1 peer-auth 身份私钥（可选）：配置 JSON 的 `peer_auth_key`（PKCS#8
+    /// Ed25519 PEM 或裸 DER 字符串），与 `private_key` 同一文档、由 ArkTS
+    /// 持久化。`None` = 未配置。`PeerAuthKey` 的 `Debug` 只暴露公钥。
+    pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
+    /// L2 peer-auth 开关（JSON 键 `peer_auth_enabled`，默认 **false**）。
+    ///
+    /// 严格二态、**不可混用**：
+    /// - **开（true）**：登录上报 `PeerKeys.authPubKey`（32 字节原始公钥），
+    ///   并消费 Management 下发的 `NetbirdConfig.authToken`（绑定的
+    ///   Signal/Relay 身份）。**前提**：Management 0.84.0+ 且已配
+    ///   `peerAuth.signingKeyFile`；每个 Signal/Relay 都已用
+    ///   `--peer-auth-public-keys` 配好该 Management 公钥。缺任何一项，
+    ///   token 要么签不出来、要么验不过。
+    /// - **关（false，默认）**：完全 legacy —— 不上报公钥、不读 `authToken`
+    ///   （即使服务端意外下发），relay 只走 v1 的
+    ///   `token_payload`/`token_signature` 两字段。
+    ///
+    /// 开 = true 时 `peer_auth_key` 必须存在（解析期强制拒绝缺失）；关时
+    /// 即使配了密钥也不上报。服务端打开 `peerAuth.required` 后，关开关会
+    /// 同时失去 signal 与 relay（flag day），只应作为回退手段。
+    pub peer_auth_enabled: bool,
+    /// 证书姿态 S2（可选）：证书存储目录 —— 配置 JSON 的 `cert_store_dir`。
+    ///
+    /// 目录布局照抄上游 `client/internal/certproof/store.go`（见
+    /// [`crate::certproof`] 的模块文档：`<name>.pem` 放 leaf 先的 PEM 链，
+    /// `<name>.key` 放 PKCS#8 私钥）。上游用环境变量 `NB_CERT_STORE_DIR`
+    /// （`store.go:18-20`）；本仓由壳层把应用沙箱路径（如
+    /// `filesDir/netbird-cert-store/`）写进启动 JSON（规格 §5 S4）。
+    ///
+    /// `None` / 空字符串 = 未配置 = 没有候选证书 = **不发 proof**（与官方
+    /// iOS/Android 的零配置同档，不是错误）。存在时 connector 启动即打开只读
+    /// 句柄；坏文件/缺私钥/公私钥不配的候选被单独丢弃，不影响连接（S2 只
+    /// 打开，不签名不上送——那是 S3）。
+    pub cert_store_dir: Option<String>,
 }
 
 impl ConnectorConfig {
@@ -974,7 +1044,10 @@ impl ConnectorConfig {
     ///   "route_selection": {
     ///     "selected_routes": [], "deselected_routes": ["HostInternal"],
     ///     "deselect_all": false
-    ///   }
+    ///   },
+    ///   "peer_auth_key": "-----BEGIN PRIVATE KEY-----\n... (optional)",
+    ///   "peer_auth_enabled": false,
+    ///   "cert_store_dir": "filesDir/netbird-cert-store (optional)"
     /// }
     /// ```
     ///
@@ -1020,6 +1093,21 @@ impl ConnectorConfig {
     /// T0 e15ac: this is the SEED only. The same state can be replaced live by
     /// `connector_route_selection_set_json`, serialized with the map pipeline,
     /// so a user toggle takes effect without a restart/reconnect.
+    ///
+    /// `peer_auth_key` (L1, optional): the peer-auth Ed25519 identity key as a
+    /// PKCS#8 PEM (or bare DER) string, persisted by the shell like
+    /// `private_key`. Absent = not configured. Shape is validated here
+    /// (`crate::peer_auth::PeerAuthKey::from_pkcs8`); the peer-auth ENABLE
+    /// switch and every login/Signal/Relay use are later increments (L2-L5),
+    /// so this field alone changes no behavior.
+    ///
+    /// `cert_store_dir` (S2, optional): the certificate store directory (the
+    /// PEM chain + PKCS#8 key layout of upstream
+    /// `client/internal/certproof/store.go`). Absent/empty = no candidate
+    /// certificates = no certificate proof, exactly the official mobile apps'
+    /// zero-configuration behavior. Duplicate keys are refused; a non-string
+    /// value fails the whole config. The directory is opened (read-only) when
+    /// the connector starts; S2 never signs or sends anything from it (S3).
     pub fn from_json(text: &str) -> Result<ConnectorConfig, ConfigError> {
         let doc = config::parse_document(text)?;
         let entries = match doc {
@@ -1050,6 +1138,13 @@ impl ConnectorConfig {
         // decision B: the optional startup selection state (absent = default
         // all-selected). Validated here, before any Sync can run.
         let mut route_selection: Option<RouteSelector> = None;
+        // L1: optional peer-auth identity key (absent = not configured; the
+        // enable switch is `peer_auth_enabled` below).
+        let mut peer_auth_key: Option<crate::peer_auth::PeerAuthKey> = None;
+        // L2: peer-auth enable switch (absent = false, the legacy behavior).
+        let mut peer_auth_enabled: Option<bool> = None;
+        // S2: optional certificate store directory (absent = no proofs at all).
+        let mut cert_store_dir: Option<String> = None;
 
         for (key, val) in &entries {
             match key.as_str() {
@@ -1163,6 +1258,50 @@ impl ConnectorConfig {
                         }
                     }
                 }
+                // L1: optional peer-auth identity key — shape-checked at parse
+                // time; absent = not configured.
+                "peer_auth_key" => {
+                    if peer_auth_key.is_some() {
+                        return Err(ConfigError::Field {
+                            field: "peer_auth_key",
+                            reason: "duplicate field".into(),
+                        });
+                    }
+                    let s = field_str(val, "peer_auth_key")?;
+                    let key = crate::peer_auth::PeerAuthKey::from_pkcs8(s.as_bytes()).map_err(
+                        |e| ConfigError::Field {
+                            field: "peer_auth_key",
+                            reason: e.to_string(),
+                        },
+                    )?;
+                    peer_auth_key = Some(key);
+                }
+                // L2: peer-auth enable switch (default false; true requires
+                // the identity key — checked right after the loop).
+                "peer_auth_enabled" => {
+                    if peer_auth_enabled.is_some() {
+                        return Err(ConfigError::Field {
+                            field: "peer_auth_enabled",
+                            reason: "duplicate field".into(),
+                        });
+                    }
+                    peer_auth_enabled = Some(field_bool(val, "peer_auth_enabled")?);
+                }
+                // S2: optional certificate store directory. Duplicate keys are
+                // refused (config::parse_document keeps both); an empty value
+                // means "not configured" (the shell may pass "" when unset).
+                "cert_store_dir" => {
+                    if cert_store_dir.is_some() {
+                        return Err(ConfigError::Field {
+                            field: "cert_store_dir",
+                            reason: "duplicate field".into(),
+                        });
+                    }
+                    let dir = field_str(val, "cert_store_dir")?.trim();
+                    if !dir.is_empty() {
+                        cert_store_dir = Some(dir.to_string());
+                    }
+                }
                 _ => {} // unknown fields ignored
             }
         }
@@ -1175,6 +1314,17 @@ impl ConnectorConfig {
             field: "private_key",
             reason: "missing field".into(),
         })?;
+        // L2: 二态不可混 —— 开但缺身份密钥就无法上报 authPubKey；解析期拒绝。
+        let peer_auth_enabled = peer_auth_enabled.unwrap_or(false);
+        if peer_auth_enabled && peer_auth_key.is_none() {
+            return Err(ConfigError::Field {
+                field: "peer_auth_enabled",
+                reason: "requires 'peer_auth_key' (PKCS#8 Ed25519 private key): enabling \
+                         peer-auth reports authPubKey and consumes authToken, so the \
+                         identity key must be configured in the same document"
+                    .into(),
+            });
+        }
 
         // Transport pre-flight: https needs an injected trust root (no
         // system store — see crate::grpc module docs); http is plaintext.
@@ -1208,8 +1358,91 @@ impl ConnectorConfig {
             advertised_candidates,
             relay_enabled,
             route_selection: route_selection.unwrap_or_default(),
+            peer_auth_key,
+            peer_auth_enabled,
+            cert_store_dir,
         })
     }
+}
+
+/// 证书姿态 S2：按 `cert_store_dir` 打开只读证书存储。
+///
+/// `None`（未配置）⇒ 不打开；目录不存在 ⇒ 空 store（`Ok(empty)`，不是
+/// 错误）；打不开 / 不是目录 ⇒ `None` 并只记一行**脱敏**状态。无论哪种分支
+/// 都不影响连接——上游把「没有候选证书」同样当成「不发 proof」
+/// （`collect.go:50-59`）。启动路径与单测共用这一个入口。
+fn open_cert_proof_store(
+    dir: Option<&str>,
+) -> Option<Arc<crate::certproof::CertProofStore>> {
+    let dir = dir?;
+    match crate::certproof::CertProofStore::open(std::path::Path::new(dir)) {
+        Ok(store) => {
+            // 只有条数/算法名（`CertProofStore::summary_line`），没有 PEM。
+            hilog::emit_evidence(&store.summary_line());
+            Some(Arc::new(store))
+        }
+        Err(err) => {
+            hilog::emit_evidence(&format!(
+                "certproof: store unavailable ({}) — no proof will be sent",
+                err.token()
+            ));
+            None
+        }
+    }
+}
+
+/// 证书姿态 S3：`SyncMeta` 上送的窄接缝。
+///
+/// 生产实现 [`GrpcCertProofSender`] 持一份**已登录**的 management 客户端克隆，
+/// 在 connector 的 tokio 运行时上发起独立 rpc——**不阻塞** Sync 路径，失败只记
+/// 一行分类日志（上游 `sendMetaWithProofs` 同样把失败留给 watcher，
+/// `engine_certposture.go:375-390` @v0.84.0）。单测注入计数桩，不需要网络。
+pub(crate) trait CertProofSender: Send + Sync {
+    /// Upload `proofs` via `SyncMeta`. MUST NOT block or fail the caller.
+    fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>);
+}
+
+/// 生产 `SyncMeta` 上送（登录成功后安装，见
+/// [`ConnectorShared::arm_cert_proof_sender`]）。日志只含**条数与算法名**：
+/// proof 里的 nonce / 证书链 / 签名绝不进 hilog（仓内红线
+/// `docs/evidence-schema.md:137`）。
+struct GrpcCertProofSender {
+    client: ManagementGrpcClient,
+    meta: PeerMeta,
+}
+
+impl CertProofSender for GrpcCertProofSender {
+    fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>) {
+        let wire = crate::grpc::build_peer_system_meta_with_proofs(&self.meta, proofs);
+        let count = wire.certificate_proofs.len();
+        let algs = cert_proof_algorithms(&wire.certificate_proofs);
+        let mut client = self.client.clone();
+        // Fire-and-forget on the connector runtime: the Sync stream (another
+        // rpc on the same channel) is never held up by the upload.
+        global_runtime().spawn(async move {
+            match client.sync_meta(wire).await {
+                Ok(()) => hilog::emit_evidence(&format!(
+                    "connector: cert-posture SyncMeta sent proofs={count} algs=[{algs}]"
+                )),
+                Err(err) => hilog::emit_evidence(&format!(
+                    "connector: cert-posture SyncMeta failed ({})",
+                    ErrorClass::from_management(&err).as_str()
+                )),
+            }
+        });
+    }
+}
+
+/// 去重后的 `sigAlg` 名列表——只用于**脱敏**日志（proof 内容不进日志）。
+fn cert_proof_algorithms(proofs: &[crate::grpc::proto::CertificateProof]) -> String {
+    let mut algs: Vec<&str> = Vec::new();
+    for proof in proofs {
+        let alg = proof.sig_alg.as_str();
+        if !algs.contains(&alg) {
+            algs.push(alg);
+        }
+    }
+    algs.join(",")
 }
 
 /// N12a HOST-ONLY interop tuning carried into the production orchestrator
@@ -1312,6 +1545,12 @@ impl core::fmt::Debug for RelayMaterials {
 #[derive(Clone, Debug)]
 pub struct RelayAttach {
     pub wg_pubkey_b64: String,
+    /// L4: the peer-auth Ed25519 identity key the relay v2 proof is signed
+    /// with. `Some` exactly when the start config has `peer_auth_enabled`
+    /// and supplied `peer_auth_key` (config parsing rejects enabled-without-
+    /// key); the v2 path refuses to dial when it is absent. Sensitive:
+    /// `PeerAuthKey`'s own `Debug` prints the public key only.
+    pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
     pub materials: Arc<RelayMaterials>,
 }
 
@@ -1322,14 +1561,32 @@ pub struct RelayAttach {
 /// that runs before the engine starts (`client/android/client.go:194-215`).
 /// In this shell that action is the UI-process [`crate::account_auth`] NAPI,
 /// so every connect is token-less — account mode sends `{}`.
+/// L2 adds NO connect credential from the credentials document: the peer-auth
+/// identity key is injected here by the START CONFIG (`peer_auth_key`, only
+/// when `peer_auth_enabled`), never parsed from this JSON.
 /// Manual `Debug`: the field is a secret and must never format through.
 #[derive(Clone, Default)]
 pub struct ConnectorSecrets {
     /// Pre-authorized setup key (empty when absent — account mode).
     pub setup_key: String,
+    /// L2 peer-auth switch copied from [`ConnectorConfig::peer_auth_enabled`]
+    /// at start. The relay diagnostics read it (bound-token vs legacy).
+    pub peer_auth_enabled: bool,
+    /// L2 peer-auth identity key, injected by the start seams ONLY when the
+    /// switch is on (so `Some` below is exactly "enabled and configured").
+    /// Sensitive: `PeerAuthKey`'s own `Debug` prints the public key only and
+    /// this struct never formats the key either.
+    pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
 }
 
 impl ConnectorSecrets {
+    /// The `PeerKeys` of one login: L2 reports the peer-auth public key (32
+    /// raw bytes, NOT base64) ONLY when the switch is on and the key exists;
+    /// every other case is the legacy empty set.
+    fn peer_key_set(&self) -> PeerKeySet {
+        peer_login_keys(self.peer_auth_enabled, self.peer_auth_key.as_ref())
+    }
+
     /// Parse `{"setup_key": "..."}`. 2026-10-12: the setup key may be absent
     /// (account mode) and the JWT key is GONE — a normal connect identifies the
     /// peer by its persistent WireGuard public key alone (upstream
@@ -1362,9 +1619,40 @@ impl core::fmt::Debug for ConnectorSecrets {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ConnectorSecrets")
             .field("setup_key", &"REDACTED")
+            .field("peer_auth_enabled", &self.peer_auth_enabled)
+            .field("peer_auth_key", &self.peer_auth_key.as_ref().map(|_| "REDACTED"))
             .finish()
     }
 }
+
+/// L5: the ONE rule deciding whether a login carries `PeerKeys.authPubKey`.
+///
+/// Switch ON **and** an identity key present ⇒ the 32 raw Ed25519 public-key
+/// bytes (management base64-encodes server-side, `peer_auth.go:25`); every
+/// other combination ⇒ the legacy empty value (no field on the wire). Shared
+/// by the connector's connect login (via [`ConnectorSecrets::peer_key_set`])
+/// and the UI process's interactive login action (`crate::account_auth`), so
+/// the two entry points can never disagree about the switch.
+pub fn peer_login_keys(
+    enabled: bool,
+    key: Option<&crate::peer_auth::PeerAuthKey>,
+) -> PeerKeySet {
+    let auth_pub_key = if enabled {
+        key.map(|key| key.public_key().to_vec()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    PeerKeySet { auth_pub_key, ..Default::default() }
+}
+
+/// L5 diagnostic text — switch ON but the server still issues legacy
+/// credentials (no `authToken`). Not an error: the client keeps the legacy
+/// relay path and says why (Management older than 0.84.0 / no
+/// `peerAuth.signingKeyFile`, or this peer has not registered its
+/// `authPubKey` yet).
+pub const PEER_AUTH_LEGACY_SERVER_DIAG: &str = "connector: peer_auth enabled but server \
+     issued legacy credentials (no authToken) — using the legacy relay token path; the \
+     server has not enabled peer-auth or this client's authPubKey is not yet registered";
 
 // ---------------------------------------------------------------------------
 // shared state + status
@@ -1436,6 +1724,150 @@ fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
     desired != applied
 }
 
+/// 证书姿态 S1/S2（certificate posture）：management 下发的 certificate-posture
+/// challenge 的**存储**。
+///
+/// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 随 Login 响应、首个 Sync
+/// 响应与每次推送的 update 下发（@v0.84.0 `server.go:795`、`:1035`、
+/// `peer_update_handler.go:131`），客户端接受当前/前/后一窗
+/// （`challenge.go:137-140`）——所以这里同时保留 current 与 previous 两个。
+///
+/// 本类型只保存：S1 收 nonce；S2 选链还需要 `ca_certificates`（上游挑战里的
+/// CA PEM，`management.proto:777-782`），所以连同 nonce 一起留着；S3 才用它
+/// 们在 `crate::certproof` 里签名并上送。
+/// `received_at_ms` 由调用方注入（unix 毫秒），本类型自己绝不读时钟。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertPostureState {
+    /// 当前 challenge 的 nonce（`None` = 尚未收到）。
+    pub challenge: Option<Vec<u8>>,
+    /// 上一个收到过的 challenge（上游接受的「前一窗」）。
+    pub previous_challenge: Option<Vec<u8>>,
+    /// 当前 challenge 的 CA PEM 列表（原样保存；S2 用它挑能链到这些 CA 的
+    /// 证书，`shared/management/certposture/chain.go:15-22`）。空 = 该
+    /// challenge 没有 CA，按上游规则不发 proof。
+    pub ca_certificates: Vec<String>,
+    /// 上一个 challenge 的 CA PEM 列表（与 [`Self::previous_challenge`] 配对；
+    /// 前一窗 nonce 仍被 management 接受，S3 要复用它签名时缺了这份 CA 就选
+    /// 不出链）。
+    pub previous_ca_certificates: Vec<String>,
+    /// 最近一次 challenge 变化时的注入时钟（unix 毫秒）；0 = 尚未收到。
+    pub received_at_ms: u64,
+    /// challenge 变化次数：每收到一个**不同**的非空 nonce 才 +1，同一窗口内
+    /// 的重复下发不变。
+    pub generation: u64,
+}
+
+impl CertPostureState {
+    /// 喂入一次观察到的 challenge（`None` / 空 nonce = 本次响应没带，保持
+    /// 原状；重复的同一 nonce + 同一 CA 集合也不算变化）。
+    ///
+    /// 变化时：previous ← current、current ← new、generation + 1，并返回要写入
+    /// hilog 的观测行。观测行只含 generation、nonce 长度与 CA 条数——challenge
+    /// 内容（nonce 字节 / CA PEM 正文）绝不进日志（仓内红线，
+    /// `docs/evidence-schema.md:137`）。
+    fn observe(
+        &mut self,
+        challenge: Option<crate::grpc::proto::CertificateChallenge>,
+        now_ms: u64,
+    ) -> Option<String> {
+        let challenge = challenge.filter(|challenge| !challenge.nonce.is_empty())?;
+        let new_nonce = challenge.nonce;
+        let new_ca_certificates = challenge.ca_certificates;
+        if self.challenge.as_deref() == Some(new_nonce.as_slice())
+            && self.ca_certificates == new_ca_certificates
+        {
+            return None;
+        }
+        self.previous_challenge = self.challenge.replace(new_nonce);
+        self.previous_ca_certificates =
+            core::mem::replace(&mut self.ca_certificates, new_ca_certificates);
+        self.received_at_ms = now_ms;
+        self.generation = self.generation.saturating_add(1);
+        Some(format!(
+            "connector: cert-posture challenge generation={} len={} cas={} (contents redacted)",
+            self.generation,
+            self.challenge.as_ref().map_or(0, Vec::len),
+            self.ca_certificates.len(),
+        ))
+    }
+}
+
+/// 证书姿态 S3：为**当前 challenge generation** 算好的 proof 缓存。
+///
+/// 上游把「收集」（签名，可能卡在 token/keychain 上）与「同步路径挂载」分开：
+/// 收集只由 posture watcher 做，sync 路径只挂缓存
+/// （`engine_certposture.go:204-214`、`:261-285` @v0.84.0）。本仓的最小实现
+/// **只在 generation 变化时收集一次**（不搬上游 1 分钟轮询 + 5 分钟重试）：
+///
+/// - `for_generation` = 这份 proof 回答的 generation；同一个 generation 不再
+///   重算、也不再 `SyncMeta`（去重键 = `for_generation` + `chain_fingerprint`）。
+/// - `chain_fingerprint` = 已证明的**链集合**指纹（与顺序无关，不含 nonce /
+///   签名，`crate::certproof::proofs_fingerprint`，上游 `provenChainsKey`）。
+///   nonce 变化（generation 变化）仍会重签重发：每次签名不同，且 management
+///   只接受当前/邻窗 nonce。
+///
+/// `Debug` 只打印条数与 generation：proof 内的 nonce / 链 / 签名不进日志。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CertProofCache {
+    /// 当前 generation 的 proof（空 = 没有可证明的链）。
+    pub proofs: Vec<crate::grpc::proto::CertificateProof>,
+    /// 这份 proof 回答的 challenge generation（0 = 尚未计算）。
+    pub for_generation: u64,
+    /// 已证明链集合的指纹（去重键的后半；空串 = 空集）。
+    pub chain_fingerprint: String,
+}
+
+impl core::fmt::Debug for CertProofCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertProofCache")
+            .field("proofs", &self.proofs.len())
+            .field("for_generation", &self.for_generation)
+            .finish()
+    }
+}
+
+/// S3: the Sync session reads the cache at every `connect()`; the sync path
+/// itself never collects — the collection happens when a NEW challenge
+/// generation is observed (upstream `attachCertificateProofs`,
+/// `engine_certposture.go:204-214`).
+impl crate::sync::CertificateProofSource for ConnectorShared {
+    fn certificate_proofs(&self) -> Vec<crate::grpc::proto::CertificateProof> {
+        self.cert_proof_cache.lock_poison().proofs.clone()
+    }
+}
+
+/// The ONE effective-route entry for managed routes: reconcile the exit-node
+/// selection against this map, THEN filter with the selector's exit rule.
+///
+/// Order is the contract (upstream `DefaultManager.UpdateRoutes`,
+/// `client/internal/routemanager/manager.go:445-447` @v0.84.0): the reconcile
+/// REWRITES the selection state (`SetExclusiveExitNode`,
+/// `manager.go:838-846`), and only the rewritten state can express "at most one
+/// exit is active". [`RouteSelector::filter_selected_exit_nodes`] alone keeps
+/// EVERY non-deselected auto-applicable exit, so calling it without the
+/// reconcile would wire nothing.
+///
+/// Both production call sites come through here — the map pipeline
+/// ([`ConnectorShared::apply_update`]) and the LIVE setter
+/// ([`ConnectorShared::route_selection_set_at`]) — while
+/// [`AdvertisedRoutes`] keeps snapshotting the UNFILTERED map. Semantics
+/// (upstream v0.84.0, pinned commit
+/// `f5707c348532a4b15ea39fb53264339f6045932c`):
+/// no user preference ⇒ activate only the lexicographically first exit with at
+/// least one auto-applicable row (`skip_auto_apply == false`); every exit marked
+/// `skip_auto_apply` ⇒ activate none; an explicit user pick (select or
+/// deselect) overrides the flag; `deselect_all` is never undone by
+/// management. This is the intended replacement of the v1 "all exits on"
+/// contract — see `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md`
+/// §3 and §7 step 1.
+fn effective_routes(
+    selection: &mut RouteSelector,
+    routes: &[crate::network_map::ManagedRoute],
+) -> Vec<crate::network_map::ManagedRoute> {
+    selection.reconcile_exit_nodes(routes);
+    selection.filter_selected_exit_nodes(routes)
+}
+
 #[derive(Debug)]
 struct StateInner {
     machine: StateMachine,
@@ -1464,13 +1896,16 @@ struct StateInner {
     net_routes_all: Vec<ShellRouteEntry>,
     /// decision B: the route selection of THIS connector. Seeded from the
     /// start config (`route_selection`) before the first Sync and read at the
-    /// ONE filtering point in `apply_update`. T0 e15ac: the generation-fixed
+    /// ONE effective entry in `apply_update`. T0 e15ac: the generation-fixed
     /// rule is GONE — the live selection setter
     /// ([`ConnectorShared::route_selection_set_at`], reached from
     /// `connector_route_selection_set_json`) mutates it under `route_apply`,
     /// so a map apply and a preference change can never interleave. It stays
-    /// a single field read through the same `filter_selected` helper, so there
-    /// is exactly one filter semantics in the client.
+    /// a single field read through the same [`effective_routes`] helper
+    /// (exit reconcile ⇒ exit-aware filter), so there is exactly one selection
+    /// semantics in the client. Reconcile MUTATES this state (it is the single
+    /// exit's source of truth), which is why `routes_json` already reports the
+    /// reconciled verdict the shell persists.
     route_selection: RouteSelector,
     /// decision B: the UNFILTERED advertised route catalog of the last applied
     /// NetworkMap (`None` before the first map / after stop). Kept separate
@@ -1496,6 +1931,29 @@ struct StateInner {
 /// transitions.
 struct ConnectorShared {
     inner: Mutex<StateInner>,
+    /// 证书姿态 S1：management 下发的 certificate-posture challenge（Login 与
+    /// Sync 两处写入；见 [`CertPostureState`]）。独立叶子锁：只在
+    /// `apply_update` / Login 成功后短暂持有，emit 观测行在锁外完成，绝不与
+    /// `inner` 或数据面锁嵌套。
+    cert_posture: Mutex<CertPostureState>,
+    /// 证书姿态 S2：本次会话的只读证书存储（`ConnectorConfig.cert_store_dir`
+    /// 存在时在 [`ConnectorHandle::spawn_with_relay_selected`] 里打开并放入；
+    /// `None` = 没配置或打不开）。`OnceLock` 与 `ice` / `signal` 同形态：spawn
+    /// 只写一次，S3 只读。**不含材料可打印**：`CertProofStore` 的 `Debug`
+    /// 只有条数与算法名。
+    cert_proof_store: std::sync::OnceLock<Arc<crate::certproof::CertProofStore>>,
+    /// 证书姿态 S3：当前 challenge generation 的 proof 缓存（独立叶子锁；
+    /// sync 路径只读，收集只在 generation 变化时发生一次）。见
+    /// [`CertProofCache`]。
+    cert_proof_cache: Mutex<CertProofCache>,
+    /// 证书姿态 S3：proof 签在 peer 的 WG 公钥上（32B），spawn 时由
+    /// [`ManagementFactory::wg_pub_key_bytes`] 注入一次。`None` = 工厂不知道
+    /// 身份密钥（测试桩）⇒ 不签名，行为与「没有 store」相同。
+    cert_wg_pub_key: OnceLock<[u8; crate::certproof::WG_PUB_KEY_LEN]>,
+    /// 证书姿态 S3：`SyncMeta` 上送接缝，登录成功后安装一次（生产
+    /// [`GrpcCertProofSender`]；单测计数桩）。见
+    /// [`ConnectorShared::arm_cert_proof_sender`]。
+    cert_proof_sender: OnceLock<Arc<dyn CertProofSender>>,
     running: AtomicBool,
     /// N5c: per-peer ICE orchestrator (set once at spawn; unit tests that
     /// build `ConnectorShared::new` directly simply run without ICE).
@@ -1518,6 +1976,16 @@ struct ConnectorShared {
     /// N13-D1: relay opt-in — `false` keeps the device path relay-free
     /// (hard default; the T0 Q3/D2 rationale is on [`ConnectorConfig`]).
     relay_enabled: bool,
+    /// L2 peer-auth switch — decides which relay credential form is consumed
+    /// (`authToken` bound token vs the legacy two fields). `false` keeps the
+    /// pre-L2 behavior byte for byte.
+    peer_auth_enabled: bool,
+    /// L5 diagnostics: the generation actually HAS a peer-auth identity key
+    /// (config `peer_auth_key` present AND the switch on). A boolean fact
+    /// only — never the key. Distinct from [`Self::peer_auth_enabled`]: the
+    /// start config refuses enabled-without-key, but test constructions may
+    /// reach this type directly.
+    peer_auth_has_key: bool,
     /// N13-D1: LOCAL WG public key + injected seams (set at spawn; `None`
     /// = relay never attachable).
     relay_attach: Option<RelayAttach>,
@@ -1766,6 +2234,14 @@ struct RelaySlot {
     /// gated by `relay_enabled` exactly as before. URLs only — the relay
     /// token never enters this slot (credential discipline).
     advertised_urls: Vec<String>,
+    /// L5 diagnostics: the LAST `NetbirdConfig.relay` advertised a bound
+    /// `authToken` (whether or not the switch consumed it). A boolean fact
+    /// only — the token itself never enters this slot.
+    bound_token_present: bool,
+    /// L5 diagnostics: the protocol version the credential most recently
+    /// installed into this slot advertises (v1 legacy / v2 bound). `None` =
+    /// no client installed yet or torn down (cleared on stop/drop).
+    credential_protocol: Option<crate::relay::ProtocolVersion>,
 }
 
 impl ConnectorShared {
@@ -1778,6 +2254,24 @@ impl ConnectorShared {
         Self::new_selected(force_default_route, relay_attach, RouteSelector::new())
     }
 
+    /// TEST-ONLY: [`ConnectorShared::new`] with the L2 peer-auth switch.
+    #[cfg(test)]
+    fn new_with_peer_auth(
+        force_default_route: bool,
+        relay_attach: Option<RelayAttach>,
+        peer_auth_enabled: bool,
+    ) -> Self {
+        Self::new_selected_with_peer_auth(
+            force_default_route,
+            relay_attach,
+            RouteSelector::new(),
+            peer_auth_enabled,
+            // test-only constructor: an enabled generation always carries its
+            // identity key in these tests (the real start config enforces it).
+            peer_auth_enabled,
+        )
+    }
+
     /// [`ConnectorShared::new`] plus the generation's startup route selection
     /// (`ConnectorConfig::route_selection`). The selection is validated before
     /// this point (config parse) and stored ONCE for the generation.
@@ -1785,6 +2279,25 @@ impl ConnectorShared {
         force_default_route: bool,
         relay_attach: Option<RelayAttach>,
         route_selection: RouteSelector,
+    ) -> Self {
+        Self::new_selected_with_peer_auth(
+            force_default_route,
+            relay_attach,
+            route_selection,
+            false,
+            false,
+        )
+    }
+
+    /// [`ConnectorShared::new_selected`] plus the L2 peer-auth switch (the
+    /// production spawn passes it from [`ConnectorSecrets`]; the test-only
+    /// constructors keep it `false` unless they opt in).
+    fn new_selected_with_peer_auth(
+        force_default_route: bool,
+        relay_attach: Option<RelayAttach>,
+        route_selection: RouteSelector,
+        peer_auth_enabled: bool,
+        peer_auth_has_key: bool,
     ) -> Self {
         let relay_enabled = relay_attach.is_some();
         ConnectorShared {
@@ -1810,11 +2323,18 @@ impl ConnectorShared {
                 last_recreate_ms: None,
                 recreate: RecreateStatus::default(),
             }),
+            cert_posture: Mutex::new(CertPostureState::default()),
+            cert_proof_store: std::sync::OnceLock::new(),
+            cert_proof_cache: Mutex::new(CertProofCache::default()),
+            cert_wg_pub_key: OnceLock::new(),
+            cert_proof_sender: OnceLock::new(),
             running: AtomicBool::new(false),
             ice: std::sync::OnceLock::new(),
             ice_sockets: std::sync::OnceLock::new(),
             signal: std::sync::OnceLock::new(),
             relay_enabled,
+            peer_auth_enabled,
+            peer_auth_has_key,
             relay_attach,
             relay: Mutex::new(RelaySlot::default()),
             relay_carrier: Arc::new(std::sync::OnceLock::new()),
@@ -2006,14 +2526,17 @@ impl ConnectorShared {
     /// section ([`ConnectorShared::route_apply`]), so a preference change can
     /// never interleave with a map apply — either the map ran with the old
     /// selection (and this call overwrites the WS/shell result) or it ran with
-    /// the new one. The filter itself is the same
-    /// [`RouteSelector::filter_selected`] helper the map path uses; there is no
-    /// second filter semantics to drift.
+    /// the new one. The effective route list is built by the same
+    /// [`effective_routes`] helper the map path uses (exit reconcile against the
+    /// UNFILTERED catalog, then the exit-aware filter), so a live toggle can
+    /// never resurrect a `skip_auto_apply` exit and there is no second exit
+    /// semantics to drift.
     ///
     /// Order of operations (the contract):
     /// 1. take `route_apply`, then `inner`; store the selection, remember
     ///    whether it actually changed;
-    /// 2. re-filter the UNFILTERED advertised catalog
+    /// 2. reconcile the exit-node selection against, then re-filter, the
+    ///    UNFILTERED advertised catalog
     ///    ([`AdvertisedRoutes::routes`] — it is never rewritten, so the public
     ///    catalog keeps showing disabled candidates), rebuild
     ///    `net_routes_all`, `route_count` and the gated `net_config.routes`
@@ -2036,10 +2559,12 @@ impl ConnectorShared {
         let mut g = self.lock();
         let changed = g.route_selection != selection;
         g.route_selection = selection;
-        let filtered = g
-            .advertised_routes
-            .as_ref()
-            .map(|adv| g.route_selection.filter_selected(&adv.routes));
+        // The advertised catalog is never rewritten, but the reconcile mutates
+        // the selection underneath it: take a local row copy (route lists are
+        // small) so the two borrows cannot alias.
+        let advertised = g.advertised_routes.as_ref().map(|adv| adv.routes.clone());
+        let filtered =
+            advertised.map(|routes| effective_routes(&mut g.route_selection, &routes));
         let mut outcome = RouteSelectionOutcome { available: false, changed, ..Default::default() };
         let mut wg_routes: Option<Vec<crate::network_map::ManagedRoute>> = None;
         if let Some(filtered) = filtered {
@@ -2451,40 +2976,183 @@ impl ConnectorShared {
 
     /// Apply one Sync's `RelayServers` (relay spec §6.1/§6.2): the first
     /// advertisement starts the client; the SAME URL set only refreshes the
-    /// token (`update_token` — a live session is NOT reconnected, the
-    /// protocol has no in-band re-auth); a CHANGED URL set replaces the
-    /// client (old one stopped — its teardown is the relay Close frame +
-    /// socket close). Fail-closed: an unusable token/URL set never touches a
-    /// live client and never starts one; every outcome is logged (counts and
-    /// url values only — never token material).
+    /// credential (`update_credential` — a live session is NOT reconnected,
+    /// the protocol has no in-band re-auth) UNLESS the credential FORM
+    /// changes; a CHANGED URL set replaces the client (old one stopped — its
+    /// teardown is the relay Close frame + socket close). Fail-closed: an
+    /// unusable credential/URL set never starts a client and — blocker D —
+    /// WITHDRAWS the previous credential instead of leaving it in place;
+    /// every outcome is logged (counts and url values only — never token
+    /// material).
     fn relay_apply(&self, relay: &crate::network_map::RelayServers) {
         let Some(attach) = self.relay_attach.as_ref() else {
             return;
         };
+        // L5 diagnostics: a purely boolean fact about the LAST advertised
+        // relay config — recorded whether or not the switch consumes it.
+        self.relay.lock_poison().bound_token_present = !relay.auth_token.is_empty();
         if relay.urls.is_empty() {
             self.relay_drop("relay-urls-empty");
             return;
         }
-        let token = match crate::relay::AuthToken::from_management(
-            &relay.token_payload,
-            &relay.token_signature,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                hilog::emit(&format!(
-                    "connector: relay token unusable (reason token: {e:?}) — relay not updated"
-                ));
-                return;
+        match self.relay_credential(attach, relay) {
+            Ok(credential) => self.relay_apply_credential(attach, relay, credential),
+            Err(reason) => self.relay_credential_withdrawn(reason),
+        }
+    }
+
+    /// Withdraw the CURRENT relay credential after this sync's credential was
+    /// refused (T0 review §5/§11, blocker D).
+    ///
+    /// The bug the review found: `relay_apply` used to `return` on an unusable
+    /// bound token, so the PREVIOUS (legacy) credential stayed installed and
+    /// the next home reconnect — or any newly created foreign client — could
+    /// still dial v1 before the old token expired, violating "never dial v1
+    /// when peer-auth is on". A refusal is now a REVOCATION on both paths:
+    ///
+    /// - home: [`ConnectorShared::relay_drop`] stops the live client (its
+    ///   existing teardown = relay Close + socket close) with the refused
+    ///   reason and forgets the url set, so nothing redials;
+    /// - foreign: every live foreign client is closed and the spawn context is
+    ///   cleared, so no lane can reuse the stale credential;
+    /// - a rendered status event carries the stable reason token (no
+    ///   material), and an evidence line records the outcome.
+    ///
+    /// Recovery is the EXISTING path: a later valid Sync resolves a credential,
+    /// finds the dead handle and restarts the client.
+    fn relay_credential_withdrawn(&self, reason: &'static str) {
+        // Home first: `relay_drop` logs only when a client actually existed.
+        self.relay_drop(reason);
+        // Then the foreign clients + their spawn context (no stale credential
+        // may be re-used by a later lane open on the same sync).
+        if let Some(carrier) = self.relay_carrier.get() {
+            carrier.stop_foreign_all(reason);
+            carrier.clear_foreign_ctx();
+        }
+        hilog::emit_evidence(&format!(
+            "relay:credential-withdrawn|reason={reason}|material=none"
+        ));
+        // The edge carries the REJECTION REASON itself (a stable token, no
+        // material): `bound-token-invalid`, `bound-token-no-key`,
+        // `legacy-token-invalid`, `no-bound-token`.
+        crate::status_events::edge(reason);
+    }
+
+    /// Resolve the ONE credential form of this sync's `RelayServers`
+    /// (spec §0 第 1 条: never mixed; L2's two-state switch):
+    ///
+    /// - ON + bound `authToken` → [`RelayCredential::Bound`]: the v2 envelope,
+    ///   the legacy two-field token NOT consumed, v1 NEVER dialed. This is
+    ///   where L4b replaced L2's "relay v2 待 L4" diagnostic-only branch.
+    /// - ON + no bound token → the legacy pair with a diagnostic (server is
+    ///   still legacy) or fail-closed when it sent neither form.
+    /// - OFF → the pre-L2 behavior byte for byte; a stray `authToken` is not
+    ///   read (one diagnostic line when it shows up).
+    ///
+    /// Every refusal is a logged, typed outcome — never a silent "unusable
+    /// token". `Err(reason)` carries the stable reason token the caller uses to
+    /// WITHDRAW the previous credential (blocker D); the reason is also the
+    /// `relay_drop` label, so home/foreign and the status event all name the
+    /// same cause.
+    fn relay_credential(
+        &self,
+        attach: &RelayAttach,
+        relay: &crate::network_map::RelayServers,
+    ) -> Result<crate::relay_client::RelayCredential, &'static str> {
+        use crate::relay_client::RelayCredential;
+        let legacy_token_present =
+            !relay.token_payload.is_empty() && !relay.token_signature.is_empty();
+        let legacy = |relay: &crate::network_map::RelayServers| {
+            match crate::relay::AuthToken::from_management(
+                &relay.token_payload,
+                &relay.token_signature,
+            ) {
+                Ok(token) => Ok(RelayCredential::Legacy(token)),
+                Err(e) => {
+                    hilog::emit(&format!(
+                        "connector: relay token unusable (reason token: {e:?}) — credential \
+                         withdrawn (fail-closed)"
+                    ));
+                    Err("legacy-token-invalid")
+                }
             }
         };
+        if self.peer_auth_enabled {
+            if !relay.auth_token.is_empty() {
+                let token = match crate::relay::BoundAuthToken::from_bytes(&relay.auth_token) {
+                    Ok(token) => token,
+                    Err(e) => {
+                        hilog::emit(&format!(
+                            "connector: bound auth token unusable (reason token: {e:?}) — \
+                             credential withdrawn (fail-closed)"
+                        ));
+                        return Err("bound-token-invalid");
+                    }
+                };
+                let Some(key) = attach.peer_auth_key.clone() else {
+                    hilog::emit(
+                        "connector: bound auth token present but no peer-auth identity key — \
+                         credential withdrawn (fail-closed)",
+                    );
+                    return Err("bound-token-no-key");
+                };
+                // The stored host is the connector-observed one; every DIAL
+                // re-signs the proof for the host it actually dials. The
+                // normalization is the SAME shared rule the Signal proof uses
+                // (blocker C) — a diagnostic/stored identity, never a second
+                // spelling of the wire host.
+                let host = relay
+                    .urls
+                    .first()
+                    .and_then(|url| crate::relay_client::RelayUrl::parse(url).ok())
+                    .and_then(|url| crate::peer_auth::normalize_proof_host(url.host()).ok())
+                    .unwrap_or_default();
+                hilog::emit(&format!(
+                    "connector: bound auth token drives relay protocol v2 (len={}, host={host})",
+                    token.wire_len()
+                ));
+                return Ok(RelayCredential::Bound(token, key, host));
+            }
+            if !legacy_token_present {
+                hilog::emit(
+                    "connector: peer_auth_enabled but server sent no bound token \
+                     (legacy relay token also absent) — credential withdrawn (fail-closed)",
+                );
+                return Err("no-bound-token");
+            }
+            hilog::emit(PEER_AUTH_LEGACY_SERVER_DIAG);
+        } else if !relay.auth_token.is_empty() {
+            hilog::emit(
+                "connector: authToken present but peer_auth_enabled=false — ignoring it, \
+                 keeping the legacy relay token path",
+            );
+        }
+        legacy(relay)
+    }
+
+    /// Install/refresh/replace the relay client for one already-resolved
+    /// credential (see [`ConnectorShared::relay_apply`] for the lifecycle).
+    fn relay_apply_credential(
+        &self,
+        attach: &RelayAttach,
+        relay: &crate::network_map::RelayServers,
+        credential: crate::relay_client::RelayCredential,
+    ) {
         let mut slot = self.relay.lock_poison();
+        // L5 diagnostics: the ADVERTISED protocol of the credential in use
+        // (never the token itself). Recorded only when a client is actually
+        // installed, and cleared on teardown — a failed start never claims a
+        // protocol.
+        let protocol = credential.protocol_version();
         match slot.client.as_ref() {
             Some(client) if slot.urls == relay.urls && client.state() == crate::relay_client::RelayState::Dead => {
                 slot.client = None;
+                slot.credential_protocol = None;
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit("connector: dead relay client restarted (same urls)");
                     }
                     Err(e) => hilog::emit(&format!(
@@ -2492,22 +3160,65 @@ impl ConnectorShared {
                     )),
                 }
             }
-            Some(client) if slot.urls == relay.urls => {
-                client.update_token(token);
+            // Same URL set, same credential FORM: refresh ONLY (spec §6.1 — a
+            // fresh token never reconnects a live session).
+            Some(client)
+                if slot.urls == relay.urls
+                    && client.credential_is_bound() == Some(credential.is_bound()) =>
+            {
+                client.update_credential(credential);
+                slot.credential_protocol = Some(protocol);
                 hilog::emit(&format!(
                     "connector: relay token refreshed (urls={})",
                     slot.urls.len()
                 ));
+            }
+            // Same URL set but the credential FORM changed (legacy ⇄ bound):
+            // reconnect so the NEW form takes effect NOW (blocker D).
+            //
+            // Upstream reads the token store fresh on EVERY handshake
+            // (`shared/relay/client/client.go:487-513` `authMsg` +
+            // `shared/relay/auth/hmac/store.go` `UpdateAuthToken`/`Credentials`),
+            // so an established session keeps its old form until the next
+            // reconnect. That is exactly what the review flagged: a v1 session
+            // would keep presenting the legacy token to our own relay while the
+            // deployment moved to peer-auth. Forcing the reconnect here makes
+            // the mode upgrade take effect at BOTH release-gate moments (next
+            // dial AND the live session) while a same-form renewal stays
+            // reconnect-free like upstream.
+            Some(client) if slot.urls == relay.urls => {
+                client.stop();
+                hilog::emit(
+                    "connector: relay credential form changed — restarting relay client",
+                );
+                slot.client = None;
+                slot.credential_protocol = None;
+                slot.urls = relay.urls.clone();
+                match Self::relay_start(attach, relay, credential) {
+                    Ok(new) => {
+                        slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
+                        hilog::emit(&format!(
+                            "connector: relay client restarted on a credential form change (urls={})",
+                            relay.urls.len()
+                        ));
+                    }
+                    Err(e) => hilog::emit(&format!(
+                        "connector: relay restart failed ({e:?}) — relay unavailable (fail-closed)"
+                    )),
+                }
             }
             Some(client) => {
                 // URL set changed (spec §6.2 step 1): replace the client.
                 client.stop();
                 hilog::emit("connector: relay urls changed — restarting relay client");
                 slot.client = None;
+                slot.credential_protocol = None;
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit(&format!(
                             "connector: relay client restarted (urls={})",
                             relay.urls.len()
@@ -2520,9 +3231,10 @@ impl ConnectorShared {
             }
             None => {
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit(&format!(
                             "connector: relay client started (urls={})",
                             relay.urls.len()
@@ -2541,11 +3253,12 @@ impl ConnectorShared {
     fn relay_start(
         attach: &RelayAttach,
         relay: &crate::network_map::RelayServers,
-        token: crate::relay::AuthToken,
-    ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {        let mut cfg = crate::relay_client::RelayClientConfig::new(
+        credential: crate::relay_client::RelayCredential,
+    ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {
+        let mut cfg = crate::relay_client::RelayClientConfig::new_with_credential(
             &relay.urls,
             &attach.wg_pubkey_b64,
-            token,
+            credential,
         )?
         .with_clock(attach.materials.clock.clone())
         .with_dialer(attach.materials.dialer.clone());
@@ -2565,6 +3278,7 @@ impl ConnectorShared {
             hilog::emit(&format!("connector: relay client stopped ({why})"));
         }
         slot.urls.clear();
+        slot.credential_protocol = None;
     }
 
     /// 撤销清理 (N13 plan §4: 「注销/destroy 后 WSS 必须消失，不得留出站连
@@ -2575,11 +3289,12 @@ impl ConnectorShared {
     /// with it (no reachable bearer, no residual outbound connection).
     fn stop_relay(&self) {
         {
-            let slot = self.relay.lock_poison();
+            let mut slot = self.relay.lock_poison();
             if let Some(client) = slot.client.as_ref() {
                 client.stop();
                 hilog::emit("connector: relay client stopped (connector teardown)");
             }
+            slot.credential_protocol = None;
         }
         if let Some(carrier) = self.relay_carrier.get() {
             carrier.shutdown();
@@ -2647,13 +3362,14 @@ impl ConnectorShared {
         if relay.urls.is_empty() {
             return;
         }
-        let token = match crate::relay::AuthToken::from_management(
-            &relay.token_payload,
-            &relay.token_signature,
-        ) {
-            Ok(t) => t,
-            // relay_apply already reported this sync's token as unusable.
-            Err(_) => return,
+        // L4: the credential form is resolved by the SAME switch as
+        // `relay_apply` — a bound token gives every foreign client a v2
+        // credential (and its own per-host proof), a legacy server keeps the
+        // legacy pair. [`ConnectorShared::relay_credential`] already logged
+        // this sync's refusal (and blocker D's withdrawal ran there too), so an
+        // `Err` here is silent.
+        let Ok(credential) = self.relay_credential(attach, relay) else {
+            return;
         };
         let mut urls = Vec::with_capacity(relay.urls.len());
         for url in &relay.urls {
@@ -2662,7 +3378,7 @@ impl ConnectorShared {
                 Err(_) => return,
             }
         }
-        carrier.set_foreign_ctx(attach.clone(), urls, token);
+        carrier.set_foreign_ctx(attach.clone(), urls, credential);
     }
 
     /// The running relay client handle, if any (slot reader shared by the
@@ -2718,6 +3434,24 @@ impl ConnectorShared {
         }
     }
 
+    /// L5: booleans + one enum token describing peer-auth state. Non-blocking
+    /// (`try_lock`): a busy relay leaf leaves the two relay-derived fields
+    /// unknown (`null`), never fabricated.
+    fn peer_auth_snapshot(&self) -> PeerAuthSnapshot {
+        let relay = try_lock_poison(&self.relay);
+        PeerAuthSnapshot {
+            enabled: self.peer_auth_enabled,
+            has_key: self.peer_auth_has_key,
+            bound_token_present: relay.as_ref().map(|slot| slot.bound_token_present),
+            relay_protocol: relay.as_ref().and_then(|slot| {
+                slot.credential_protocol.map(|version| match version {
+                    crate::relay::ProtocolVersion::V1 => "v1",
+                    crate::relay::ProtocolVersion::V2 => "v2",
+                })
+            }),
+        }
+    }
+
     fn count_retryable_failure(&self) {
         self.lock().reconnects += 1;
     }
@@ -2735,8 +3469,21 @@ impl ConnectorShared {
     }
 
     fn remember_login_signal(&self, response: &crate::grpc::proto::LoginResponse) {
-        if let Some(uri) = response.netbird_config.as_ref()
-            .and_then(|cfg| cfg.signal.as_ref()).map(|signal| signal.uri.as_str())
+        let Some(cfg) = response.netbird_config.as_ref() else {
+            return;
+        };
+        // L2: login is the OTHER authToken delivery point (`prepareLoginResponse`,
+        // server.go:887-906). Hand it to the signal configuration for L3 to
+        // read (L2 injects no metadata); OFF never retains it.
+        if self.peer_auth_enabled {
+            if let Some(rt) = self.signal.get() {
+                rt.set_auth_token(&cfg.auth_token);
+            }
+        }
+        if let Some(uri) = cfg
+            .signal
+            .as_ref()
+            .map(|signal| signal.uri.as_str())
             .filter(|uri| !uri.is_empty())
         {
             if let Some(rt) = self.signal.get() {
@@ -2744,6 +3491,131 @@ impl ConnectorShared {
                 hilog::emit("connector: signal URI received from login");
             }
         }
+    }
+
+    /// 证书姿态 S1/S2：写入一次 management 下发的 certificate-posture challenge
+    /// （nonce + CA PEM）。
+    ///
+    /// Login 与 Sync 两处共用（Sync 的推送 update 也走
+    /// [`ConnectorShared::apply_update`]）。时钟注入：`now_ms` 由调用方给出
+    /// （测试传固定值，生产传 [`unix_now_ms`]）。challenge 变化时回一条 hilog
+    /// 观测行——只含 generation、nonce 长度与 CA 条数，绝不记内容
+    /// （`docs/evidence-schema.md:137`）。
+    fn observe_cert_posture(
+        &self,
+        challenge: Option<crate::grpc::proto::CertificateChallenge>,
+        now_ms: u64,
+    ) {
+        let line = self.cert_posture.lock_poison().observe(challenge, now_ms);
+        if let Some(line) = line {
+            hilog::emit_evidence(&line);
+            // S3：新的 challenge generation 是最小刷新路径**唯一**的收集触发点
+            // —— 签一次、写缓存、上送一次 `SyncMeta`（不搬上游 1 分钟轮询）。
+            self.refresh_cert_proofs();
+        }
+    }
+
+    /// 证书姿态 S1/S2：把 Login 响应携带的 challenge 写入同一状态。
+    ///
+    /// challenge（nonce + CA PEM）由 `grpc.rs` 的
+    /// [`crate::grpc::certificate_challenge`] 在 Login 解码时提取（上游 Login
+    /// 下发点 `server.go:795` @v0.84.0）。
+    fn observe_login_cert_posture(&self, outcome: &LoginOutcome, now_ms: u64) {
+        self.observe_cert_posture(outcome.certificate_challenge.clone(), now_ms);
+    }
+
+    /// 证书姿态 S1 只读 getter：S3 从这里取当前/上一窗 nonce（连同 generation
+    /// 与注入时钟）去挂 proof。克隆返回，调用方不持有锁。
+    #[allow(dead_code)] // S3 接入点；S1 只有单测调用。
+    fn cert_posture(&self) -> CertPostureState {
+        self.cert_posture.lock_poison().clone()
+    }
+
+    /// 证书姿态 S2 只读句柄：S3 用它（配合 [`Self::cert_posture`] 的
+    /// challenge）签名并组装 proof。`None` = 本次会话没有配置
+    /// `cert_store_dir`（或 store 打不开），即「没有可签的证书」——与上游
+    /// 零配置移动端同档，不是错误。
+    #[allow(dead_code)] // S3 接入点；S2 只有单测调用。
+    fn cert_proof_store(&self) -> Option<Arc<crate::certproof::CertProofStore>> {
+        self.cert_proof_store.get().cloned()
+    }
+
+    /// 证书姿态 S3：安装 `SyncMeta` 上送接缝（登录成功后调用一次；生产实现
+    /// [`GrpcCertProofSender`]）。重复安装被忽略（`OnceLock`）。
+    fn arm_cert_proof_sender(&self, client: ManagementGrpcClient, meta: PeerMeta) {
+        let _ = self
+            .cert_proof_sender
+            .set(Arc::new(GrpcCertProofSender { client, meta }));
+    }
+
+    /// 证书姿态 S3：为当前 challenge generation 收集一次 proof，写进缓存，并
+    /// 上送一次 `SyncMeta`。
+    ///
+    /// 只由 [`ConnectorShared::observe_cert_posture`] 在 generation **变化**时
+    /// 调用：同一 generation 不重算、不重发（上游 `needsCollection` /
+    /// `sameAsDelivered` 的最小等价，`engine_certposture.go:141-160`、`:105-113`
+    /// @v0.84.0）。没有 store / 不知道 peer WG 公钥 ⇒ 什么都不做，行为与 S3 前
+    /// 逐字节相同。
+    fn refresh_cert_proofs(&self) {
+        let Some(store) = self.cert_proof_store() else { return; };
+        let Some(wg_pub_key) = self.cert_wg_pub_key.get() else { return; };
+        let posture = self.cert_posture();
+        if posture.generation == 0 {
+            return;
+        }
+        let mut cache = self.cert_proof_cache.lock_poison();
+        if cache.for_generation == posture.generation {
+            return; // same generation: neither recompute nor re-send
+        }
+        cache.proofs = self.collect_cert_proofs(&posture, store.as_ref(), wg_pub_key);
+        cache.for_generation = posture.generation;
+        cache.chain_fingerprint = crate::certproof::proofs_fingerprint(&cache.proofs);
+        // 只记条数 / 算法名 / generation —— nonce、链、签名绝不进 hilog。
+        hilog::emit_evidence(&format!(
+            "connector: cert-posture proofs={} algs=[{}] gen={} (contents redacted)",
+            cache.proofs.len(),
+            cert_proof_algorithms(&cache.proofs),
+            cache.for_generation,
+        ));
+        // 去重键 = generation + 链指纹：能到这里就说明 generation 变了（新
+        // nonce / CA 集合），proof 会重签，必须重新上送。链指纹记录下来，供
+        // 「链没变、nonce 也没变」的重复收集在更宽的触发条件下直接跳过。
+        if let Some(sender) = self.cert_proof_sender.get() {
+            sender.send(cache.proofs.clone());
+        }
+    }
+
+    /// 证书姿态 S3：对 current challenge 算 proof；失败/为空时退回 previous
+    /// （前一窗的 nonce 仍被 management 接受，`challenge.go:137-140` @v0.84.0）。
+    fn collect_cert_proofs(
+        &self,
+        posture: &CertPostureState,
+        store: &crate::certproof::CertProofStore,
+        wg_pub_key: &[u8; crate::certproof::WG_PUB_KEY_LEN],
+    ) -> Vec<crate::grpc::proto::CertificateProof> {
+        let attempt = |nonce: &Option<Vec<u8>>, ca: &[String]| {
+            let Some(nonce) = nonce.as_ref() else { return Vec::new(); };
+            let challenge = crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.clone(),
+                ca_certificates: ca.to_vec(),
+            };
+            match store.proofs(&challenge, wg_pub_key) {
+                Ok(proofs) => proofs,
+                Err(err) => {
+                    // 拒绝原因只含长度 / CA 解析，绝不含 nonce 或证书字节。
+                    hilog::emit(&format!("connector: cert-posture proof refused ({err})"));
+                    Vec::new()
+                }
+            }
+        };
+        let current = attempt(&posture.challenge, &posture.ca_certificates);
+        if !current.is_empty() {
+            return current;
+        }
+        attempt(
+            &posture.previous_challenge,
+            &posture.previous_ca_certificates,
+        )
     }
 
     /// R2: start the relay client from the LOGIN response's `netbird_config`
@@ -2800,6 +3672,13 @@ impl ConnectorShared {
     /// NetworkMap with a serial STRICTLY BELOW the last applied one is
     /// ignored (an equal serial still applies).
     fn apply_update(&self, wg: &dyn WgPeerApplier, host: &dyn ConfigApplier, update: &SyncUpdate) {
+        // 证书姿态 S1: the certificate-posture challenge rides every
+        // snapshot's `Checks` — the first Sync response (`sendInitialSync`,
+        // server.go:1035 @v0.84.0) and every pushed update
+        // (`peer_update_handler.go:131`). Collection only: S1 never signs it.
+        // Applied BEFORE the map/deadline branches so a checks-only snapshot
+        // still stores it.
+        self.observe_cert_posture(update.certificate_challenge.clone(), unix_now_ms());
         if update.session_deadline_unix.is_some() {
             self.lock().deadline.apply_wire(update.session_deadline_unix);
         }
@@ -2827,6 +3706,14 @@ impl ConnectorShared {
             stun_uris = Some(cfg.stuns.clone());
             if let Some(uri) = cfg.signal.as_ref() {
                 signal_uri = Some(uri.clone());
+            }
+            // L2: hand the bound `authToken` to the signal configuration for
+            // L3 (which injects the 4 metadata + proof; L2 injects NOTHING).
+            // Switch OFF never retains it — the legacy path reads no token.
+            if self.peer_auth_enabled {
+                if let Some(rt) = self.signal.get() {
+                    rt.set_auth_token(&cfg.auth_token);
+                }
             }
             // Relay advertisement (NetbirdConfig.relay): the urls are public
             // routing material, the token is a management-issued credential —
@@ -2972,14 +3859,18 @@ impl ConnectorShared {
         //      WG managed-route apply, and `host.apply` — sees the SAME
         //      filtered route list. Peer `allowed_ips` (the overlay /32s) are
         //      NOT filtered: the selection governs managed routes only.
-        // v1 calls `filter_selected` EXACTLY (default-on minus explicit
-        // deselections, `deselect_all` ⇒ none): exit-node reconciliation /
-        // `skip_auto_apply` / exclusive auto-selection are deliberately NOT
-        // invoked, so an absent `route_selection` is byte-identical to the
-        // pre-existing behavior.
+        // Since this commit the filter is the ONE [`effective_routes`] entry:
+        // exit-node reconciliation FIRST (it is what consumes `skip_auto_apply`
+        // and writes the single-exit state), then the exit-aware filter.
+        // Non-exit networks keep default-on minus explicit deselections; exits
+        // follow upstream v0.84.0 (`manager.go:445-447`:
+        // `updateRouteSelectorFromManagement` → `FilterSelectedExitNodes`).
+        // This is a DELIBERATE behavior change from the v1 contract ("all exits
+        // on", byte-identical to the pre-increment behavior) — see
+        // `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md` §7 step 1.
         let effective = {
             let mut g = self.lock();
-            let selected = g.route_selection.filter_selected(&map.routes);
+            let selected = effective_routes(&mut g.route_selection, &map.routes);
             g.advertised_routes =
                 Some(AdvertisedRoutes { serial: map.serial, routes: map.routes.clone() });
             let mut effective = map.clone();
@@ -3344,6 +4235,11 @@ pub struct RelayCarrier {
     /// (re-use per relay server, official `relayClients` map). Each entry
     /// owns its inbound pump task feeding [`RelayCarrier::ingest`].
     foreign: Mutex<HashMap<String, ForeignRelayEntry>>,
+    /// Generation counter for [`RelayCarrier::foreign`] entries (#8605). Each
+    /// dialed foreign client carries its own identity so a pump exit from a
+    /// SUPERSEDED instance can never evict its replacement — same ABA shape
+    /// and the same fix as [`RelayCarrier::next_open_gen`] for pending opens.
+    next_foreign_gen: std::sync::atomic::AtomicU64,
     /// Idle policy for the foreign sweep (grace / sweep interval),
     /// overridable for tests; see [`FOREIGN_RELAY_GRACE`].
     foreign_timing: Mutex<(Duration, Duration)>,
@@ -3373,15 +4269,21 @@ struct ForeignRelayEntry {
     client: crate::relay_client::RelayClient,
     pump: tokio::task::JoinHandle<()>,
     created: std::time::Instant,
+    /// Instance identity ([`RelayCarrier::next_foreign_gen`]). The pump hands
+    /// it back on exit so a LATE `foreign_ended` from an entry that was
+    /// already replaced (dead-entry eviction, #8605) closes nothing: the
+    /// table entry it finds at `url` is a DIFFERENT generation. Same ABA
+    /// guard `pending_opens` uses ([`RelayCarrier::finish_open`]).
+    id: u64,
 }
 
 /// Everything needed to start a relay client for a FOREIGN URL: the SAME
-/// management-issued token as the home client (one token store upstream),
-/// the local WG public key (peerID derivation) and the injected seams.
-/// The token is SECRET: manual Debug redacts it (credential discipline).
+/// management-issued credential as the home client (one token store
+/// upstream), the local WG public key (peerID derivation) and the injected
+/// seams. The credential is SECRET: manual Debug redacts it.
 pub struct ForeignRelayCtx {
     pub attach: RelayAttach,
-    pub token: crate::relay::AuthToken,
+    pub credential: crate::relay_client::RelayCredential,
     /// The HOME configured URL set (the home-match rule of
     /// [`choose_relay_url`] while the home client has no live session).
     pub urls: Vec<crate::relay_client::RelayUrl>,
@@ -3391,7 +4293,7 @@ impl Clone for ForeignRelayCtx {
     fn clone(&self) -> Self {
         ForeignRelayCtx {
             attach: self.attach.clone(),
-            token: self.token.clone(),
+            credential: self.credential.clone(),
             urls: self.urls.clone(),
         }
     }
@@ -3401,7 +4303,7 @@ impl core::fmt::Debug for ForeignRelayCtx {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ForeignRelayCtx")
             .field("urls", &self.urls.iter().map(|u| u.config_string()).collect::<Vec<_>>())
-            .field("token", &"<redacted>")
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -3450,6 +4352,7 @@ impl RelayCarrier {
             ads,
             foreign_ctx: Mutex::new(None),
             foreign: Mutex::new(HashMap::new()),
+            next_foreign_gen: std::sync::atomic::AtomicU64::new(0),
             foreign_timing: Mutex::new((FOREIGN_RELAY_GRACE, FOREIGN_RELAY_SWEEP)),
             last_foreign_sweep: Mutex::new(None),
             relay_plane,
@@ -3874,14 +4777,11 @@ impl RelayCarrier {
         {
             return Some((home.clone(), via));
         }
-        if let Some(url) = self
-            .foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&via)
-        {
-            return Some((url.client.clone(), via));
-        }
+        // No direct table peek here: [`RelayCarrier::foreign_client`] is the
+        // ONE get-or-create path and the only one that can tell a live entry
+        // from a terminal-`Dead` one (#8605) — a dead client handed to this
+        // lane would make `open_conn` fail until the async `foreign_ended`
+        // notice lands.
         let Ok(parsed) = crate::relay_client::RelayUrl::parse(&via) else {
             // Unparsable (no live home session either) — nothing to dial;
             // ride the home client, fail-closed at its `open_conn`.
@@ -3903,12 +4803,12 @@ impl RelayCarrier {
     fn start_relay_client(
         attach: &RelayAttach,
         urls: &[String],
-        token: crate::relay::AuthToken,
+        credential: crate::relay_client::RelayCredential,
     ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {
-        let mut cfg = crate::relay_client::RelayClientConfig::new(
+        let mut cfg = crate::relay_client::RelayClientConfig::new_with_credential(
             urls,
             &attach.wg_pubkey_b64,
-            token,
+            credential,
         )?
         .with_clock(attach.materials.clock.clone())
         .with_dialer(attach.materials.dialer.clone());
@@ -3934,60 +4834,93 @@ impl RelayCarrier {
     /// so no client (and no pump task) can be born past teardown. Nothing here
     /// awaits (`RelayClient::start` spawns the worker and returns;
     /// `tokio::spawn` neither awaits nor polls), so the guards may be held.
+    ///
+    /// #8605: a table HIT is reusable only while its client is ALIVE. The
+    /// entry of an instance that reached the terminal `RelayState::Dead` is
+    /// evicted HERE through the one close path (the async `foreign_ended`
+    /// notice may not have run yet), so a lane never opens on a stopped
+    /// client; the replacement carries a new
+    /// [`RelayCarrier::next_foreign_gen`] identity, which is what keeps the
+    /// old pump's late exit from evicting it.
     fn foreign_client(
         self: &std::sync::Arc<Self>,
         url: &crate::relay_client::RelayUrl,
     ) -> Option<crate::relay_client::RelayClient> {
         let canonical = url.config_string();
-        let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*lifecycle {
+        loop {
+            let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*lifecycle {
+                hilog::emit(&format!(
+                    "connector: foreign relay refused (carrier disarmed)|url={}",
+                    canonical
+                ));
+                return None;
+            }
+            let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let dead = match foreign.get(&canonical) {
+                // live instance: re-used as-is (official `relayClients` map)
+                Some(entry)
+                    if entry.client.state() != crate::relay_client::RelayState::Dead =>
+                {
+                    return Some(entry.client.clone());
+                }
+                // terminal instance still in the table: evict it, then dial
+                Some(entry) => Some(entry.id),
+                None => None,
+            };
+            if let Some(id) = dead {
+                // `close_foreign` takes `lifecycle` itself — release both
+                // guards first, then re-run the check/dial/insert pass.
+                drop(foreign);
+                drop(lifecycle);
+                self.close_foreign(&canonical, Some(id), "dead-entry");
+                continue;
+            }
+            let ctx = self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let Some(ctx) = ctx else {
+                hilog::emit(&format!(
+                    "connector: foreign relay unavailable (no spawn context) — lane rides home|url={}",
+                    canonical
+                ));
+                return None;
+            };
+            let client = Self::start_relay_client(
+                &ctx.attach,
+                &[canonical.clone()],
+                ctx.credential.clone(),
+            )
+            .inspect_err(|e| {
+                hilog::emit(&format!(
+                    "connector: foreign relay start failed ({e:?}) — lane rides home|url={}",
+                    canonical
+                ));
+            })
+            .ok()?;
+            let id = self.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+            let pump = tokio::spawn(foreign_relay_pump(
+                self.clone(),
+                canonical.clone(),
+                client.clone(),
+                id,
+            ));
+            foreign.insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: client.clone(),
+                    pump,
+                    created: std::time::Instant::now(),
+                    id,
+                },
+            );
+            drop(foreign);
+            drop(lifecycle);
+            self.bump(|s| s.foreign_opened += 1);
             hilog::emit(&format!(
-                "connector: foreign relay refused (carrier disarmed)|url={}",
+                "connector: foreign relay client started|url={}",
                 canonical
             ));
-            return None;
+            return Some(client);
         }
-        let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = foreign.get(&canonical) {
-            return Some(entry.client.clone());
-        }
-        let ctx = self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let Some(ctx) = ctx else {
-            hilog::emit(&format!(
-                "connector: foreign relay unavailable (no spawn context) — lane rides home|url={}",
-                canonical
-            ));
-            return None;
-        };
-        let client = Self::start_relay_client(
-            &ctx.attach,
-            &[canonical.clone()],
-            ctx.token.clone(),
-        )
-        .inspect_err(|e| {
-            hilog::emit(&format!(
-                "connector: foreign relay start failed ({e:?}) — lane rides home|url={}",
-                canonical
-            ));
-        })
-        .ok()?;
-        let pump = tokio::spawn(foreign_relay_pump(
-            self.clone(),
-            canonical.clone(),
-            client.clone(),
-        ));
-        foreign.insert(
-            canonical.clone(),
-            ForeignRelayEntry { client: client.clone(), pump, created: std::time::Instant::now() },
-        );
-        drop(foreign);
-        drop(lifecycle);
-        self.bump(|s| s.foreign_opened += 1);
-        hilog::emit(&format!(
-            "connector: foreign relay client started|url={}",
-            canonical
-        ));
-        Some(client)
     }
 
     /// Idle sweep (official manager.go `cleanUpUnusedRelays`, driven from
@@ -4022,7 +4955,7 @@ impl RelayCarrier {
                 .values()
                 .any(|(lane, _)| lane.client().same_client(&client));
             if !used {
-                self.close_foreign(&url, "unused");
+                self.close_foreign(&url, None, "unused");
             }
         }
     }
@@ -4040,12 +4973,24 @@ impl RelayCarrier {
     /// — the bearer must not look like a path), then the client stops
     /// (graceful relay Close frame) and its pump task is reaped. Under the
     /// lifecycle lock (invalidating transition for late lane commits).
-    fn close_foreign(&self, url: &str, why: &str) {
+    ///
+    /// `expect` is the instance identity allowed to close this entry
+    /// ([`ForeignRelayEntry::id`]); `None` = whoever is at `url` (the sweep's
+    /// "this URL is unused" verdict). A late exit notice from a SUPERSEDED
+    /// pump carries the OLD identity and finds a newer generation at `url` —
+    /// it must close NOTHING (#8605).
+    fn close_foreign(&self, url: &str, expect: Option<u64>, why: &str) {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = self.foreign.lock().unwrap_or_else(PoisonError::into_inner).remove(url)
-        else {
+        let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(expect) = expect {
+            if foreign.get(url).map(|entry| entry.id) != Some(expect) {
+                return;
+            }
+        }
+        let Some(entry) = foreign.remove(url) else {
             return;
         };
+        drop(foreign);
         let stale: Vec<String> = self
             .attached
             .lock()
@@ -4088,15 +5033,14 @@ impl RelayCarrier {
     /// `onServerDisconnected` → `evictForeignRelay`: drop the entry and its
     /// lanes so the next pass re-dials fresh instead of reusing a dead
     /// client.
-    fn foreign_ended(&self, url: &str) {
-        let present = self
-            .foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(url);
-        if present {
-            self.close_foreign(url, "server-disconnected");
-        }
+    ///
+    /// `id` is the identity of the instance whose pump exited: a LATE notice
+    /// from an entry that [`RelayCarrier::foreign_client`] already evicted
+    /// finds a newer generation at `url` and is ignored (#8605) — otherwise
+    /// the replacement dialed by the very next lane open would be torn down
+    /// and the lane would fail for another round trip.
+    fn foreign_ended(&self, url: &str, id: u64) {
+        self.close_foreign(url, Some(id), "server-disconnected");
     }
 
     /// Stop EVERY foreign client (management revoked relay) — no orphan
@@ -4107,13 +5051,22 @@ impl RelayCarrier {
         let urls: Vec<String> =
             self.foreign.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
         for url in urls {
-            self.close_foreign(&url, why);
+            self.close_foreign(&url, None, why);
         }
     }
 
     /// Live foreign relay client count (observability / reuse assertions).
     pub fn foreign_count(&self) -> usize {
         self.foreign.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Withdraw the foreign spawn context (blocker D): after a refused
+    /// credential the live foreign clients were closed
+    /// ([`RelayCarrier::stop_foreign_all`]); dropping the context ALSO stops
+    /// the NEXT lane open from resurrecting the stale credential. A later
+    /// valid Sync re-arms it through [`RelayCarrier::set_foreign_ctx`].
+    pub fn clear_foreign_ctx(&self) {
+        *self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Canonical URLs of the live foreign relay clients (observability).
@@ -4135,12 +5088,12 @@ impl RelayCarrier {
         &self,
         attach: RelayAttach,
         urls: Vec<crate::relay_client::RelayUrl>,
-        token: crate::relay::AuthToken,
+        credential: crate::relay_client::RelayCredential,
     ) {
         *self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(ForeignRelayCtx { attach, urls, token: token.clone() });
+            Some(ForeignRelayCtx { attach, urls, credential: credential.clone() });
         for entry in self.foreign.lock().unwrap_or_else(PoisonError::into_inner).values() {
-            entry.client.update_token(token.clone());
+            entry.client.update_credential(credential.clone());
         }
     }
 
@@ -4708,15 +5661,18 @@ async fn relay_carrier_pump(carrier: std::sync::Arc<RelayCarrier>) {
 /// ([`RelayCarrier::foreign_ended`] → official `onServerDisconnected` →
 /// `evictForeignRelay`), so the next lane pass re-dials fresh instead of
 /// reusing a dead client. A client closed by the sweep aborts this task —
-/// the sweep already detached its lanes.
+/// the sweep already detached its lanes. `id` is the instance identity this
+/// pump serves ([`ForeignRelayEntry::id`]) and travels with the exit notice,
+/// so a superseded instance's late exit cannot evict its replacement (#8605).
 async fn foreign_relay_pump(
     carrier: std::sync::Arc<RelayCarrier>,
     url: String,
     client: crate::relay_client::RelayClient,
+    id: u64,
 ) {
     loop {
         if client.state() == crate::relay_client::RelayState::Dead {
-            carrier.foreign_ended(&url);
+            carrier.foreign_ended(&url, id);
             return;
         }
         tokio::select! {
@@ -4730,7 +5686,7 @@ async fn foreign_relay_pump(
                 }
             } => {
                 if !kept {
-                    carrier.foreign_ended(&url);
+                    carrier.foreign_ended(&url, id);
                     return;
                 }
             }
@@ -4971,6 +5927,16 @@ fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Wall-clock unix milliseconds for the injected certificate-posture clock
+/// (S1 `received_at_ms`). Kept next to [`unix_now`] so both time reads live in
+/// one place; the state type itself never reads a clock.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -5226,10 +6192,16 @@ fn route_network_string(route: &config::Route) -> String {
 ///   "selection": {"selected_routes":[],"deselected_routes":["HostInternal"],"deselect_all":false},
 ///   "networks": [
 ///     {"net_id":"HostInternal","networks":["192.168.50.0/24"],
-///      "candidate_count":2,"enabled":false,"is_exit":false}
+///      "candidate_count":2,"enabled":false,"is_exit":false,"auto_apply":true}
 ///   ]
 /// }
 /// ```
+///
+/// `auto_apply` is the ADDITIVE per-network `!skip_auto_apply` aggregate (any
+/// candidate row, exactly `reconcile_exit_nodes`' predicate): the shell's
+/// reconciled select-all needs it to pick the same single auto-applicable exit
+/// without reading the raw rows. A shell built before this field defaults it
+/// to `true`; the existing keys and their order are untouched.
 ///
 /// `available` means "a NetworkMap was APPLIED" (the map-seen state), NOT
 /// "the applied map advertised routes": it is false only before the first map,
@@ -5281,6 +6253,8 @@ fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRout
         out.push_str(&jbool("enabled", net.enabled));
         out.push(',');
         out.push_str(&jbool("is_exit", net.is_exit));
+        out.push(',');
+        out.push_str(&jbool("auto_apply", net.auto_apply));
         out.push('}');
     }
     out.push_str("]}");
@@ -5606,6 +6580,7 @@ fn relay_error_class_token(class: crate::relay_client::RelayErrorClass) -> &'sta
         C::ServerClosed => "server-closed",
         C::Io => "io",
         C::KeepaliveTimeout => "keepalive-timeout",
+        C::WriteTimeout => "write-timeout",
         C::TokenExpired => "token-expired",
         C::ConnectionLost => "connection-lost",
         C::OpenConnTimeout => "open-conn-timeout",
@@ -5872,6 +6847,101 @@ fn derive_signal_endpoint(
     }
 }
 
+/// The HOST part of a [`derive_signal_endpoint`] result, with the scheme,
+/// port and a single trailing dot stripped — upstream `signalHostname`
+/// (`shared/signal/client/auth.go:68-79`, which parses the URI in the same
+/// way). The value is then normalized (lower-case, IP canonical form) once by
+/// [`crate::signal::SignalAuth::new`].
+fn signal_host_from_endpoint(endpoint: &str) -> &str {
+    let authority = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    // a path/query never participates in the dialed hostname
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // bracketed IPv6 literal: the address is INSIDE the brackets
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        // host:port → host (an unbracketed value has at most one colon that
+        // separates the port; a bare IPv6 must be bracketed in a URI)
+        match authority.rsplit_once(':') {
+            Some((host, _port)) => host,
+            None => authority,
+        }
+    };
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+/// L3: build the Signal peer-auth handler for this link. `None` = the
+/// peer-auth switch is off (no identity key in the start config), so legacy
+/// RPCs are untouched. An EMPTY token still builds the handler: Management
+/// pushes the token later, and the handler must exist first so that push can
+/// re-register the stream (upstream `UpdateAuthToken`, grpc.go:195-211).
+///
+/// The token is run through [`classify_signal_auth_token`] FIRST (blocker B):
+/// only the VALID form (141 bytes, `algo == 2`) is installed.
+fn signal_auth_for_link(
+    key: Option<&crate::peer_auth::PeerAuthKey>,
+    token: &[u8],
+    endpoint: &str,
+) -> Result<Option<Arc<crate::signal::SignalAuth>>, crate::signal::SignalAuthError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let token = match classify_signal_auth_token(token) {
+        SignalTokenClass::Valid => token,
+        SignalTokenClass::Missing => &[],
+        SignalTokenClass::Invalid => {
+            hilog::emit(&signal_auth_invalid_line(token.len()));
+            &[]
+        }
+    };
+    let auth =
+        crate::signal::SignalAuth::new(token, key.clone(), signal_host_from_endpoint(endpoint))?;
+    Ok(Some(Arc::new(auth)))
+}
+
+/// L3 credential classification (T0 review §2, blocker B). The Management
+/// `authToken` has exactly three fates at the ONE shared entrance (login
+/// `remember_login_signal` and Sync `apply_update` both call
+/// [`SignalRuntime::set_auth_token`]):
+///
+/// - [`SignalTokenClass::Missing`] — empty ⇒ pure legacy: no auth metadata at
+///   all, exactly the pre-peer-auth RPC shape.
+/// - [`SignalTokenClass::Valid`] — parses as [`crate::relay::BoundAuthToken`]
+///   (141 bytes, `algo == 2`, the one client-side check the L4 relay gate
+///   performs) ⇒ installed and signed into the 4 metadata.
+/// - [`SignalTokenClass::Invalid`] — anything else. It is NOT installed and a
+///   RECOVERABLE error is logged with a fixed text (length only, never bytes):
+///   the release build is `panic = "abort"`, so an over-long token must never
+///   reach an assertion. The client does NOT silently fall back to legacy: it
+///   simply presents no proof, the server decides, and a peer-auth-REQUIRED
+///   Signal answers `Auth{16}` through the existing
+///   [`note_peer_auth_rejection`] diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalTokenClass {
+    Missing,
+    Valid,
+    Invalid,
+}
+
+fn classify_signal_auth_token(token: &[u8]) -> SignalTokenClass {
+    if token.is_empty() {
+        return SignalTokenClass::Missing;
+    }
+    if crate::relay::BoundAuthToken::from_bytes(token).is_ok() {
+        return SignalTokenClass::Valid;
+    }
+    SignalTokenClass::Invalid
+}
+
+/// The FIXED diagnostic for an unusable bound token: length only, never any
+/// token byte. Matches the review's required text.
+fn signal_auth_invalid_line(len: usize) -> String {
+    format!("connector: signal auth token invalid (len={len}) — peer auth paused")
+}
+
 /// signal link 的静态启动材料（spawn 时一次性注入 [`SignalRuntime`]）。
 struct SignalLinkMaterials {
     runtime: tokio::runtime::Handle,
@@ -5882,6 +6952,10 @@ struct SignalLinkMaterials {
     /// 受保护 signal socket 源——壳侧经 `connector_signal_socket_feed`
     /// 补给；空源 → 每次拨号 fail-closed（绝无未保护回退）。
     sockets: Arc<ProtectedSocketFdSource>,
+    /// L3: peer-auth identity key. `Some` exactly when the peer-auth switch is
+    /// on (the start seams copy it from the config only then), so this field
+    /// is also the "enabled" predicate for the Signal proof.
+    auth_key: Option<crate::peer_auth::PeerAuthKey>,
 }
 
 /// 连接器持有的真实 signal 链路（N5d）：惰性启动（`netbird_config.signal`
@@ -5894,6 +6968,15 @@ struct SignalRuntime {
     /// 最近一次 sync 看到的 signal URI（首次非空生效；上游 engine.go:1185
     /// "todo update signal"——运行中变更不支持，如实记录）。
     uri: Mutex<Option<String>>,
+    /// L2：最近一次 netbird-config 带来的绑定 `authToken`（空 = 无）。只
+    /// 携带、不消费——L3 从这里读出 token 注入 Signal 的 4 个 metadata 并签
+    /// proof。开关关闭时本字段恒为空（connector 不转发）。
+    auth_token: Mutex<Vec<u8>>,
+    /// L3: the Signal proof handler, built once URI + key are known (the token
+    /// may still be empty and arrive later). Shared with the signal session so
+    /// a token appearance/withdrawal can re-register the stream; `None` = the
+    /// switch is off or the link was never started.
+    auth: Mutex<Option<Arc<crate::signal::SignalAuth>>>,
     /// 壳侧首次 feed 的已解析地址（先到先得，与 management 的固定
     /// connect_addr 同约定；后续 feed 只补给 fd）。
     connect_addr: Mutex<Option<SocketAddr>>,
@@ -5934,6 +7017,8 @@ impl SignalRuntime {
             },
             orch: std::sync::OnceLock::new(),
             uri: Mutex::new(None),
+            auth_token: Mutex::new(Vec::new()),
+            auth: Mutex::new(None),
             connect_addr: Mutex::new(None),
             link: Mutex::new(None),
             exchange,
@@ -5960,6 +7045,39 @@ impl SignalRuntime {
         let mut g = self.uri.lock_poison();
         if g.is_none() {
             *g = Some(uri.to_string());
+        }
+    }
+
+    /// L2: 记录/撤回绑定 token（空切片 = 撤回）。L3 读
+    /// [`SignalRuntime::auth_token`] 使用。
+    ///
+    /// Blocker B: the value is classified HERE (the one entrance both the
+    /// login and the Sync delivery paths use). An ill-shaped or over-long
+    /// token is NOT installed — the installed credential becomes empty (a
+    /// withdrawal, so an already-registered stream re-registers without a
+    /// stale proof) and a recoverable fixed-text diagnostic is logged.
+    fn set_auth_token(&self, token: &[u8]) {
+        let token: &[u8] = match classify_signal_auth_token(token) {
+            SignalTokenClass::Valid => token,
+            SignalTokenClass::Missing => &[],
+            SignalTokenClass::Invalid => {
+                hilog::emit(&signal_auth_invalid_line(token.len()));
+                &[]
+            }
+        };
+        {
+            let mut g = self.auth_token.lock_poison();
+            if g.as_slice() == token {
+                return;
+            }
+            g.clear();
+            g.extend_from_slice(token);
+        }
+        // L3: an already-running link sees the token transition through the
+        // shared handler, whose watch generation makes the session re-register
+        // (appearance/withdrawal only — a same-shape refresh does not churn).
+        if let Some(auth) = self.auth.lock_poison().as_ref() {
+            let _ = auth.set_token(token);
         }
     }
 
@@ -5997,6 +7115,30 @@ impl SignalRuntime {
                     e
                 ));
                 return false;
+            }
+        };
+        // L3: the Signal proof handler is built once the dialed HOST is known
+        // (the token may still be empty — Management pushes it later, and the
+        // handler must already exist so that push can re-register the stream).
+        // A non-ASCII (IDN) host is an explicit parse-class failure: this
+        // build has no IDNA/punycode crate, and silently registering as legacy
+        // would be fatal against a peer-auth-required Signal.
+        let auth = {
+            let token = self.auth_token.lock_poison();
+            match signal_auth_for_link(materials.auth_key.as_ref(), &token, &endpoint) {
+                Ok(auth) => {
+                    *self.auth.lock_poison() = auth.clone();
+                    auth
+                }
+                Err(e) => {
+                    self.record(|s| {
+                        s.last_error = Some(ErrorClass::Parse);
+                    });
+                    hilog::emit(&format!(
+                        "connector: signal link NOT started (parse class: {e})"
+                    ));
+                    return false;
+                }
             }
         };
         let state = self.state.clone();
@@ -6046,6 +7188,7 @@ impl SignalRuntime {
                 keys: materials.keys.clone(),
                 sockets: materials.sockets.clone(),
                 connect_addr: addr,
+                auth,
             },
             self.exchange.clone(),
             rx,
@@ -6393,6 +7536,8 @@ impl ConnectorHandle {
             ice_tuning,
             relay_enabled,
             relay_attach,
+            // 无证书存储（S2 的默认：没配置就是不签，等价上游零配置移动端）。
+            None,
             RouteSelector::new(),
         )
     }
@@ -6423,11 +7568,15 @@ impl ConnectorHandle {
         ice_tuning: HostIceTuning,
         relay_enabled: bool,
         relay_attach: Option<RelayAttach>,
+        cert_store_dir: Option<String>,
         route_selection: RouteSelector,
     ) -> Arc<ConnectorHandle> {
         // The flag is authoritative: materials without the opt-in are
         // dropped (the device default keeps EVERY relay seam detached).
         let relay_attach = relay_enabled.then_some(relay_attach).flatten();
+        // L2: the peer-auth switch is fixed for the generation (it rides the
+        // start config; no live toggle).
+        let peer_auth_enabled = secrets.peer_auth_enabled;
         // N2-H: the session's INTERNAL management dial address, read BEFORE
         // the factory is moved into the worker task.
         let management_dial = factory.dial_address();
@@ -6435,8 +7584,23 @@ impl ConnectorHandle {
         // BEFORE anything can fail so a spawn that reaches this line is one
         // start; the counter is process-global and outlives the handle.
         let generation = STARTS_TOTAL.fetch_add(1, Ordering::AcqRel) + 1;
-        let shared =
-            Arc::new(ConnectorShared::new_selected(force_default_route, relay_attach, route_selection));
+        let shared = Arc::new(ConnectorShared::new_selected_with_peer_auth(
+            force_default_route,
+            relay_attach,
+            route_selection,
+            peer_auth_enabled,
+            peer_auth_enabled && secrets.peer_auth_key.is_some(),
+        ));
+        // 证书姿态 S2：配置了 `cert_store_dir` 就打开只读证书存储，挂到共享
+        // 状态上供 S3 取用。这里**只读**，不调 `proofs`、不发任何东西（S3）。
+        if let Some(store) = open_cert_proof_store(cert_store_dir.as_deref()) {
+            let _ = shared.cert_proof_store.set(store);
+        }
+        // 证书姿态 S3：proof 签在 peer 的 WG 公钥上（32B）。工厂知道身份密钥；
+        // 测试桩不知道 ⇒ 不签名，行为与「没有 store」相同。
+        if let Some(wg_pub_key) = factory.wg_pub_key_bytes() {
+            let _ = shared.cert_wg_pub_key.set(wg_pub_key);
+        }
         // N13-D2: with the opt-in, the carrier orchestrator needs the WG
         // seam + the runtime (used from the sync path when the first relay
         // client starts). Without the opt-in nothing is stored.
@@ -6503,6 +7667,9 @@ impl ConnectorHandle {
                                     request_timeout: mat.request_timeout,
                                     keys: mat.keys.clone(),
                                     sockets: src,
+                                    // L3: the switch-OFF generation has no key,
+                                    // so the signal link stays legacy.
+                                    auth_key: secrets.peer_auth_key.clone(),
                                 },
                                 exchange.clone(),
                                 rx,
@@ -6814,6 +7981,8 @@ impl ConnectorHandle {
                 snap.relay_foreign = Some(0);
             }
         }
+        // leaf 7: the relay slot — the credential FORM only (never the token).
+        snap.peer_auth = Some(self.shared.peer_auth_snapshot());
     }
 
     /// The `connector_network_config()` JSON document (read-only snapshot of
@@ -7222,6 +8391,8 @@ async fn login_sequence(
     let params = |setup_key: &str| LoginParams {
         setup_key: setup_key.to_string(),
         jwt_token: String::new(),
+        // L2: switch ON → 32-byte Ed25519 authPubKey; OFF/legacy → empty.
+        peer_keys: secrets.peer_key_set(),
         meta: meta.clone(),
         ..Default::default()
     };
@@ -7266,6 +8437,38 @@ fn needs_login(err: &ManagementError) -> ManagementError {
         _ => String::new(),
     };
     ManagementError::NeedsLogin { status: err.status_code(), message }
+}
+
+/// Classify a TERMINAL Sync-session error for the shell (task A, 2026-11-30).
+///
+/// Upstream parks the client on `StatusNeedsLogin` for a `PermissionDenied`
+/// that ends the stream (`client/internal/connect.go:275-280`, `:405-409`,
+/// `:580-583`), exactly like the login path. On the wire the two situations
+/// share ONE numeric code: the management server normalizes
+/// `PermissionDenied` / `Unauthorized` / `Unauthenticated` to
+/// `codes.PermissionDenied` (`management/internals/shared/grpc/server.go:561-579`
+/// `mapError`, used for `CheckPeerMaySync` at :349-353), and an invalid setup
+/// key is `PermissionDenied` as well (`management/server/peer.go:756`, `:966`
+/// → the same `mapError`); the expiry verdicts themselves are internal
+/// `PermissionDenied`/`Unauthenticated` (`shared/management/status/error.go:155`,
+/// `:54`) and the unregistered peer on Sync is `codes.PermissionDenied`
+/// (`server.go:291`). So the code CANNOT separate "session expired / peer no
+/// longer registered" from "setup key invalid" — the AUTH MODE decides,
+/// exactly like [`login_sequence`] above:
+///
+/// * account/SSO mode (empty setup key, `NetBirdVpnExtensionAbility` sends
+///   `{}`): only the interactive login can register this peer again →
+///   [`ManagementError::NeedsLogin`] (`needs-login` token), so the shell paints
+///   the official 「需要登录」 label and offers the account-login entry;
+/// * setup-key mode: the key in the settings UI is the only fix, and that is
+///   what the shell's `auth` label says (「设备未注册或 Setup Key 无效，请到设置
+///   重新配置」, `NetBirdUiModel.ets` `lastErrorText`) → keep `Auth`.
+fn sync_terminal_error(err: ManagementError, setup_key_mode: bool) -> ManagementError {
+    if !setup_key_mode && is_login_needed(&err) {
+        needs_login(&err)
+    } else {
+        err
+    }
 }
 
 /// ONE device-log line per login attempt outcome (2026-10-11 A3). `attempt` is
@@ -7335,6 +8538,13 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
                 // (engine_authsession.go:17-62 semantics)
                 shared.lock().deadline.apply_wire(outcome.session_deadline_unix);
                 shared.remember_login_signal(&outcome.response);
+                // 证书姿态 S1: the login reply carries the same challenge as
+                // the first Sync (server.go:795 @v0.84.0). Store it before the
+                // Sync session starts, so a login challenge is never lost.
+                // S3: arm the SyncMeta upload seam FIRST — a login-borne
+                // challenge generation change must upload its proofs right away.
+                shared.arm_cert_proof_sender(client.clone(), meta.clone());
+                shared.observe_login_cert_posture(&outcome, unix_now_ms());
                 // R2: the login reply carries the relay server set
                 // (LoginResponse.netbird_config.relay) — start the relay
                 // client NOW, so it is dialing while ICE/signal come up
@@ -7409,8 +8619,11 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
     };
 
     // ---- phase 2: the Sync session (reconnects internally) ----
-    let mut session =
-        SyncSession::new(client, meta).with_policy(sync_backoff, sync_rng, sync_clock);
+    // S3: every (re)connect reads the certificate-proof cache for its first
+    // frame (upstream attachCertificateProofs; empty = byte-identical to S3-).
+    let mut session = SyncSession::new(client, meta)
+        .with_certificate_proofs(shared.clone())
+        .with_policy(sync_backoff, sync_rng, sync_clock);
     let result = session
         .run_events(|event| match event {
             SyncLoopEvent::Opened => {
@@ -7428,8 +8641,19 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
     // run_events never returns Ok(()) — its loop only exits through a fatal
     // error or backoff exhaustion (crate::sync).
     if let Err(e) = result {
+        // task A: the terminal Sync error is re-classed by the AUTH MODE — the
+        // server maps "session expired / peer not registered" AND "invalid
+        // setup key" onto the same `PermissionDenied` (server.go:561-579), so
+        // only the mode tells which recovery the user actually has.
+        let e = sync_terminal_error(e, !secrets.setup_key.is_empty());
         shared.record_error(&e);
-        if matches!(e, ManagementError::Auth { .. }) {
+        if matches!(e, ManagementError::NeedsLogin { .. }) {
+            shared.transition(ConnEvent::FatalError);
+            hilog::emit_evidence(&format!(
+                "connector: sync session needs-login, giving up ({})",
+                redacted_login_detail(&e, &secrets)
+            ));
+        } else if matches!(e, ManagementError::Auth { .. }) {
             shared.transition(ConnEvent::FatalError);
             hilog::emit("connector: sync session fatal (auth)");
         } else {
@@ -7569,7 +8793,7 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
          — NOT upstream behavior, DANGEROUS: unprotected traffic + bootstrap-loop risk \
          while the tunnel owns the default route",
     );
-    let secrets = match ConnectorSecrets::from_json(credentials_json) {
+    let mut secrets = match ConnectorSecrets::from_json(credentials_json) {
         Ok(s) => s,
         Err(_) => {
             return format!(
@@ -7579,6 +8803,12 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
             )
         }
     };
+    // L2: hand the peer-auth identity to the login path ONLY when the switch
+    // is on. OFF keeps the exact legacy login request (`authPubKey` absent).
+    if config.peer_auth_enabled {
+        secrets.peer_auth_enabled = true;
+        secrets.peer_auth_key = config.peer_auth_key.clone();
+    }
     // N7: the PRODUCTION WG seam — the shell-fed device slot. Without feeds
     // the data plane never starts (tunnel_ready=false ⇒ default route held);
     // there is no unprotected/implicit socket fallback.
@@ -7614,8 +8844,11 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
         config.relay_enabled,
         config.relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: config.keys.public_key_base64(),
+            peer_auth_key: config.peer_auth_key.clone(),
             materials: Arc::new(RelayMaterials::from_connector_transport(&config.transport, None)),
         }),
+        // 证书姿态 S2：可选的应用沙箱证书目录（absent = 不签、不发 proof）。
+        config.cert_store_dir.clone(),
         // decision B: the validated startup route selection (absent = default
         // all-selected) — stored on the connector before its first Sync.
         config.route_selection.clone(),
@@ -7677,7 +8910,7 @@ pub fn connector_start_with_socket_json(
             )
         }
     };
-    let secrets = match ConnectorSecrets::from_json(credentials_json) {
+    let mut secrets = match ConnectorSecrets::from_json(credentials_json) {
         Ok(s) => s,
         Err(_) => {
             return format!(
@@ -7687,6 +8920,12 @@ pub fn connector_start_with_socket_json(
             )
         }
     };
+    // L2: peer-auth identity reaches the login path only when enabled (see the
+    // unprotected start above; parse guarantees the key exists when on).
+    if config.peer_auth_enabled {
+        secrets.peer_auth_enabled = true;
+        secrets.peer_auth_key = config.peer_auth_key.clone();
+    }
     // fail-closed fd gate: a missing or dead fd refuses the start
     if fd < 0 {
         return format!(
@@ -7772,10 +9011,13 @@ pub fn connector_start_with_socket_json(
         config.relay_enabled,
         config.relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: config.keys.public_key_base64(),
+            peer_auth_key: config.peer_auth_key.clone(),
             materials: Arc::new(RelayMaterials::from_connector_transport(
                 &config.transport, Some(supply),
             )),
         }),
+        // 证书姿态 S2（同上）：可选的应用沙箱证书目录。
+        config.cert_store_dir.clone(),
         // decision B: see `connector_start_json` — same validated state.
         config.route_selection.clone(),
     );
@@ -8499,6 +9741,22 @@ pub fn connector_status_revision_json() -> String {
 /// collected — see the locking note on [`connector_resource_status_json`].
 const WG_NOT_COLLECTED_JSON: &str = "{\"available\":false,\"reason\":\"not-collected\"}";
 
+/// L5 peer-auth diagnostics: booleans and one enum token ONLY — never the
+/// identity key, the bound token or any signature material.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PeerAuthSnapshot {
+    /// The start config's `peer_auth_enabled` switch (fixed per generation).
+    enabled: bool,
+    /// The generation has an identity key (switch on + `peer_auth_key`).
+    has_key: bool,
+    /// `None` = the relay slot was busy at read time (unknown). `false` =
+    /// the last advertised relay config carried no bound `authToken`.
+    bound_token_present: Option<bool>,
+    /// `Some("v1"|"v2")` = the protocol the installed credential advertises;
+    /// `None` = no relay client, or the relay slot was busy.
+    relay_protocol: Option<&'static str>,
+}
+
 /// 006: every scalar `connector_resource_status()` carries. An `Option` field
 /// is "could not be read right now" and renders as JSON `null`; a present
 /// value is measured OR known-disposed. NOTHING here is a key, URL, fd, id or
@@ -8536,6 +9794,9 @@ struct ResourceSnapshot {
     relay_foreign: Option<usize>,
     /// `None` = the DNS lookup map was busy.
     dns_pending: Option<usize>,
+    /// L5: `None` = the global connector slot was busy → even the switch is
+    /// unknown. `Some(default)` with `present:false` = a known disposed state.
+    peer_auth: Option<PeerAuthSnapshot>,
 }
 
 /// `"key":<n>` or `"key":null` (unknown).
@@ -8565,7 +9826,7 @@ fn jstr_opt(key: &str, v: Option<&str>) -> String {
 impl ResourceSnapshot {
     fn to_json(&self) -> String {
         format!(
-            "{{{},{},{},{},{},{},{},{}}}",
+            "{{{},{},{},{},{},{},{},{},{}}}",
             jbool("ok", true),
             format!("\"connector\":{}", self.connector_json()),
             format!("\"ice\":{}", self.ice_json()),
@@ -8574,6 +9835,7 @@ impl ResourceSnapshot {
             format!("\"relay_carrier\":{}", self.relay_json()),
             format!("\"dns_lookups\":{}", self.dns_json()),
             format!("\"wg\":{}", WG_NOT_COLLECTED_JSON),
+            format!("\"peer_auth\":{}", self.peer_auth_json()),
         )
     }
 
@@ -8634,6 +9896,24 @@ impl ResourceSnapshot {
     fn dns_json(&self) -> String {
         format!("{{{}}}", jnum_opt("pending_receivers", self.dns_pending.map(|n| n as u64)))
     }
+
+    /// L5: the peer-auth diagnostics section. All four fields are `null` only
+    /// while the global connector slot was busy (unknown); a disposed state is
+    /// an honest switch-off with no relay credential.
+    fn peer_auth_json(&self) -> String {
+        match self.peer_auth {
+            None => "{\"enabled\":null,\"has_key\":null,\"bound_token_present\":null,\
+                     \"relay_protocol\":null}"
+                .to_string(),
+            Some(peer_auth) => format!(
+                "{{{},{},{},{}}}",
+                jbool("enabled", peer_auth.enabled),
+                jbool("has_key", peer_auth.has_key),
+                jbool_opt("bound_token_present", peer_auth.bound_token_present),
+                jstr_opt("relay_protocol", peer_auth.relay_protocol),
+            ),
+        }
+    }
 }
 
 /// 006: gather the resource snapshot with NON-BLOCKING probes only. The two
@@ -8675,6 +9955,13 @@ fn connector_resource_probe() -> ResourceSnapshot {
                 snap.relay_lanes = Some(0);
                 snap.relay_pending_opens = Some(0);
                 snap.relay_foreign = Some(0);
+                // L5: no connector is an honest switch-off, not an unknown.
+                snap.peer_auth = Some(PeerAuthSnapshot {
+                    enabled: false,
+                    has_key: false,
+                    bound_token_present: Some(false),
+                    relay_protocol: None,
+                });
             }
         }
     }
@@ -8711,6 +9998,8 @@ fn connector_resource_probe() -> ResourceSnapshot {
 ///  "relay_carrier":{"available":bool,"attached_lanes":n|null,
 ///                   "pending_opens":n|null,"foreign_clients":n|null},
 ///  "dns_lookups":{"pending_receivers":n|null},
+///  "peer_auth":{"enabled":bool|null,"has_key":bool|null,
+///               "bound_token_present":bool|null,"relay_protocol":"v1"|"v2"|null},
 ///  "wg":{"available":false,"reason":"not-collected"}}
 /// ```
 /// - `connector.present` — `null` = the global connector slot was busy;
@@ -8758,6 +10047,14 @@ fn connector_resource_probe() -> ResourceSnapshot {
 ///   still registered (unpolled); read INDEPENDENTLY of the connector slot.
 ///   This is a depth, NOT evidence of a leak: an unpolled entry disappears on
 ///   the next poll or on `physical_network_changed`.
+/// - `peer_auth` — L5 peer-auth diagnostics: the start switch (`enabled`),
+///   whether this generation has an identity key (`has_key`), whether the last
+///   advertised relay config carried a bound `authToken`
+///   (`bound_token_present`), and the protocol version the installed relay
+///   credential advertises (`relay_protocol`). Booleans and one enum token
+///   only — **never** the key, the token or any signature bytes. `present:false`
+///   is an honest switch-off with no credential; `null` means the global
+///   connector slot (or the relay leaf) was busy at read time.
 /// - No field carries a peer key, a relay URL, an fd number, a request id or
 ///   any secret — counts only.
 pub fn connector_resource_status_json() -> String {
@@ -8869,7 +10166,7 @@ pub fn connector_network_config_json() -> String {
 ///   "selection": {"selected_routes":[],"deselected_routes":["HostInternal"],"deselect_all":false},
 ///   "networks": [
 ///     {"net_id":"HostInternal","networks":["192.168.50.0/24"],
-///      "candidate_count":2,"enabled":false,"is_exit":false}
+///      "candidate_count":2,"enabled":false,"is_exit":false,"auto_apply":true}
 ///   ]
 /// }
 /// ```
@@ -10072,6 +11369,7 @@ mod tests {
             relay_pending_opens: Some(2),
             relay_foreign: Some(0),
             dns_pending: None,
+            peer_auth: None,
         };
         assert_eq!(
             unmeasured.to_json(),
@@ -10085,7 +11383,9 @@ mod tests {
              \"relay_carrier\":{\"available\":true,\"attached_lanes\":null,\"pending_opens\":2,\
              \"foreign_clients\":0},\
              \"dns_lookups\":{\"pending_receivers\":null},\
-             \"wg\":{\"available\":false,\"reason\":\"not-collected\"}}"
+             \"wg\":{\"available\":false,\"reason\":\"not-collected\"},\
+             \"peer_auth\":{\"enabled\":null,\"has_key\":null,\
+             \"bound_token_present\":null,\"relay_protocol\":null}}"
         );
     }
 
@@ -10153,6 +11453,238 @@ mod tests {
         );
         let err = ConnectorConfig::from_json(&bad_flag).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "force_default_route", .. }), "{err}");
+    }
+
+    // S2: 证书存储目录的配置接线（缺失/空串 = None；重复键/非字符串拒绝）。
+    #[test]
+    fn config_cert_store_dir_is_optional_and_strict() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(cfg.cert_store_dir.is_none(), "缺失 cert_store_dir = 未配置");
+
+        let with_dir = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"files/netbird-cert-store\"}}",
+            test_private_key_b64(3)
+        );
+        let cfg = ConnectorConfig::from_json(&with_dir).expect("cert_store_dir config");
+        assert_eq!(cfg.cert_store_dir.as_deref(), Some("files/netbird-cert-store"));
+
+        // 空串 = 未配置（壳层未启用时会传 ""）。
+        let empty = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"\"}}",
+            test_private_key_b64(4)
+        );
+        assert!(ConnectorConfig::from_json(&empty)
+            .expect("empty cert_store_dir")
+            .cert_store_dir
+            .is_none());
+
+        // 重复键拒绝（`config::parse_document` 保留重复项，配置层自己拒）。
+        let duplicate = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"/a\",\"cert_store_dir\":\"/b\"}}",
+            test_private_key_b64(5)
+        );
+        let err = ConnectorConfig::from_json(&duplicate).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "cert_store_dir", .. }), "{err}");
+
+        // 非字符串拒绝。
+        let not_string = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":42}}",
+            test_private_key_b64(6)
+        );
+        let err = ConnectorConfig::from_json(&not_string).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "cert_store_dir", .. }), "{err}");
+    }
+
+    // L1: peer-auth 身份密钥的配置接线（缺失 = 未配置；坏 PEM 拒绝；Debug 不泄漏私钥）
+    #[test]
+    fn config_peer_auth_key_is_optional_and_validated() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(cfg.peer_auth_key.is_none(), "缺失 peer_auth_key = 未配置");
+
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = key.to_pkcs8_pem();
+        let doc = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"peer_auth_key\":\"{}\"}}",
+            test_private_key_b64(1),
+            crate::util::json_escape(&pem)
+        );
+        let cfg = ConnectorConfig::from_json(&doc).expect("config with peer_auth_key");
+        assert_eq!(
+            cfg.peer_auth_key.as_ref().expect("key present").public_key(),
+            key.public_key()
+        );
+        // Debug 只暴露公钥（PeerAuthKey 的格式化实现），私钥 PEM 不得出现
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("PeerAuthKey"), "{debug}");
+        assert!(!debug.contains("PRIVATE KEY"), "Debug leaked the key: {debug}");
+        let pem_body_line = pem.lines().nth(1).expect("PEM body line");
+        assert!(!debug.contains(pem_body_line), "Debug leaked the PEM body: {debug}");
+        // 阻断 A：同一入口的 WireGuard 私钥也不得经 Debug 泄漏
+        assert!(
+            !debug.contains(test_private_key_b64(1).as_str()),
+            "Debug leaked the WireGuard private key: {debug}"
+        );
+
+        let bad_pem = "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n";
+        let bad = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"peer_auth_key\":\"{}\"}}",
+            test_private_key_b64(1),
+            crate::util::json_escape(bad_pem)
+        );
+        let err = ConnectorConfig::from_json(&bad).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
+    }
+
+    /// L5: the resource snapshot's `peer_auth` section has exactly two
+    /// renderable states — switch off (legacy) and switch on with a key and a
+    /// bound credential — and neither carries key/token material.
+    #[test]
+    fn peer_auth_diagnostics_two_states_without_material() {
+        let render = |snap: PeerAuthSnapshot| {
+            ResourceSnapshot { peer_auth: Some(snap), ..Default::default() }.peer_auth_json()
+        };
+
+        // OFF: no switch, no key, no bound token, no relay credential.
+        let off = ConnectorShared::new_with_peer_auth(false, None, false);
+        let off_snap = off.peer_auth_snapshot();
+        assert_eq!(
+            off_snap,
+            PeerAuthSnapshot {
+                enabled: false,
+                has_key: false,
+                bound_token_present: Some(false),
+                relay_protocol: None,
+            }
+        );
+        assert_eq!(
+            render(off_snap),
+            "{\"enabled\":false,\"has_key\":false,\
+             \"bound_token_present\":false,\"relay_protocol\":null}"
+        );
+
+        // ON + key + a v2 bound credential installed (slot state only: this
+        // unit test does not dial a relay).
+        let on = ConnectorShared::new_with_peer_auth(false, None, true);
+        {
+            let mut slot = on.relay.lock_poison();
+            slot.bound_token_present = true;
+            slot.credential_protocol = Some(crate::relay::ProtocolVersion::V2);
+        }
+        let on_snap = on.peer_auth_snapshot();
+        assert!(on_snap.enabled);
+        assert!(on_snap.has_key);
+        assert_eq!(on_snap.bound_token_present, Some(true));
+        assert_eq!(on_snap.relay_protocol, Some("v2"));
+        let json = render(on_snap);
+        // Booleans / the enum token only: no key, no token, no signature.
+        for absent in ["PRIVATE KEY", "authToken", "signature", "bound_token\""] {
+            assert!(!json.contains(absent), "diagnostics leaked `{absent}`: {json}");
+        }
+        assert!(json.contains("\"relay_protocol\":\"v2\""), "{json}");
+
+        // Legacy credential form renders v1.
+        let on = ConnectorShared::new_with_peer_auth(false, None, true);
+        on.relay.lock_poison().credential_protocol = Some(crate::relay::ProtocolVersion::V1);
+        assert_eq!(on.peer_auth_snapshot().relay_protocol, Some("v1"));
+
+        // L5 diagnostic text: switch on + a server that still issues legacy
+        // credentials must say so (not an error; the path stays legacy).
+        assert!(PEER_AUTH_LEGACY_SERVER_DIAG
+            .contains("peer_auth enabled but server issued legacy credentials"));
+    }
+
+    // L2: peer-auth 开关 —— 默认 false；true 必须与密钥同配；重复键拒绝。
+    #[test]
+    fn config_peer_auth_switch_requires_key_and_rejects_duplicates() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(!cfg.peer_auth_enabled, "开关默认 false");
+
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = crate::util::json_escape(&key.to_pkcs8_pem());
+        let mk = |enabled: &str| {
+            format!(
+                "{{\"management_url\":\"http://127.0.0.1:8012\",\
+                 \"private_key\":\"{}\",\"peer_auth_enabled\":{enabled},\
+                 \"peer_auth_key\":\"{pem}\"}}",
+                test_private_key_b64(1),
+            )
+        };
+
+        // true + key → 通过，并解析出同一把公钥
+        let cfg = ConnectorConfig::from_json(&mk("true")).expect("enabled with key");
+        assert!(cfg.peer_auth_enabled);
+        assert_eq!(
+            cfg.peer_auth_key.as_ref().expect("key present").public_key(),
+            key.public_key()
+        );
+        // false + key → 合法，但开关保持关闭（纯 legacy）
+        let cfg = ConnectorConfig::from_json(&mk("false")).expect("disabled with key");
+        assert!(!cfg.peer_auth_enabled);
+        assert!(cfg.peer_auth_key.is_some());
+
+        // true + 缺 key → 解析期拒绝
+        let missing_key = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\
+             \"private_key\":\"{}\",\"peer_auth_enabled\":true}}",
+            test_private_key_b64(1),
+        );
+        let err = ConnectorConfig::from_json(&missing_key).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Field { field: "peer_auth_enabled", .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("peer_auth_key"), "{err}");
+
+        // 重复键拒绝（开关与密钥各自）
+        let dup_switch = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\
+             \"private_key\":\"{}\",\"peer_auth_enabled\":false,\
+             \"peer_auth_enabled\":true,\"peer_auth_key\":\"{pem}\"}}",
+            test_private_key_b64(1),
+        );
+        let err = ConnectorConfig::from_json(&dup_switch).unwrap_err();
+        assert!(err.to_string().contains("duplicate field"), "{err}");
+        let dup_key = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\
+             \"private_key\":\"{}\",\"peer_auth_enabled\":true,\
+             \"peer_auth_key\":\"{pem}\",\"peer_auth_key\":\"{pem}\"}}",
+            test_private_key_b64(1),
+        );
+        let err = ConnectorConfig::from_json(&dup_key).unwrap_err();
+        assert!(err.to_string().contains("duplicate field"), "{err}");
+    }
+
+    // L2: 登录上报只在开关打开时携带公钥；关闭 = legacy 空值。
+    #[test]
+    fn login_peer_keys_carry_auth_pub_key_only_when_enabled() {
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let enabled = ConnectorSecrets {
+            peer_auth_enabled: true,
+            peer_auth_key: Some(key.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            enabled.peer_key_set().auth_pub_key,
+            key.public_key().to_vec(),
+            "enabled: 32-byte raw public key"
+        );
+
+        let disabled = ConnectorSecrets {
+            peer_auth_enabled: false,
+            peer_auth_key: Some(key),
+            ..Default::default()
+        };
+        assert!(
+            disabled.peer_key_set().auth_pub_key.is_empty(),
+            "disabled: no authPubKey even when the key is configured"
+        );
+        assert!(ConnectorSecrets::default().peer_key_set().auth_pub_key.is_empty());
     }
 
     /// N3-7 gap 3: `terminal` = the worker ENDED BY ITSELF (fatal /
@@ -10231,7 +11763,7 @@ mod tests {
     /// field.
     #[test]
     fn debug_output_never_contains_secrets() {
-        let secrets = ConnectorSecrets { setup_key: SENTINEL_KEY.into() };
+        let secrets = ConnectorSecrets { setup_key: SENTINEL_KEY.into(), ..Default::default() };
         let debug = format!("{secrets:?}");
         assert!(!debug.contains(SENTINEL_KEY), "setup key leaked via Debug: {debug}");
         assert!(debug.contains("REDACTED"));
@@ -10244,7 +11776,7 @@ mod tests {
 
         // and a handle's Debug stays secret-free too (built with a sentinel)
         let handle_debug =
-            format!("{:?}", ConnectorSecrets { setup_key: SENTINEL_KEY.into() });
+            format!("{:?}", ConnectorSecrets { setup_key: SENTINEL_KEY.into(), ..Default::default() });
         assert!(!handle_debug.contains(SENTINEL_KEY));
     }
 
@@ -10308,6 +11840,64 @@ mod tests {
         assert_eq!(needs_login(&ManagementError::Timeout).status_code(), 0);
     }
 
+    /// task A（2026-11-30）：Sync 阶段的终态 `PermissionDenied`(7) 必须按认证
+    /// 模式分类 —— 账号/SSO 模式是 `needs-login`（upstream `StatusNeedsLogin`，
+    /// connect.go:275-280/405-409/580-583；壳层据此显示「需要登录」并给出登录
+    /// 入口），setup-key 模式保持 `auth`（「无效 Setup Key」的既有提示，服务端
+    /// 给两种情形同一个 7，见 server.go:561-579 + peer.go:756）。
+    #[test]
+    fn sync_permission_denied_is_needs_login_only_in_account_mode() {
+        // ① 账号/SSO 模式（空 setup key）：会话过期的 7 → needs-login token。
+        let expired = ManagementError::Auth {
+            status: 7,
+            message: "peer login has expired, please log in once more".into(),
+        };
+        let class = ErrorClass::from_management(&sync_terminal_error(expired.clone(), false));
+        assert_eq!(class, ErrorClass::NeedsLogin { status: 7 }, "account mode: 需要登录");
+        assert_eq!(class.as_str(), "needs-login");
+        // the server message survives for the redacted DEVICE-LOG channel only
+        assert_eq!(
+            sync_terminal_error(expired.clone(), false),
+            ManagementError::NeedsLogin {
+                status: 7,
+                message: "peer login has expired, please log in once more".into(),
+            }
+        );
+
+        // ② setup-key 模式：同一个 7 仍是 auth —— 坏 key 的修复在设置页。
+        let kept = sync_terminal_error(expired, true);
+        assert_eq!(ErrorClass::from_management(&kept), ErrorClass::Auth { status: 7 });
+        assert_eq!(ErrorClass::from_management(&kept).as_str(), "auth");
+
+        // ③ setup-key 模式下 Login 第二步的 invalid setup key 原样保留。
+        let invalid_key = ManagementError::Auth {
+            status: 7,
+            message: "couldn't add peer: setup key is invalid".into(),
+        };
+        assert!(matches!(
+            sync_terminal_error(invalid_key, true),
+            ManagementError::Auth { status: 7, .. }
+        ));
+
+        // ④ 非 login-needed 的码不动：Unauthenticated(16) 是 token 判决，
+        //    不是「这个 peer 要重新登录」，两种模式都保持 auth。
+        let bad_token = ManagementError::Auth { status: 16, message: "bad jwt".into() };
+        assert!(matches!(
+            sync_terminal_error(bad_token.clone(), false),
+            ManagementError::Auth { status: 16, .. }
+        ));
+        assert!(matches!(
+            sync_terminal_error(bad_token, true),
+            ManagementError::Auth { status: 16, .. }
+        ));
+
+        // ⑤ 非 auth 类完全不受影响（Sync 的其它失败仍走重试/预算路径）。
+        assert_eq!(
+            sync_terminal_error(ManagementError::Timeout, false),
+            ManagementError::Timeout
+        );
+    }
+
     /// 2026-10-12: the login-needed predicate is upstream's
     /// `InvalidArgument || PermissionDenied` and nothing else — in particular
     /// NOT `Unauthenticated` (a verdict about a TOKEN, which a connect never
@@ -10368,7 +11958,7 @@ mod tests {
     /// secret a connect still carries (there is no JWT in this path).
     #[test]
     fn redacted_login_detail_scrubs_and_caps() {
-        let secrets = ConnectorSecrets { setup_key: SENTINEL_KEY.into() };
+        let secrets = ConnectorSecrets { setup_key: SENTINEL_KEY.into(), ..Default::default() };
         // plain server message: status + text verbatim
         let d = redacted_login_detail(
             &ManagementError::Auth { status: 401, message: "invalid setup key".into() },
@@ -10418,7 +12008,7 @@ mod tests {
         assert!(redacted_login_detail(&ManagementError::Network("refused".into()), &secrets).is_empty());
         // short secrets (under the scrub floor) are not loop-replaced, but
         // real setup keys are far longer than the floor
-        let tiny = ConnectorSecrets { setup_key: "abc".into() };
+        let tiny = ConnectorSecrets { setup_key: "abc".into(), ..Default::default() };
         let d = redacted_login_detail(
             &ManagementError::Auth { status: 401, message: "abcd".into() },
             &tiny,
@@ -11529,6 +13119,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -11551,6 +13142,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let ready_json = shared.network_config_json();
@@ -11576,6 +13168,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let routes = registry.managed_routes();
@@ -11599,6 +13192,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(NetworkMap { routes: vec![], ..shell_test_map() }),
+                certificate_challenge: None,
             },
         );
         assert!(registry.managed_routes().is_empty(), "route set is full-snapshot");
@@ -11677,6 +13271,39 @@ mod tests {
         map
     }
 
+    /// The minimum multi-exit account shape: one `0.0.0.0/0` row per exit NetID,
+    /// each carrying management's `skip_auto_apply` flag (upstream
+    /// `route.Route.SkipAutoApply`; the audit field is `managed_route_line`).
+    /// The single-exit shape is already covered by `shell_test_map`; TWO exits are
+    /// what exercises the exit reconcile / filter pair.
+    fn exit_selection_test_map(serial: u64, exits: &[(&str, bool)]) -> NetworkMap {
+        use crate::network_map::ManagedRoute;
+        let mut map = shell_test_map();
+        map.serial = serial;
+        map.routes = exits
+            .iter()
+            .enumerate()
+            .map(|(index, (net_id, skip_auto_apply))| ManagedRoute {
+                id: format!("exit-{index}"),
+                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                domains: vec![],
+                net_id: (*net_id).to_string(),
+                network_type: 1,
+                peer: format!("peer-exit-{index}"),
+                metric: 100,
+                masquerade: true,
+                keep_route: true,
+                skip_auto_apply: *skip_auto_apply,
+            })
+            .collect();
+        map
+    }
+
+    /// NetIDs behind the last `apply_managed_routes` payload (map order).
+    fn wg_route_net_ids(wg: &WgPeerRegistry) -> Vec<String> {
+        wg.managed_routes().iter().map(|r| r.net_id.clone()).collect()
+    }
+
     fn selector_from(json: &str) -> RouteSelector {
         RouteSelector::from_json(json).expect("test selector state")
     }
@@ -11695,6 +13322,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(map),
+                certificate_challenge: None,
             },
         );
     }
@@ -11726,7 +13354,7 @@ mod tests {
         assert!(shell.contains("192.168.50.0/24") && shell.contains("172.16.0.0/12"), "{shell}");
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":true,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
         );
     }
 
@@ -11774,7 +13402,7 @@ mod tests {
         // `enabled:false` for the disabled network only.
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
         );
     }
 
@@ -11817,7 +13445,7 @@ mod tests {
         assert!(
             shared
                 .routes_json()
-                .contains("{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"),
+                .contains("{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"),
             "{}",
             shared.routes_json()
         );
@@ -11906,7 +13534,271 @@ mod tests {
         assert_eq!(ids, vec!["corp"], "deselected wins");
         assert_eq!(
             conflicting.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[\"HostInternal\"],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[\"HostInternal\"],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // exit-routing wiring (upstream v0.84.0 exit semantics; spec
+    // artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md §7 step 1)
+    //
+    // ONE effective entry: `effective_routes` = `reconcile_exit_nodes` then
+    // `filter_selected_exit_nodes`. The single active exit comes from reconcile
+    // WRITING the selection state, exactly like upstream
+    // `updateRouteSelectorFromManagement`
+    // (client/internal/routemanager/manager.go:724-846) before
+    // `FilterSelectedExitNodes`
+    // (client/internal/routeselector/routeselector.go:229-256). Filtering alone
+    // would keep every non-deselected auto-applicable exit.
+    // -----------------------------------------------------------------------
+
+    /// ① management's `skip_auto_apply` is consumed on the MAP path: without a
+    /// user preference exactly the auto-applicable exit is activated; the
+    /// management-disabled exit stays advertised in the catalog but is installed
+    /// nowhere (upstream `applyExitNodeFilter` / `collectSelected` parity).
+    #[test]
+    fn exit_auto_reconcile_activates_only_the_auto_applicable_exit() {
+        let _quiet = ring_quiet();
+        // force_default_route: the N3-7 gate is readiness-driven and would HOLD
+        // the default route on this seam (no WG handshake can exist here); these
+        // tests are about the SELECTION, so export it unconditionally.
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]),
+        );
+
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-auto".to_string()]);
+        assert_eq!(
+            wg_route_networks(&registry),
+            vec!["0.0.0.0/0".to_string()],
+            "at most one default route reaches the WG seam"
+        );
+        assert_eq!(host.routes(), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(shell_route_networks(&shared), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(shared.lock().route_count, 1);
+
+        // Reconcile REWROTE the state. `routes_document.selection` (the document
+        // the shell persists) reports the reconciled verdict while the advertised
+        // catalog keeps BOTH rows — the effective/raw split is intact.
+        assert_eq!(
+            shared.routes_json(),
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[\"exit-auto\"],\"deselected_routes\":[\"exit-manual\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":true,\"auto_apply\":true},{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}]}"
+        );
+    }
+
+    /// ② every exit carries `skip_auto_apply=true`: management requests no
+    /// automatic activation, so NO exit is selected (upstream
+    /// `TestUpdateRouteSelectorFromManagement_NoAutoApplySelectsNone`).
+    #[test]
+    fn exit_auto_reconcile_activates_none_when_every_exit_is_skip_auto_apply() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", true), ("exit-b", true)]),
+        );
+
+        assert!(registry.managed_routes().is_empty(), "no exit may be auto-activated");
+        assert!(host.routes().is_empty());
+        assert!(shell_route_networks(&shared).is_empty());
+        assert_eq!(shared.lock().route_count, 0);
+        assert_eq!(
+            shared.routes_json(),
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-a\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false},{\"net_id\":\"exit-b\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}]}"
+        );
+    }
+
+    /// The catalog row carries management's `skip_auto_apply` as the additive
+    /// `auto_apply` field the shell needs to mirror `select_all_reconciled`
+    /// without a second opinion: an exit group is auto-applicable when ANY
+    /// candidate row is (`reconcile_exit_nodes`' exact predicate, not the first
+    /// row), and a group whose rows are all flagged reports `auto_apply:false`.
+    #[test]
+    fn routes_document_exposes_auto_apply_per_logical_network() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        let mut map = exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]);
+        use crate::network_map::ManagedRoute;
+        // A third exit group with MIXED candidates: the group must report
+        // `auto_apply:true` because the second row is auto-applicable.
+        for (id, skip_auto_apply) in [("exit-mixed-ha", true), ("exit-mixed-ha-2", false)] {
+            map.routes.push(ManagedRoute {
+                id: id.into(),
+                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                domains: vec![],
+                net_id: "exit-mixed".into(),
+                network_type: 1,
+                peer: id.into(),
+                metric: 100,
+                masquerade: true,
+                keep_route: true,
+                skip_auto_apply,
+            });
+        }
+        apply_selected_map(&shared, registry.as_ref(), &host, map);
+
+        let catalog = shared.routes_json();
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":true,\"auto_apply\":true}"
+            ),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}"
+            ),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-mixed\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":true,\"auto_apply\":true}"
+            ),
+            "{catalog}"
+        );
+    }
+
+    /// ③ an explicit user pick overrides `skip_auto_apply` (upstream
+    /// `applyExitNodeFilter`: "has user selection ⇒ ignore SkipAutoApply"), on
+    /// the LIVE setter — the second `effective_routes` call site, which filters
+    /// the UNFILTERED advertised catalog.
+    #[test]
+    fn explicit_user_pick_activates_the_skip_auto_apply_exit_on_the_live_path() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-auto".to_string()]);
+
+        let out = shared.route_selection_set_at(
+            selector_from("{\"selected_routes\":[\"exit-manual\"]}"),
+            registry.as_ref(),
+        );
+        assert!(out.available && out.changed);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            wg_route_net_ids(&registry),
+            vec!["exit-manual".to_string()],
+            "the explicit pick wins over skip_auto_apply and turns the sibling off"
+        );
+        assert_eq!(shell_route_networks(&shared), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[\"exit-manual\"],\"deselected_routes\":[\"exit-auto\"],\"deselect_all\":false}"
+        );
+    }
+
+    /// ④ exit A→B is PREFIX-SET-neutral: the platform keeps exactly one
+    /// `0.0.0.0/0`, so neither the setter nor the automatic gate may ask for a
+    /// VPN recreate — only the WG overlay is re-applied. [`recreate_needed_for`]
+    /// compares deduplicated, sorted prefix sets, so a switch that only moves
+    /// which peer owns the same default prefix stays silent.
+    #[test]
+    fn switching_the_active_exit_keeps_the_prefix_set_and_needs_no_recreate() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-a".to_string()]);
+        let t = crate::sys::mono_ms();
+        shared.ack_applied_route_set(vec!["0.0.0.0/0".to_string()], false, t);
+
+        let out = shared.route_selection_set_at(
+            selector_from("{\"selected_routes\":[\"exit-b\"]}"),
+            registry.as_ref(),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-b".to_string()]);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert!(
+            !out.recreate_needed,
+            "A→B only moves which peer owns the SAME default prefix"
+        );
+        shared.refresh_net_gate_at(registry.as_ref(), t + 1);
+        assert!(!shared.lock().recreate.required, "the automatic gate agrees: no recreate");
+    }
+
+    /// ⑤ turning every exit off one by one (no `deselect_all`) stays off: the
+    /// first user deselect does not block management's auto-apply pick of the
+    /// sibling (upstream parity), but once EVERY exit carries an explicit user
+    /// verdict `pickPreferredExitNode` returns "" and a later map cannot
+    /// resurrect one.
+    #[test]
+    fn turning_every_exit_off_keeps_them_off_across_maps() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-a".to_string()]);
+
+        // exit-a off: management still marks exit-b for auto-apply, so the
+        // reconcile moves the single active exit to it.
+        let out = shared.route_selection_set_at(
+            selector_from("{\"deselected_routes\":[\"exit-a\"]}"),
+            registry.as_ref(),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-b".to_string()]);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[\"exit-b\"],\"deselected_routes\":[\"exit-a\"],\"deselect_all\":false}",
+            "reconcile recorded the management pick as the explicit state"
+        );
+
+        // exit-b off too: every exit now carries a user verdict, so nothing is
+        // left for management to auto-apply.
+        let out = shared.route_selection_set_at(
+            selector_from("{\"deselected_routes\":[\"exit-a\",\"exit-b\"]}"),
+            registry.as_ref(),
+        );
+        assert!(out.desired_routes.is_empty());
+        assert!(wg_route_networks(&registry).is_empty());
+        assert_eq!(shared.lock().route_count, 0);
+
+        // A LATER map (new serial) with both exits auto-applicable must keep them
+        // off: an explicit deselection outranks management's flag in this state.
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(10, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert!(wg_route_networks(&registry).is_empty(), "all-off stays off");
+        assert_eq!(shared.lock().route_count, 0);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false}"
         );
     }
 
@@ -12007,14 +13899,14 @@ mod tests {
         assert!(
             catalog.contains(
                 "{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\
-                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":false}"
+                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
         assert!(
             catalog.contains(
                 "{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\
-                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
@@ -12272,14 +14164,14 @@ mod tests {
         assert!(
             catalog.contains(
                 "{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\
-                 \"candidate_count\":3,\"enabled\":false,\"is_exit\":false}"
+                 \"candidate_count\":3,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
         assert!(
             catalog.contains(
                 "{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\
-                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
@@ -12352,6 +14244,7 @@ mod tests {
                     session_deadline_unix: None,
                     netbird_config: None,
                     network_map: Some(map),
+                    certificate_challenge: None,
                 },
             );
         });
@@ -12868,6 +14761,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: None,
+                certificate_challenge: None,
             },
         );
         // exactly what the orchestrator gathers against: stun: URIs only
@@ -12930,7 +14824,367 @@ mod tests {
 
     fn native_dns_apply(shared: &ConnectorShared, map: NetworkMap) {
         shared.apply_update(&WgPeerRegistry::new(), &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: Some(map) });
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: Some(map),
+                certificate_challenge: None });
+    }
+
+    // -----------------------------------------------------------------------
+    // 证书姿态 S1（certificate posture）：收集并保存 management 下发的
+    // challenge —— 不签名、不发 proof（那是 S2/S3）。上游把 nonce 挂在
+    // `SyncResponse.Checks.certificateChallenge`（management.proto L149-150；
+    // 下发点 Login / 首个 Sync / 每次推送 update，@v0.84.0 server.go:795、
+    // :1035、peer_update_handler.go:131），上游接受当前/前/后一窗
+    // （challenge.go:137-140），所以这里保留 current 与 previous 两个。
+    // -----------------------------------------------------------------------
+
+    /// WG seam for the cert-posture snapshots (empty snapshots ⇒ nothing lands).
+    struct NoopCertWg;
+    impl WgPeerApplier for NoopCertWg {
+        fn apply_peers(&self, _: &[WgPeerEntry]) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self) {}
+    }
+
+    fn cert_challenge_checks(nonce: &[u8]) -> Vec<crate::grpc::proto::Checks> {
+        vec![crate::grpc::proto::Checks {
+            files: Vec::new(),
+            certificate_challenge: Some(crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.to_vec(),
+                ca_certificates: vec![
+                    "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".into(),
+                ],
+            }),
+        }]
+    }
+
+    fn apply_cert_checks(shared: &ConnectorShared, checks: Vec<crate::grpc::proto::Checks>) {
+        let response = crate::grpc::proto::SyncResponse { checks, ..Default::default() };
+        let update = SyncUpdate::from_response(response).expect("checks-only SyncResponse");
+        shared.apply_update(&NoopCertWg, &NoopHost, &update);
+    }
+
+    /// S1 ①: a SyncResponse carrying `Checks.certificateChallenge` puts the
+    /// raw nonce into the stored state — generation 1, nothing previous.
+    #[test]
+    fn cert_posture_sync_challenge_reaches_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x11u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&nonce));
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(
+            state.ca_certificates,
+            vec!["-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".to_string()],
+            "S2 needs the challenge's CA PEM to pick a chain"
+        );
+        assert_eq!(state.previous_challenge, None);
+        assert_eq!(state.generation, 1);
+    }
+
+    /// S1 ②: re-seeing the SAME nonce (every push in a window) is not a
+    /// change; a DIFFERENT nonce rotates current → previous and bumps the
+    /// generation exactly once.
+    #[test]
+    fn cert_posture_new_challenge_rotates_previous() {
+        let shared = ConnectorShared::new(false, None);
+        let first = vec![0x22u8; 40];
+        let second = vec![0x33u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&first));
+        apply_cert_checks(&shared, cert_challenge_checks(&first));
+        assert_eq!(shared.cert_posture().generation, 1, "same nonce is not a new challenge");
+        apply_cert_checks(&shared, cert_challenge_checks(&second));
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(second.as_slice()));
+        assert_eq!(state.previous_challenge.as_deref(), Some(first.as_slice()));
+        assert_eq!(state.generation, 2);
+    }
+
+    /// S1 ③: a snapshot WITHOUT a challenge (empty `Checks`) leaves the stored
+    /// state untouched — absence is "no info", not a revocation.
+    #[test]
+    fn cert_posture_absent_challenge_keeps_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x44u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&nonce));
+        let before = shared.cert_posture();
+        apply_cert_checks(&shared, Vec::new());
+        assert_eq!(shared.cert_posture(), before);
+    }
+
+    /// S1 ④: the Login response carries the same challenge
+    /// (`server.go:795` @v0.84.0). The connector consumes the
+    /// `LoginOutcome.certificate_challenge` that `grpc.rs` extracted, through
+    /// the SAME state and the injected clock.
+    #[test]
+    fn cert_posture_login_challenge_reaches_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x55u8; 40];
+        let outcome = LoginOutcome {
+            response: crate::grpc::proto::LoginResponse {
+                checks: cert_challenge_checks(&nonce),
+                ..Default::default()
+            },
+            session_deadline_unix: None,
+            peer_address: None,
+            certificate_challenge: Some(crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.clone(),
+                ca_certificates: vec![
+                    "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".into(),
+                ],
+            }),
+        };
+        shared.observe_login_cert_posture(&outcome, 1_234);
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.ca_certificates.len(), 1);
+        assert_eq!(state.previous_challenge, None);
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.received_at_ms, 1_234);
+    }
+
+    /// S1 ⑤: the observation line names ONLY `generation` and the nonce
+    /// length — never the challenge bytes（仓内红线：凭据/密钥不进日志，
+    /// docs/evidence-schema.md:137）. `observe` returns exactly the line the
+    /// connector emits to hilog.
+    #[test]
+    fn cert_posture_observation_line_never_carries_the_nonce() {
+        let mut state = CertPostureState::default();
+        let nonce = vec![0xde, 0xad, 0xbe, 0xef];
+        let challenge = crate::grpc::proto::CertificateChallenge {
+            nonce: nonce.clone(),
+            ca_certificates: Vec::new(),
+        };
+        let line = state.observe(Some(challenge), 5_000).expect("a new challenge is observed");
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.received_at_ms, 5_000, "the clock is injected, not read");
+        assert!(line.contains("generation=1"), "{line}");
+        assert!(line.contains("len=4"), "{line}");
+        assert!(line.contains("cas=0"), "{line}");
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !lower.contains("deadbeef") && !lower.contains("de ad be ef"),
+            "nonce bytes leaked into the observation line: {line}"
+        );
+        assert!(
+            state
+                .observe(
+                    Some(crate::grpc::proto::CertificateChallenge {
+                        nonce: nonce.clone(),
+                        ca_certificates: Vec::new(),
+                    }),
+                    5_001,
+                )
+                .is_none(),
+            "the same nonce re-announced must not produce another observation line"
+        );
+    }
+
+    /// S2: `cert_store_dir` → 只读 store 句柄挂到 shared（S3 从这里取）。
+    /// 未配置 ⇒ `None`；空目录 ⇒ 打开成功但 0 候选；**普通文件** ⇒ None
+    /// （只记脱敏状态，不影响连接）。
+    #[test]
+    fn cert_posture_store_handle_is_wired_read_only() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let shared = ConnectorShared::new(false, None);
+        assert!(
+            shared.cert_proof_store().is_none(),
+            "no cert_store_dir means no store handle"
+        );
+        assert!(open_cert_proof_store(None).is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "nb-cert-store-wiring-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).expect("temp store dir");
+        let dir_text = dir.to_str().expect("utf8 temp path").to_string();
+
+        let store = open_cert_proof_store(Some(&dir_text)).expect("an empty store opens");
+        assert_eq!(store.candidates(), 0);
+        assert!(
+            shared.cert_proof_store.set(store).is_ok(),
+            "spawn stores the handle once"
+        );
+        let handle = shared
+            .cert_proof_store()
+            .expect("S3 reads the store through this getter");
+        assert_eq!(handle.candidates(), 0);
+
+        // 存在但不是目录 ⇒ None（S2 只记一行脱敏状态）。
+        let file = dir.join("not-a-directory");
+        std::fs::write(&file, b"x").expect("write file");
+        assert!(open_cert_proof_store(Some(file.to_str().expect("utf8 path"))).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // 证书姿态 S3: a challenge generation change → compute proofs into the
+    // cache → ONE `SyncMeta` upload; the same generation never recomputes or
+    // re-sends; a new nonce recomputes and re-sends; no store → nothing at all.
+    // Upstream reference: `attachCertificateProofs` / `sendMetaWithProofs` /
+    // `cachedProofs` (`engine_certposture.go:135-160,204-214,261-285,309-347`
+    // @v0.84.0). Collection runs only on a generation change here — the
+    // minimal refresh path, NOT upstream's 1-minute watcher.
+    // -----------------------------------------------------------------------
+
+    /// S3 upload seam stub: records every `SyncMeta` proof vector (no network,
+    /// no logging) so a unit test can count sends.
+    struct RecordingCertSender {
+        sends: Mutex<Vec<Vec<crate::grpc::proto::CertificateProof>>>,
+    }
+
+    impl RecordingCertSender {
+        fn new() -> Arc<Self> {
+            Arc::new(RecordingCertSender { sends: Mutex::new(Vec::new()) })
+        }
+
+        fn sends(&self) -> Vec<Vec<crate::grpc::proto::CertificateProof>> {
+            self.sends.lock().expect("recording sender lock").clone()
+        }
+    }
+
+    impl CertProofSender for RecordingCertSender {
+        fn send(&self, proofs: Vec<crate::grpc::proto::CertificateProof>) {
+            self.sends.lock().expect("recording sender lock").push(proofs);
+        }
+    }
+
+    /// An Ed25519 `root → intermediate → leaf` chain written in the upstream
+    /// store layout; returns the OPENED store plus the ROOT PEM a challenge
+    /// must carry to select that chain. The store reads every candidate into
+    /// memory on open, so the fixture directory can go away immediately.
+    fn cert_proof_fixture(tag: &str) -> (Arc<crate::certproof::CertProofStore>, String) {
+        let dir = crate::certproof::test_support::TempDir::new(tag);
+        let (leaf, intermediate, root, key) =
+            crate::certproof::test_support::make_chain(&rcgen::PKCS_ED25519);
+        crate::certproof::test_support::write_chain(
+            dir.path(),
+            "device.pem",
+            &[&leaf, &intermediate, &root],
+            &key,
+        );
+        let store = Arc::new(
+            crate::certproof::CertProofStore::open(dir.path()).expect("open fixture store"),
+        );
+        (store, crate::certproof::test_support::cert_pem(&root))
+    }
+
+    fn proof_challenge(nonce: &[u8], ca_pem: &str) -> crate::grpc::proto::CertificateChallenge {
+        crate::grpc::proto::CertificateChallenge {
+            nonce: nonce.to_vec(),
+            ca_certificates: vec![ca_pem.to_string()],
+        }
+    }
+
+    fn apply_cert_challenge(
+        shared: &ConnectorShared,
+        challenge: crate::grpc::proto::CertificateChallenge,
+    ) {
+        let update = SyncUpdate {
+            session_deadline_unix: None,
+            netbird_config: None,
+            network_map: None,
+            certificate_challenge: Some(challenge),
+        };
+        shared.apply_update(&NoopCertWg, &NoopHost, &update);
+    }
+
+    /// A shared wired the S3 way: real fixture store, a peer WG public key and
+    /// a recording upload seam.
+    fn cert_proof_shared() -> (ConnectorShared, Arc<RecordingCertSender>, String) {
+        let shared = ConnectorShared::new(false, None);
+        let (store, ca_pem) = cert_proof_fixture("s3-proofs");
+        assert!(shared.cert_proof_store.set(store).is_ok());
+        let _ = shared
+            .cert_wg_pub_key
+            .set([0x42u8; crate::certproof::WG_PUB_KEY_LEN]);
+        let sender = RecordingCertSender::new();
+        let _ = shared.cert_proof_sender.set(sender.clone());
+        (shared, sender, ca_pem)
+    }
+
+    #[test]
+    fn cert_posture_proofs_refresh_per_generation_and_resend_on_new_nonce() {
+        let (shared, sender, ca_pem) = cert_proof_shared();
+        let first_nonce = vec![0x11u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 1, "the cache answers the current generation");
+        assert_eq!(cache.proofs.len(), 1, "the fixture chain matches the challenge CA");
+        assert_eq!(cache.proofs[0].nonce, first_nonce);
+        assert_eq!(cache.proofs[0].sig_alg, crate::certproof::SIG_ALG_ED25519);
+        assert!(!cache.proofs[0].chain.is_empty(), "leaf-first DER chain is kept");
+        let first_fingerprint = cache.chain_fingerprint.clone();
+        assert!(!first_fingerprint.is_empty());
+
+        let first_sends = sender.sends();
+        assert_eq!(first_sends.len(), 1, "one SyncMeta for the new generation");
+        assert_eq!(first_sends[0].len(), 1);
+        assert_eq!(first_sends[0][0].nonce, first_nonce);
+
+        // Same generation (the same nonce re-announced): no recompute, no send.
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+        assert_eq!(shared.cert_posture().generation, 1);
+        assert_eq!(sender.sends().len(), 1, "same generation must not re-send");
+
+        // New nonce: recompute (the proof signs the nonce ⇒ a new signature)
+        // and re-send, while the proven CHAIN SET is unchanged.
+        let second_nonce = vec![0x22u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&second_nonce, &ca_pem));
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 2);
+        assert_eq!(cache.proofs[0].nonce, second_nonce);
+        assert_ne!(
+            cache.proofs[0].signature, first_sends[0][0].signature,
+            "a new nonce means a new signature"
+        );
+        assert_eq!(
+            cache.chain_fingerprint, first_fingerprint,
+            "the proven chain set did not change (dedupe key = generation + fingerprint)"
+        );
+        let sends = sender.sends();
+        assert_eq!(sends.len(), 2, "a new generation re-sends");
+        assert_eq!(sends[1][0].nonce, second_nonce);
+    }
+
+    #[test]
+    fn cert_posture_without_store_computes_and_sends_nothing() {
+        let shared = ConnectorShared::new(false, None);
+        let sender = RecordingCertSender::new();
+        let _ = shared.cert_proof_sender.set(sender.clone());
+        apply_cert_challenge(&shared, proof_challenge(&[0x33u8; 40], "CA"));
+
+        assert_eq!(shared.cert_posture().generation, 1, "S1 still stores the challenge");
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert!(cache.proofs.is_empty());
+        assert_eq!(cache.for_generation, 0, "no store → nothing was computed");
+        assert!(sender.sends().is_empty(), "no store → no SyncMeta");
+    }
+
+    #[test]
+    fn cert_posture_falls_back_to_the_previous_challenge() {
+        let (shared, sender, ca_pem) = cert_proof_shared();
+        let first_nonce = vec![0x44u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
+
+        // A new window whose CA the store cannot chain to: the current
+        // challenge proves nothing, so the PREVIOUS window's nonce is used
+        // (management still accepts it — challenge.go:137-140 @v0.84.0).
+        let (_foreign_store, foreign_ca) = cert_proof_fixture("s3-foreign");
+        apply_cert_challenge(&shared, proof_challenge(&[0x55u8; 40], &foreign_ca));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 2);
+        assert_eq!(cache.proofs.len(), 1, "the previous challenge still proves the chain");
+        assert_eq!(cache.proofs[0].nonce, first_nonce, "signed for the previous window");
+        let sends = sender.sends();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1][0].nonce, first_nonce);
     }
 
     fn native_dns_frame(ip: &str, id: u16, name: &str) -> Vec<u8> {
@@ -13330,7 +15584,8 @@ mod tests {
         crate::config::parse_document(&status).unwrap();
         assert_eq!(native_dns_query(&handle, &original.local_resolver_ip, 20, "host.bücher.example").answers()[0].data().to_string(), "192.0.2.2");
         shared.apply_update(&WgPeerRegistry::new(), &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None });
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None,
+                certificate_challenge: None });
         assert_eq!(shared.lock().net_config.as_ref().unwrap().local_dns, original);
         let mut old = native_dns_map();
         old.serial = 1;
@@ -13727,6 +15982,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[7u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty source")),
+                auth_key: None,
             },
             exchange,
             rx,
@@ -13752,6 +16008,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -13772,6 +16029,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -13782,7 +16040,8 @@ mod tests {
         shared.apply_update(
             &WgPeerRegistry::new(),
             &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None },
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None,
+                certificate_challenge: None },
         );
         assert!(shared.network_config_json().contains("\"serial\":42"));
         // the global export path answers no-network-map with no connector
@@ -13813,6 +16072,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -13845,6 +16105,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         assert!(shared.network_config_json().contains(&format!(
@@ -13863,6 +16124,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let cleared = shared.network_config_json();
@@ -13909,6 +16171,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         // the shell applied the HELD set at create() (no default route) and
@@ -13981,6 +16244,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         // initial create applied the FULL (allowed) set
@@ -14111,6 +16375,112 @@ mod tests {
         );
     }
 
+    /// 阻断 C（T0 评审 §3）：同一个中继地址在 Relay 与 Signal 两条 proof 线上
+    /// 必须规范化成**逐字节相同**的 host —— 上游 `VerifyProof` 在查白名单之前
+    /// 就要求 wire host 已规范化（`proof.go:62-69`），两条线签出不同的拼写会
+    /// 让其中一条被真实服务器拒绝。
+    #[test]
+    fn relay_and_signal_sign_the_same_normalized_proof_host() {
+        // 同一个地址：relay 侧从 `rels://` URL 取 host，signal 侧从 endpoint 取。
+        let relay_url = crate::relay_client::RelayUrl::parse("rels://[2001:0db8:0:0:0:0:0:1]:443")
+            .expect("relay url");
+        let signal_endpoint = "https://[2001:0db8:0:0:0:0:0:1]:443";
+
+        // The Relay side goes through the PRODUCTION entry point: the same
+        // shared rule `build_auth_frame` signs with.
+        let relay_host = crate::peer_auth::normalize_proof_host(relay_url.host())
+            .expect("relay host normalizes");
+        let signal_host =
+            crate::signal::normalize_signal_hostname(signal_host_from_endpoint(signal_endpoint))
+                .expect("signal host normalizes");
+        assert_eq!(
+            relay_host, signal_host,
+            "the relay and signal proofs must sign the SAME host bytes"
+        );
+        assert_eq!(relay_host, "2001:db8::1", "expanded IPv6 takes its canonical form");
+
+        // IPv4-mapped IPv6：两条线都必须落到纯 IPv4。
+        assert_eq!(
+            crate::peer_auth::normalize_proof_host("::ffff:10.0.0.1").expect("mapped"),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            crate::signal::normalize_signal_hostname("::ffff:10.0.0.1").expect("mapped"),
+            "10.0.0.1"
+        );
+
+        // 普通 DNS 名 + 尾点：两条线逐字节一致。
+        let dns_relay = crate::relay_client::RelayUrl::parse("rels://Relay.Example.COM.:443")
+            .expect("dns url");
+        assert_eq!(
+            crate::peer_auth::normalize_proof_host(dns_relay.host()).expect("dns"),
+            crate::signal::normalize_signal_hostname("Relay.Example.COM.").expect("dns")
+        );
+    }
+
+    /// L3: the proof hostname is the endpoint HOST (scheme/port/trailing dot
+    /// stripped), exactly like upstream `signalHostname`
+    /// (`shared/signal/client/auth.go:68-79`). Normalization (case, IP form)
+    /// then happens once in [`crate::signal::SignalAuth::new`].
+    #[test]
+    fn signal_endpoint_host_strips_scheme_port_and_trailing_dot() {
+        for (endpoint, host) in [
+            ("https://signal.example.com:10000", "signal.example.com"),
+            ("http://signal.example.com:10000", "signal.example.com"),
+            ("https://Signal.Example.COM.:443", "Signal.Example.COM"),
+            ("http://127.0.0.1:10000", "127.0.0.1"),
+            ("http://[::1]:10000", "::1"),
+            ("http://[2001:db8::1]:10000", "2001:db8::1"),
+            ("signal.example.com:10000", "signal.example.com"),
+            ("signal.example.com", "signal.example.com"),
+        ] {
+            assert_eq!(signal_host_from_endpoint(endpoint), host, "{endpoint}");
+        }
+        assert_eq!(
+            signal_host_from_endpoint("https://signal.example.com"),
+            "signal.example.com",
+            "no explicit port"
+        );
+    }
+
+    /// L3: the Signal auth material is built from the START-CONFIG identity
+    /// key plus the runtime's latest token; the switch-OFF generation carries
+    /// no key, hence no auth (legacy RPCs byte-for-byte unchanged). The token
+    /// is still empty on most starts — Management pushes it later — so the
+    /// handler must exist before the first token so the later appearance can
+    /// re-register (upstream `UpdateAuthToken`, grpc.go:195-211).
+    #[test]
+    fn signal_auth_is_built_when_the_identity_key_exists() {
+        const PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
+-----END PRIVATE KEY-----\n";
+        let key = crate::peer_auth::PeerAuthKey::from_pkcs8(PEM.as_bytes()).expect("key");
+        let token = vec![7u8; 141];
+        let auth = signal_auth_for_link(Some(&key), &token, "https://Signal.Example.COM.:10000")
+            .expect("valid host")
+            .expect("auth material");
+        assert_eq!(auth.hostname(), "signal.example.com");
+
+        // Empty token still builds the handler (no metadata is emitted until
+        // a token arrives; `SignalAuth::apply_metadata` is a no-op).
+        let empty = signal_auth_for_link(Some(&key), &[], "https://signal.example.com:10000")
+            .expect("valid host")
+            .expect("auth material exists before the first token");
+        assert_eq!(empty.hostname(), "signal.example.com");
+
+        // switch OFF (no key) ⇒ no auth at all.
+        assert!(
+            signal_auth_for_link(None, &token, "https://signal.example.com:10000")
+                .expect("no key is not an error")
+                .is_none()
+        );
+
+        // non-ASCII host is an explicit error (no IDNA crate in this build).
+        let err = signal_auth_for_link(Some(&key), &token, "https://bücher.example:10000")
+            .expect_err("IDN host refused");
+        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+    }
+
     #[test]
     fn signal_feed_requires_connector_source_and_addr() {
         // no connector at all (the CONNECTOR slot is untouched by unit tests)
@@ -14118,6 +16488,167 @@ mod tests {
         assert_eq!(json, "{\"ok\":false,\"error\":\"no-connector\"}");
         let json = connector_signal_socket_feed_json(-1, "{\"connect_addr\":\"127.0.0.1:1\"}");
         assert_eq!(json, "{\"ok\":false,\"error\":\"no-connector\"}");
+    }
+
+    /// L2: the bound `authToken` is handed to the signal configuration for L3
+    /// to read (L2 does NOT inject any metadata). Gated by the switch: OFF
+    /// never retains it.
+    #[tokio::test]
+    async fn sync_auth_token_reaches_signal_runtime_only_when_enabled() {
+        fn runtime(shared: &Arc<ConnectorShared>) -> Arc<SignalRuntime> {
+            let (exchange, rx) = RealSignalExchange::new();
+            let rt = Arc::new(SignalRuntime::new(
+                SignalLinkMaterials {
+                    runtime: tokio::runtime::Handle::current(),
+                    transport: GrpcTransport::Plaintext,
+                    connect_timeout: Duration::from_secs(1),
+                    request_timeout: Duration::from_secs(1),
+                    keys: EnvelopeKeyPair::from_secret_bytes(&[9u8; 32]),
+                    sockets: Arc::new(
+                        ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source"),
+                    ),
+                    auth_key: None,
+                },
+                exchange,
+                rx,
+                shared.relay_ads.clone(),
+                shared.relay_carrier.clone(),
+            ));
+            let _ = shared.signal.set(rt.clone());
+            rt
+        }
+        // A VALID shape is required since blocker B: 141 bytes with the bound
+        // algorithm byte (algo=2). An ill-shaped blob is classified Invalid at
+        // the shared entrance and is never retained
+        // (`invalid_signal_auth_token_is_not_installed`).
+        let mut token = vec![0x5Au8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        token[0] = crate::peer_auth::ALGO_ED25519;
+        let update = || SyncUpdate {
+            session_deadline_unix: None,
+            netbird_config: Some(crate::network_map::NetbirdServers {
+                auth_token: token.clone(),
+                ..Default::default()
+            }),
+            network_map: None,
+            certificate_challenge: None,
+        };
+
+        // switch ON: the token reaches the signal configuration verbatim
+        let enabled = Arc::new(ConnectorShared::new_with_peer_auth(false, None, true));
+        let rt_on = runtime(&enabled);
+        enabled.apply_update(&WgPeerRegistry::new(), &NoopHost, &update());
+        assert_eq!(*rt_on.auth_token.lock_poison(), token);
+        // L2 injects nothing: no signal URI → the link is not registered
+        assert!(!rt_on.exchange.is_registered());
+
+        // switch OFF: the token is not retained (legacy path reads nothing)
+        let disabled = Arc::new(ConnectorShared::new_with_peer_auth(false, None, false));
+        let rt_off = runtime(&disabled);
+        disabled.apply_update(&WgPeerRegistry::new(), &NoopHost, &update());
+        assert!(
+            rt_off.auth_token.lock_poison().is_empty(),
+            "switch off must not retain the bound token"
+        );
+    }
+
+    /// 阻断 B（T0 评审 §2）：凭据的三态分类与固定文案（只含长度，绝不含
+    /// token 字节）。有效 = 能解析为 141B / algo=2 的 `BoundAuthToken`。
+    #[test]
+    fn signal_auth_token_classification_and_fixed_diagnostic() {
+        let mut valid = vec![0u8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        valid[0] = crate::peer_auth::ALGO_ED25519;
+        assert_eq!(classify_signal_auth_token(&valid), SignalTokenClass::Valid);
+
+        // 空 = 缺失（纯 legacy：不发任何 auth metadata）
+        assert_eq!(classify_signal_auth_token(&[]), SignalTokenClass::Missing);
+
+        // 超长（旧实现在签名处 assert!/abort）、短、错算法 = 非法
+        assert_eq!(
+            classify_signal_auth_token(&vec![crate::peer_auth::ALGO_ED25519; 65_536]),
+            SignalTokenClass::Invalid,
+            "a token that cannot fit the u16 proof length field is invalid"
+        );
+        assert_eq!(
+            classify_signal_auth_token(&valid[..140]),
+            SignalTokenClass::Invalid,
+            "a short blob is not a bound token"
+        );
+        let mut legacy_algo = valid.clone();
+        legacy_algo[0] = 1; // the legacy HMAC algorithm byte, never a bound token
+        assert_eq!(classify_signal_auth_token(&legacy_algo), SignalTokenClass::Invalid);
+
+        // 固定文案：可恢复错误，只带长度。
+        assert_eq!(
+            signal_auth_invalid_line(65_536),
+            "connector: signal auth token invalid (len=65536) — peer auth paused"
+        );
+        assert_eq!(
+            signal_auth_invalid_line(140),
+            "connector: signal auth token invalid (len=140) — peer auth paused"
+        );
+    }
+
+    /// 阻断 B（T0 评审 §2）：非法形状的 `authToken` 在共同入口（login 与 sync
+    /// 都走 `SignalRuntime::set_auth_token`）被分类为「非法」——不装 auth、
+    /// 记固定文案的可恢复错误，且**不**悄悄当作 legacy 去拨：服务端 required
+    /// 时会回 Auth{16}，走既有日志。合法形状的 token 正常安装。
+    #[tokio::test]
+    async fn invalid_signal_auth_token_is_not_installed() {
+        let (exchange, rx) = RealSignalExchange::new();
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let rt = Arc::new(SignalRuntime::new(
+            SignalLinkMaterials {
+                runtime: tokio::runtime::Handle::current(),
+                transport: GrpcTransport::Plaintext,
+                connect_timeout: Duration::from_secs(1),
+                request_timeout: Duration::from_secs(1),
+                keys: EnvelopeKeyPair::from_secret_bytes(&[9u8; 32]),
+                sockets: Arc::new(
+                    ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source"),
+                ),
+                auth_key: Some(key.clone()),
+            },
+            exchange,
+            rx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(std::sync::OnceLock::new()),
+        ));
+        // The production wiring (`maybe_start` → `signal_auth_for_link`) creates
+        // the handler BEFORE the first token so a later push can re-register.
+        let auth = signal_auth_for_link(Some(&key), &[], "https://signal.example.com:10000")
+            .expect("valid host")
+            .expect("handler");
+        *rt.auth.lock_poison() = Some(auth.clone());
+
+        // 错算法（141B 但 algo≠2）：非法 ⇒ 不装、无 metadata。
+        rt.set_auth_token(&vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE]);
+        assert!(
+            rt.auth_token.lock_poison().is_empty(),
+            "an ill-shaped token must not be retained as the signal credential"
+        );
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("no token is not an error");
+        assert!(map.is_empty(), "peer auth paused: no metadata is attached");
+
+        // 超长 token 同样非法（阻断 B 的反例：旧实现在这里断言/abort）。
+        rt.set_auth_token(&vec![0u8; 65_536]);
+        assert!(rt.auth_token.lock_poison().is_empty(), "over-long token refused");
+
+        // 合法形状（141B, algo=2）：安装并签发 4 个 metadata。
+        let mut valid = vec![0x5Au8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        valid[0] = crate::peer_auth::ALGO_ED25519;
+        rt.set_auth_token(&valid);
+        assert_eq!(*rt.auth_token.lock_poison(), valid);
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("proof");
+        assert_eq!(map.len(), 4, "exactly the 4 upstream auth metadata keys");
+
+        // 合法 → 非法：撤销已装的凭据（不继续出示旧字节）。
+        rt.set_auth_token(&vec![0u8; 140]);
+        assert!(rt.auth_token.lock_poison().is_empty(), "short token refused");
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("no token is not an error");
+        assert!(map.is_empty(), "the withdrawn token emits nothing");
     }
 
     /// N5d wiring through the REAL apply_update path: the sync-delivered
@@ -14150,6 +16681,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[9u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source")),
+                auth_key: None,
             },
             exchange.clone(),
             rx,
@@ -14174,6 +16706,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         assert!(
@@ -14197,6 +16730,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -14287,6 +16821,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let held = shared.network_config_json();
@@ -14406,6 +16941,7 @@ mod tests {
     fn relay_test_attach(clock: Arc<crate::relay_client::VirtualClock>) -> RelayAttach {
         RelayAttach {
             wg_pubkey_b64: "ZW1yZWxheS1jb25uZWN0b3ItbG9jYWwtd2drZXk=".to_string(),
+            peer_auth_key: None,
             materials: Arc::new(RelayMaterials {
                 clock,
                 dialer: Arc::new(crate::relay_client::TcpDialer),
@@ -14419,6 +16955,7 @@ mod tests {
             urls,
             token_payload: expires_at_unix.to_string(),
             token_signature: RELAY_TEST_SIG_B64.to_string(),
+            auth_token: Vec::new(),
         }
     }
 
@@ -14525,6 +17062,504 @@ mod tests {
             "same-URL sync replaces dead relay handle").await;
         assert!(!dead.same_client(&shared.relay_handle().expect("replacement")));
         assert_eq!(server.stats().connections_accepted, 3);
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    // ---- L4b: bound token ⇒ relay protocol v2 -----------------------------
+
+    /// Management signing seed for the L4b fixtures (fabricated test key).
+    const PEER_AUTH_MGMT_SEED: [u8; 32] = [3u8; 32];
+    /// WireGuard key bound into the test token (and the relay attach's
+    /// `wg_pubkey_b64`, so `HashID(wgPub) == peerID` holds).
+    const PEER_AUTH_WG_PUB: [u8; 32] = [9u8; 32];
+
+    fn peer_auth_management_pub(seed: &[u8; 32]) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .expect("32-byte seed");
+        key.public_key().as_ref().try_into().expect("32-byte public key")
+    }
+
+    /// Relay attach carrying the peer-auth identity key and a WG public key
+    /// that the test token binds.
+    fn relay_test_attach_with_key(
+        clock: Arc<crate::relay_client::VirtualClock>,
+        key: crate::peer_auth::PeerAuthKey,
+    ) -> RelayAttach {
+        let mut attach = relay_test_attach(clock);
+        attach.wg_pubkey_b64 = crate::util::base64(&PEER_AUTH_WG_PUB);
+        attach.peer_auth_key = Some(key);
+        attach
+    }
+
+    /// Fake relay with the Rust replay of the upstream peer-auth verifier.
+    fn peer_auth_verifier(mgmt_pub: [u8; 32]) -> crate::relay_testserver::PeerAuthVerifier {
+        let mut management_keys = std::collections::HashMap::new();
+        management_keys.insert(crate::relay_testserver::peer_auth_key_id(&mgmt_pub), mgmt_pub);
+        crate::relay_testserver::PeerAuthVerifier {
+            management_keys,
+            hostnames: vec!["127.0.0.1".to_string()],
+            required: true,
+            check_time: true,
+            now_unix: Some(RELAY_TEST_EPOCH),
+        }
+    }
+
+    /// L4b: switch ON + a bound `authToken` ⇒ the connector dials protocol v2
+    /// with the length-prefixed token and a freshly signed proof; the fake
+    /// relay verifies token signature, expiry, proof signature, hostname and
+    /// the peerID⇔wgPub binding before answering a v2 AuthResponse. The
+    /// legacy pair is never consumed and v1 is never dialed (`required`
+    /// would count it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_bound_token_dials_v2_and_never_v1() {
+        use crate::relay_testserver::{
+            issue_bound_token, RelayTestServer, TestServerConfig,
+        };
+
+        let mgmt_pub = peer_auth_management_pub(&PEER_AUTH_MGMT_SEED);
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(peer_auth_verifier(mgmt_pub)),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock.clone(), key.clone())),
+            true,
+        ));
+        let token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = token.clone();
+
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "v2 bound-token handshake reaches Ready",
+        )
+        .await;
+        let st = shared.relay_status();
+        assert!(st.token_valid, "bound expiry parsed from the token payload");
+        assert_eq!(st.urls, relay.urls);
+        assert_eq!(st.frames_tx, 1, "exactly the v2 Auth frame");
+        assert_eq!(st.frames_rx, 1, "exactly the v2 AuthResponse");
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(server.stats().v2_auth_rejected, 0, "verified: {:?}", server.stats().last_peer_auth_error);
+        assert_eq!(
+            server.stats().auth_rejected, 0,
+            "the legacy path was never even attempted (`required` would refuse it)"
+        );
+
+        // Same URL, fresh bound token → credential refresh, NO reconnect.
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 7_200,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&relay);
+        assert_eq!(server.stats().connections_accepted, 1, "token refresh never reconnects");
+        assert!(shared.relay_status().token_valid);
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    /// 阻断 D（T0 评审 §5/§11）：开关开 + bound token 形状非法时**撤销**旧
+    /// legacy 凭据（home 停客户端、foreign 关闭并清上下文、发出带原因的状态
+    /// 事件、拒绝新拨），而不是「relay not updated」后继续用旧 v1 凭据；随后
+    /// 有效 Sync 走现有路径恢复 v2。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_bound_token_withdraws_legacy_credentials_and_recovers() {
+        use crate::relay_client::RelayState;
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
+
+        // `required: false` on purpose: the INITIAL legacy v1 handshake must be
+        // accepted (the review's precondition "legacy 可用"), while a v2 frame
+        // is still fully verified.
+        let mut verifier = peer_auth_verifier(peer_auth_management_pub(&PEER_AUTH_MGMT_SEED));
+        verifier.required = false;
+        let home = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(verifier),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("home relay");
+        let foreign = RelayTestServer::start(TestServerConfig::default())
+            .await
+            .expect("foreign relay");
+
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        // Carrier seams exactly as the production spawn fills them.
+        let wg = Arc::new(CarrierProbeWg::default());
+        let _ = shared.relay_wg.set(wg.clone() as Arc<dyn WgPeerApplier>);
+        let _ = shared.relay_runtime.set(tokio::runtime::Handle::current());
+
+        let home_url = format!("rel://127.0.0.1:{}", home.addr().port());
+        let foreign_url = format!("rel://127.0.0.1:{}", foreign.addr().port());
+
+        // 1) legacy credential: the home v1 session is READY.
+        let legacy = relay_servers(vec![home_url.clone()], RELAY_TEST_EPOCH + 3_600);
+        shared.relay_apply(&legacy);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "legacy v1 session is up",
+        )
+        .await;
+        assert_eq!(home.stats().connections_accepted, 1);
+        assert_eq!(home.stats().v2_auth_accepted, 0, "the first dial is legacy");
+
+        // 2) a FOREIGN client is live too (the credential the revocation has to
+        //    kill on both paths).
+        let home_client = shared.relay_handle().expect("home client");
+        shared.relay_carrier_client_started(home_client, &legacy);
+        let carrier = shared.relay_carrier.get().expect("carrier armed").clone();
+        let foreign_parsed =
+            crate::relay_client::RelayUrl::parse(&foreign_url).expect("foreign url");
+        let foreign_client = carrier.foreign_client(&foreign_parsed).expect("foreign client");
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || foreign_client.state() == RelayState::Ready)
+                .await,
+            "the foreign relay client reaches Ready"
+        );
+        assert_eq!(carrier.foreign_count(), 1);
+        assert_eq!(foreign.stats().connections_accepted, 1);
+
+        // 3) an ILL-SHAPED bound token arrives on the SAME url set: the old
+        //    legacy credential must be REVOKED, not silently kept.
+        let mut invalid = legacy.clone();
+        invalid.auth_token = vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE]; // 141B, algo≠2
+        let home_before = home.stats().connections_accepted;
+        let foreign_before = foreign.stats().connections_accepted;
+        shared.relay_apply(&invalid);
+
+        let st = shared.relay_status();
+        assert!(st.urls.is_empty(), "the url record is withdrawn (no new dial): {:?}", st.urls);
+        assert_eq!(carrier.foreign_count(), 0, "every foreign client is closed");
+        assert!(
+            carrier.stats().foreign_closed >= 1,
+            "the foreign close is counted: {:?}",
+            carrier.stats()
+        );
+        assert_eq!(
+            crate::status_events::thread_last_reason(),
+            "bound-token-invalid",
+            "the refusal is a rendered status event carrying the rejection reason"
+        );
+        // `stop()` is a fuse the worker consumes, so the terminal state lands
+        // asynchronously — the WITHDRAWAL itself is already synchronous (urls
+        // cleared, foreign closed, event raised above).
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "dead",
+            "the withdrawn legacy home client reaches Dead",
+        )
+        .await;
+
+        // No stale-credential dial on either path, and no v1 fallback frame.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            home.stats().connections_accepted, home_before,
+            "no home redial with the withdrawn credential"
+        );
+        assert_eq!(
+            foreign.stats().connections_accepted, foreign_before,
+            "no foreign redial with the withdrawn credential"
+        );
+
+        // 4) a VALID bound token recovers through the existing path: v2 dial.
+        let mut bound = legacy.clone();
+        bound.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&bound);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "the valid bound token restores the relay over v2",
+        )
+        .await;
+        assert_eq!(
+            home.stats().connections_accepted,
+            home_before + 1,
+            "exactly one new dial"
+        );
+        assert_eq!(
+            home.stats().v2_auth_accepted, 1,
+            "the recovery dial is a verified v2 handshake: {:?}",
+            home.stats().last_peer_auth_error
+        );
+        assert_eq!(home.stats().v2_auth_rejected, 0);
+        shared.stop_relay();
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
+    /// 阻断 D（T0 评审 §5）：凭据**种类**变化（legacy → 有效 bound）且 URL
+    /// 不变时必须重连——已建立的 v1 会话不得延续到下一次重连；同种类续期
+    /// 仍然不重连（上游 §6.1）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_to_bound_on_the_same_url_reconnects_once() {
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
+
+        let mut verifier = peer_auth_verifier(peer_auth_management_pub(&PEER_AUTH_MGMT_SEED));
+        verifier.required = false; // the initial legacy v1 dial must be accepted
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(verifier),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        let relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+
+        // legacy session up
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "legacy v1 session is up",
+        )
+        .await;
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(server.stats().v2_auth_accepted, 0);
+
+        // SAME urls, credential FORM changes → reconnect ONCE, over v2.
+        let mut bound = relay.clone();
+        bound.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&bound);
+        relay_wait(
+            Duration::from_secs(5),
+            || server.stats().v2_auth_accepted == 1 && shared.relay_status().state == "ready",
+            "the credential upgrade reconnects over v2",
+        )
+        .await;
+        assert_eq!(
+            server.stats().connections_accepted, 2,
+            "a credential FORM change forces exactly one reconnect"
+        );
+        assert_eq!(server.stats().v2_auth_rejected, 0);
+        let st = shared.relay_status();
+        assert_eq!(st.frames_tx, 1, "the new session sent exactly one (v2) Auth frame");
+
+        // SAME form, fresh token → NO reconnect (upstream §6.1).
+        let mut renewed = bound.clone();
+        renewed.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 7_200,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&renewed);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            server.stats().connections_accepted, 2,
+            "a same-form renewal never reconnects"
+        );
+        assert_eq!(server.stats().v2_auth_accepted, 1);
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    /// L4b negative: the relay's verifier holds a DIFFERENT Management public
+    /// key ⇒ the token signature fails ⇒ silent close (no response). The
+    /// client reports `auth-rejected` and never downgrades to v1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_bad_bound_token_is_rejected_and_never_falls_back_to_v1() {
+        use crate::relay_testserver::{
+            issue_bound_token, RelayTestServer, TestServerConfig,
+        };
+
+        // The verifier trusts seed [4], the token is signed by seed [3].
+        let wrong_pub = peer_auth_management_pub(&[4u8; 32]);
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(peer_auth_verifier(wrong_pub)),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || server.stats().v2_auth_rejected > 0,
+            "the fake relay refuses the wrongly-signed token",
+        )
+        .await;
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().last_error_class.as_deref() == Some("auth-rejected"),
+            "the client reports auth-rejected",
+        )
+        .await;
+        // The keyID resolves to nothing the verifier trusts (a verifier that
+        // DID hold the id under another key would fail at the signature step
+        // instead — both are the same refusal).
+        assert_eq!(server.stats().last_peer_auth_error, Some("unknown-key-id"));
+        assert_eq!(
+            server.stats().auth_rejected, 0,
+            "no v1 fallback: a legacy Auth would have been refused here"
+        );
+        assert!(!shared.relay_ready(), "a rejected handshake is never ready");
+        assert_eq!(server.stats().connections_accepted, 1, "no redial at this virtual time");
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    /// L4b fail-closed guard: a bound token with no identity key on the
+    /// attach never reaches the wire (nothing started, no URL recorded).
+    ///
+    /// Negative-case split (review §12 / item F③): the token here is a
+    /// WELL-SHAPED bound token (141 bytes, algo=2), so the refusal comes from
+    /// the missing CLIENT key — not from a token-shape check firing first
+    /// (the old fixture filled it with 0xA5 and exercised the algo branch).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_bound_token_without_key_stays_fail_closed() {
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
+
+        let server = RelayTestServer::start(TestServerConfig::default()).await.expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach(clock)),
+            true,
+        ));
+        // The token is valid in itself: its proof would be signed by the key
+        // this attach does NOT carry.
+        let signing_key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &signing_key.public_key(),
+        );
+
+        shared.relay_apply(&relay);
+
+        assert!(shared.relay_handle().is_none(), "no key ⇒ no v2 client");
+        let st = shared.relay_status();
+        assert!(st.urls.is_empty(), "relay slot not updated: {:?}", st.urls);
+        assert_eq!(st.state, "disconnected");
+        assert!(!st.token_valid);
+        // Blocker D's withdrawal ran for THIS reason (the missing identity
+        // key), i.e. the refusal came from the key check, not from a shape
+        // check on the token.
+        assert_eq!(
+            crate::status_events::thread_last_reason(),
+            "bound-token-no-key",
+            "a well-shaped token without a key is still a credential refusal"
+        );
+        assert_eq!(server.stats().connections_accepted, 0, "no connection attempt");
+        server.shutdown().await;
+    }
+
+    /// L2: switch ON but the management server sent NEITHER a bound token NOR
+    /// the legacy pair → the specific "peer_auth_enabled but server sent no
+    /// bound token" diagnostic, still fail-closed (no relay update/dial).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_enabled_without_any_token_stays_fail_closed() {
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let shared =
+            Arc::new(ConnectorShared::new_with_peer_auth(false, Some(relay_test_attach(clock)), true));
+        let relay = crate::network_map::RelayServers {
+            urls: vec!["rel://127.0.0.1:1".into()],
+            token_payload: String::new(),
+            token_signature: String::new(),
+            auth_token: Vec::new(),
+        };
+
+        shared.relay_apply(&relay);
+
+        assert!(shared.relay_handle().is_none());
+        assert!(shared.relay_status().urls.is_empty());
+        assert_eq!(shared.relay_status().state, "disconnected");
+    }
+
+    /// L2 defensive rule: switch OFF keeps the EXACT legacy behavior even when
+    /// a stray `authToken` rides the same config — it is not consumed, the
+    /// legacy two-field token still starts/refreshes the relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_disabled_ignores_auth_token_and_keeps_legacy_relay() {
+        use crate::relay_testserver::{RelayTestServer, TestServerConfig};
+
+        let server = RelayTestServer::start(TestServerConfig::default()).await.expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach(clock)),
+            false,
+        ));
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = vec![0xA5; crate::peer_auth::AUTH_TOKEN_SIZE];
+
+        shared.relay_apply(&relay);
+        relay_wait(Duration::from_secs(5), || shared.relay_status().state == "ready",
+            "legacy token still starts the relay when the switch is off").await;
+        let st = shared.relay_status();
+        assert!(st.enabled);
+        assert!(st.token_valid, "legacy token parsed/refreshed");
+        assert_eq!(st.urls, relay.urls);
+        assert_eq!(server.stats().connections_accepted, 1);
         shared.stop_relay();
         server.shutdown().await;
     }
@@ -14658,6 +17693,7 @@ mod tests {
                 urls,
                 token_payload: "4242424242".to_string(),
                 token_signature: RELAY_TEST_SIG_B64.to_string(),
+                auth_token: Vec::new(),
             }),
             ..Default::default()
         }
@@ -14670,6 +17706,7 @@ mod tests {
             session_deadline_unix: None,
             netbird_config: relay,
             network_map: None,
+            certificate_challenge: None,
         }
     }
 
@@ -14789,6 +17826,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[7u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source")),
+                auth_key: None,
             },
             exchange.clone(),
             rx,
@@ -16680,6 +19718,7 @@ mod tests {
     ) -> RelayAttach {
         RelayAttach {
             wg_pubkey_b64: wg_pubkey_b64.to_string(),
+            peer_auth_key: None,
             materials: Arc::new(RelayMaterials {
                 clock,
                 dialer: Arc::new(crate::relay_client::TcpDialer),
@@ -17102,6 +20141,155 @@ mod tests {
         foreign.shutdown().await;
     }
 
+    /// #8605（v0.84.0 后半）：foreign relay 的复用判定必须看实例还活着没有。
+    /// 表项命中但客户端已到终态 `Dead` 时，异步 `foreign_ended` 可能还没跑到
+    /// —— 旧实现直接把死客户端交给车道，`open_conn` 只能失败一轮（上游
+    /// `onServerDisconnected` → `evictForeignRelay` 是异步的，`conn.go:661-667`）。
+    /// 现在命中死实例走 `close_foreign`（车道 fail-closed 摘除、client stop、
+    /// pump 收割）并新建一个带新身份（`next_foreign_gen`）的实例。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dead_foreign_entry_is_replaced_instead_of_reused() {
+        let fx = relay_wiring_fixture().await;
+        let url = crate::relay_client::RelayUrl::parse(&fx.foreign_canonical).expect("foreign url");
+        let canonical = url.config_string();
+        let ctx = fx
+            .carrier
+            .foreign_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("the fixture arms the foreign spawn context");
+
+        // the exact #8605 window: a TERMINAL client is still in the table
+        // because its pump's `foreign_ended` notice has not landed yet.
+        let old_id = fx.carrier.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+        let dead = RelayCarrier::start_relay_client(
+            &ctx.attach,
+            &[canonical.clone()],
+            ctx.credential.clone(),
+        )
+        .expect("the terminal instance starts");
+        // let the worker really subscribe before stopping: a `stop()` that
+        // lands on a worker which has not yet subscribed is a dropped watch
+        // signal (not the state this test is about).
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || dead.state() == RelayState::Ready).await,
+            "premise: the terminal instance reached its session"
+        );
+        dead.stop();
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || dead.state() == RelayState::Dead).await,
+            "premise: the table entry is terminal"
+        );
+        fx.carrier
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: dead.clone(),
+                    // no live pump for this instance: the identity is what
+                    // the replacement guards on.
+                    pump: tokio::spawn(async {}),
+                    created: Instant::now(),
+                    id: old_id,
+                },
+            );
+        assert_eq!(fx.carrier.foreign_count(), 1);
+
+        let fresh = fx.carrier.foreign_client(&url).expect("a Dead hit must be re-dialed");
+        assert!(!fresh.same_client(&dead), "a Dead table entry must never be reused");
+        assert_eq!(fx.carrier.foreign_count(), 1, "the dead entry is replaced, not accumulated");
+        let (new_id, new_client) = {
+            let foreign = fx.carrier.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = foreign.get(&canonical).expect("the replacement entry");
+            (entry.id, entry.client.clone())
+        };
+        assert_ne!(new_id, old_id, "the replacement carries its own instance identity");
+        assert!(new_client.same_client(&fresh));
+        assert_eq!(fx.carrier.stats().foreign_opened, 1);
+        assert_eq!(fx.carrier.stats().foreign_closed, 1, "the dead instance is closed, not leaked");
+        assert_eq!(dead.state(), RelayState::Dead, "…and it stayed stopped");
+
+        // the OLD generation's pump exit is late: it must close NOTHING.
+        fx.carrier.foreign_ended(&canonical, old_id);
+        {
+            let foreign = fx.carrier.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = foreign.get(&canonical).expect("the late old notice kept the replacement");
+            assert!(entry.client.same_client(&fresh), "the replacement survived the stale notice");
+            assert_eq!(entry.id, new_id);
+        }
+        assert_ne!(fresh.state(), RelayState::Dead, "the replacement was never stopped");
+
+        // the matching identity still closes (the real pump-exit path)
+        fx.carrier.foreign_ended(&canonical, new_id);
+        assert_eq!(fx.carrier.foreign_count(), 0);
+        assert_eq!(fx.carrier.stats().foreign_closed, 2);
+
+        fx.shared.stop_relay();
+        let RelayWiringFixture { home, foreign, .. } = fx;
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
+    /// #8605：旧实例 pump 的退出通知一定可能**迟到**（它已不在表里，或表里
+    /// 已经是新实例）。通知按实例身份匹配：旧身份落在新表项上什么也不做，
+    /// 否则刚新建的连接会被立刻拆掉，下一轮车道又失败。匹配的身份仍然关闭
+    /// （真实 pump 退出路径）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_foreign_exit_notice_cannot_evict_the_replacement() {
+        let fx = relay_wiring_fixture().await;
+        let canonical = crate::relay_client::RelayUrl::parse(&fx.foreign_canonical)
+            .expect("foreign url")
+            .config_string();
+        let ctx = fx
+            .carrier
+            .foreign_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("the fixture arms the foreign spawn context");
+        // one tracked instance, dialed exactly like production (no pump: this
+        // test drives the identity match directly).
+        let id = fx.carrier.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+        let client = RelayCarrier::start_relay_client(
+            &ctx.attach,
+            &[canonical.clone()],
+            ctx.credential.clone(),
+        )
+        .expect("instance starts");
+        fx.carrier
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: client.clone(),
+                    pump: tokio::spawn(async {}),
+                    created: Instant::now(),
+                    id,
+                },
+            );
+
+        // a superseded generation's notice: wrong identity → no-op
+        fx.carrier.foreign_ended(&canonical, id.wrapping_sub(1));
+        assert_eq!(fx.carrier.foreign_count(), 1, "a stale notice must not evict the entry");
+        assert_eq!(fx.carrier.stats().foreign_closed, 0);
+        assert_ne!(client.state(), RelayState::Dead, "…and must not stop the live client");
+
+        // the owning generation's notice: closed (the real pump exit)
+        fx.carrier.foreign_ended(&canonical, id);
+        assert_eq!(fx.carrier.foreign_count(), 0);
+        assert_eq!(fx.carrier.stats().foreign_closed, 1);
+
+        fx.shared.stop_relay();
+        let RelayWiringFixture { home, foreign, .. } = fx;
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
     /// N13-D3 bound: an advertisement is only ever useful for a peer the
     /// carrier may open a lane to, so the shared map is pruned to the
     /// connectable set on every network map — also WITHOUT a carrier
@@ -17130,6 +20318,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let ads = shared.relay_ads.lock().unwrap_or_else(PoisonError::into_inner);

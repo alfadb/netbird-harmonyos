@@ -952,6 +952,9 @@ pub struct SignalLinkConfig {
     pub keys: EnvelopeKeyPair,
     pub sockets: Arc<dyn ManagementSocketProvider>,
     pub connect_addr: SocketAddr,
+    /// L3 peer-auth: the shared token/proof handler. `None` = legacy (not one
+    /// `x-netbird-auth-*` metadata is attached).
+    pub auth: Option<Arc<crate::signal::SignalAuth>>,
 }
 
 /// signal worker 事件（connector 侧消费：状态暴露 + 编排路由）。
@@ -1035,6 +1038,12 @@ pub fn spawn_signal_link_shared(
                     }
                 }
             }
+        };
+        // L3: attach the peer-auth handler to every RPC this link makes
+        // (ConnectStream + unary Send); legacy links keep the exact old shape.
+        let client = match cfg.auth.clone() {
+            Some(auth) => client.with_signal_auth(auth),
+            None => client,
         };
         let registered = exchange.registered.clone();
         let sink = on_event.clone();
@@ -2913,6 +2922,16 @@ impl PeerIceOrchestrator {
                             first_err = Some(e);
                         }
                     }
+                }
+                // ③a：选中路径的平滑延迟 → HA 选路数据面。一跳：会话侧算完
+                // EWMA（`IceSession::latency_sample`，上游 `worker_ice.go`
+                // `sampleLatency`），seam 只存样本并标脏，泵的 `tick(now_ms)`
+                // 再重算叠加层——与 `apply_endpoint` 同一注入时钟纪律。
+                // 上游对应 `Status.UpdateLatency`（`status.go:1137-1165`）；
+                // `None`（还没有 keepalive 应答）什么都不送。
+                let sample = peer.session.as_ref().and_then(|session| session.latency_sample());
+                if let Some(sample) = sample {
+                    self.wg.update_peer_latency(&peer.key, sample);
                 }
             }
             self.drain_events(idx, now_ms);

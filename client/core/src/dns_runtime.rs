@@ -3,7 +3,10 @@
 use crate::{
     dns_resolver::{error_response, fit_udp_response, DnsDecision, DnsResolverSnapshot},
     dns_transport::{DnsProtocol, DnsRequest, DnsTransport},
-    dns_upstream::DnsUpstream,
+    dns_upstream::{
+        race_staggered, stagger_share, DnsUpstream, DnsUpstreamError, EXCHANGE_TIMEOUT,
+        GROUP_DEADLINE,
+    },
     socket_supply::SocketSupply,
 };
 use hickory_proto::op::ResponseCode;
@@ -11,6 +14,7 @@ use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use std::io::{Read, Write};
 use std::{
     collections::VecDeque,
+    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
     os::{
@@ -280,6 +284,10 @@ async fn worker(
 ) {
     let start = Instant::now();
     let now = || start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    // ONE window-counter table for this worker's lifetime (never a process
+    // global): the `dns:group-summary` cadence belongs to the runtime, and a
+    // fresh runtime (a VPN reconnect) starts with empty windows.
+    let summaries = Arc::new(Mutex::new(GroupSummaries::new()));
     let mut tasks = JoinSet::new();
     let mut epoch = 0;
     loop {
@@ -320,6 +328,7 @@ async fn worker(
                     let snapshot = snapshot.clone();
                     let supply = supply.clone();
                     let ip = handle.runtime_ip;
+                    let summaries = summaries.clone();
                     tasks.spawn(async move {
                         let reply = execute(
                             snapshot,
@@ -328,6 +337,7 @@ async fn worker(
                             &request.wire,
                             request.protocol == DnsProtocol::Tcp,
                             plan,
+                            summaries,
                         )
                         .await;
                         (epoch, request, reply)
@@ -445,6 +455,7 @@ async fn execute(
     original: &[u8],
     tcp: bool,
     mut plan: DnsDecision,
+    summaries: Arc<Mutex<GroupSummaries>>,
 ) -> Option<Vec<u8>> {
     // Retain each question for non-authoritative fallthrough. Targets use the
     // same snapshot rather than OS getaddrinfo or an unconditional physical hop.
@@ -466,13 +477,16 @@ async fn execute(
                 if server_groups.is_empty() && !servers.is_empty() {
                     server_groups.push(servers);
                 }
-                let wire = match race_groups(supply.clone(), server_groups, &query, tcp).await {
-                    Some(wire) => wire,
-                    None if allow_physical_fallback => {
-                        physical(supply.clone(), runtime_ip, &query, tcp).await?
-                    }
-                    None => return None,
-                };
+                let wire =
+                    match race_groups(supply.clone(), server_groups, &query, tcp, summaries.clone())
+                        .await
+                    {
+                        Some(wire) => wire,
+                        None if allow_physical_fallback => {
+                            physical(supply.clone(), runtime_ip, &query, tcp, summaries.clone()).await?
+                        }
+                        None => return None,
+                    };
                 if !prefixes.is_empty() {
                     use hickory_proto::{op::{Message, Query}, rr::RData};
                     let response = Message::from_vec(&wire).ok()?;
@@ -560,6 +574,7 @@ async fn physical(
     runtime_ip: Ipv4Addr,
     query: &[u8],
     tcp: bool,
+    summaries: Arc<Mutex<GroupSummaries>>,
 ) -> Option<Vec<u8>> {
     let servers = supply
         .dns_servers()
@@ -567,30 +582,445 @@ async fn physical(
         .filter(|ip| *ip != runtime_ip)
         .map(|ip| SocketAddr::from((ip, 53)))
         .collect();
-    race_groups(supply, vec![servers], query, tcp).await
+    race_groups(supply, vec![servers], query, tcp, summaries).await
 }
+
+// ---------------------------------------------------------------------------
+// Group-query observation (`dns:group-*`, P6 V6)
+//
+// P6 made one query race several upstreams at once (staggered starts, one 5 s
+// group deadline, the first win cancels the rest). None of those decisions was
+// observable on the device: this module emitted no line at all, so a PC capture
+// could not tell one dead upstream from a whole group on its deadline, nor see a
+// win cancel a member mid-flight.
+//
+// The lines are the DNS analogue of `DnsStats` above: INDEXES, RESULT TOKENS
+// and DURATIONS only. No query name, no server address and no reply content can
+// ever reach one — the same red line `DnsStats` states. `group=` is the group's
+// position in the request's resolved group list (groups race concurrently).
+//
+// RATE GATE (P6 V6, 2026-11-30): the detail lines are written ONLY for a slow or
+// non-clean group. A healthy device answers every lookup in a few ms, so a
+// per-member line per lookup would flush the ~1 minute hilog buffer with the
+// boring case and bury the dead-group evidence this observation exists for.
+// Healthy lookups are counted into a per-group window instead and reported as
+// ONE `dns:group-summary` line per `GROUP_SUMMARY_MS` (see `GroupSummaries`).
+// ---------------------------------------------------------------------------
+
+/// A group at or above this total gets the detail lines even when every member
+/// succeeded: past 250 ms the lookup is what a capture needs to explain.
+const GROUP_SLOW_MS: u128 = 250;
+/// The healthy group's aggregate cadence — the same 10 s window as
+/// `peer_conn::HEALTH_SUMMARY_MS`. The window closes LAZILY on the first lookup
+/// at least this far after the window's first one, so no timer is added.
+const GROUP_SUMMARY_MS: u64 = 10_000;
+
+/// One member attempt's domain-free outcome: the `result=` token of its line.
+enum MemberOutcome<T> {
+    /// A usable reply (not SERVFAIL/REFUSED): this member can win the group.
+    Answer(T),
+    /// The exchange's own 4 s bound elapsed (`DnsUpstreamError::Timeout`).
+    Timeout,
+    /// Every other failure: a SERVFAIL/REFUSED rcode (`query_member` already
+    /// treats it as "try the next member") or a transport error.
+    Servfail,
+}
+
+impl<T> MemberOutcome<T> {
+    /// The `result=` token of the member line.
+    fn token(&self) -> &'static str {
+        match self {
+            Self::Answer(_) => "ok",
+            Self::Timeout => "timeout",
+            Self::Servfail => "servfail",
+        }
+    }
+
+    /// The usable reply, if this member produced one.
+    fn answer(self) -> Option<T> {
+        match self {
+            Self::Answer(value) => Some(value),
+            Self::Timeout | Self::Servfail => None,
+        }
+    }
+}
+
+/// Emit one group line on the frozen channel (+ test-only capture below).
+/// Deliberately [`crate::hilog::emit`], not `emit_evidence`: these are per-query
+/// diagnostics and must never spend the phone log's small evidence budget.
+fn emit_group_line(line: &str) {
+    crate::hilog::emit(line);
+    #[cfg(test)]
+    GROUP_LINES.with(|lines| lines.borrow_mut().push(line.to_string()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only capture of the group lines emitted on this thread (repo idiom,
+    /// cf. `n2h_collector`'s `CTX_LINES`). The paused-clock tests run every
+    /// spawned member future on the test thread, so a thread-local capture
+    /// cannot pick up another test's lines.
+    static GROUP_LINES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drained capture of the group lines (test only).
+#[cfg(test)]
+fn take_group_lines() -> Vec<String> {
+    GROUP_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// `dns:group-start|group=N|upstreams=i|stagger_ms=x|deadline_ms=y` — the group
+/// shape ONCE per group, written together with the other detail lines once the
+/// verdict says the group is worth reporting. `deadline_ms` is the bound this
+/// path actually enforces: the shared 5 s group deadline for a race, the
+/// member's own 4 s exchange bound for a lone upstream.
+fn group_start_line(group: usize, upstreams: usize, stagger: Duration, deadline: Duration) -> String {
+    format!(
+        "dns:group-start|group={group}|upstreams={upstreams}|stagger_ms={}|deadline_ms={}",
+        stagger.as_millis(),
+        deadline.as_millis()
+    )
+}
+
+/// `dns:group-member|group=N|member=i|started_at_ms=x|result=…|elapsed_ms=y` —
+/// ONE line per started member, in member order. `started_at_ms` is measured
+/// from the group start, so the stagger is visible without a second "started"
+/// line per member; `result` is `ok|timeout|servfail|cancelled`.
+fn group_member_line(
+    group: usize,
+    member: usize,
+    started_at_ms: u128,
+    result: &str,
+    elapsed_ms: u128,
+) -> String {
+    format!(
+        "dns:group-member|group={group}|member={member}|started_at_ms={started_at_ms}|\
+         result={result}|elapsed_ms={elapsed_ms}"
+    )
+}
+
+/// `dns:group-verdict|group=N|verdict=first-win|deadline|all-failed|total_ms=x`
+/// plus `winner=i` ONLY for `first-win`: a fabricated winner index on a group
+/// that had none would be worse than an absent field.
+fn group_verdict_line(group: usize, verdict: &str, total_ms: u128, winner: Option<usize>) -> String {
+    match winner {
+        Some(winner) => format!(
+            "dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}|winner={winner}"
+        ),
+        None => format!("dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}"),
+    }
+}
+
+/// One member's recorded exit — all a detail line needs, and domain-free.
+struct MemberRecord {
+    member: usize,
+    started_at_ms: u128,
+    result: &'static str,
+    elapsed_ms: u128,
+}
+
+/// The members of ONE group's race. Every started member ends with exactly one
+/// record: its attempt pushes the real outcome, and a member still in flight when
+/// the race returns is recorded `cancelled` AT THAT INSTANT — so the verdict, the
+/// detail lines and the summary counts all see the same complete member set,
+/// independent of when the aborted futures are actually dropped.
+#[derive(Default)]
+struct GroupMembers {
+    started: Vec<(usize, u128)>,
+    records: Vec<MemberRecord>,
+}
+
+impl GroupMembers {
+    fn started(&mut self, member: usize, started_at_ms: u128) {
+        self.started.push((member, started_at_ms));
+    }
+
+    fn finished(
+        &mut self,
+        member: usize,
+        started_at_ms: u128,
+        result: &'static str,
+        elapsed_ms: u128,
+    ) {
+        self.records.push(MemberRecord {
+            member,
+            started_at_ms,
+            result,
+            elapsed_ms,
+        });
+    }
+
+    /// Complete the set at the verdict instant and return it in member order.
+    fn complete(mut self, total_ms: u128) -> Vec<MemberRecord> {
+        for (member, started_at_ms) in &self.started {
+            if !self.records.iter().any(|record| record.member == *member) {
+                self.records.push(MemberRecord {
+                    member: *member,
+                    started_at_ms: *started_at_ms,
+                    result: "cancelled",
+                    elapsed_ms: total_ms.saturating_sub(*started_at_ms),
+                });
+            }
+        }
+        self.records.sort_by_key(|record| record.member);
+        self.records
+    }
+}
+
+/// One window's counters for one group (`dns:group-summary`). `deadline` counts
+/// verdicts; `member_*` count member exits inside those groups.
+#[derive(Default)]
+struct GroupWindow {
+    lookups: u64,
+    first_win: u64,
+    deadline: u64,
+    all_failed: u64,
+    member_ok: u64,
+    member_timeout: u64,
+    member_servfail: u64,
+    member_cancelled: u64,
+    last_total_ms: u128,
+}
+
+#[derive(Default)]
+struct GroupSlot {
+    window: GroupWindow,
+    /// Start of the open window (ms since `GroupSummaries::origin`); `None`
+    /// until this group's first lookup.
+    window_start_ms: Option<u64>,
+    /// The shape of the last lookup, so the summary states the configuration
+    /// even when no `group-start` line was written.
+    stagger_ms: u128,
+    deadline_ms: u128,
+}
+
+/// Per-group window counters for the periodic `dns:group-summary` line. Owned by
+/// ONE DNS worker, never a process global: a test builds a fresh one, so parallel
+/// tests cannot share a window. The window clock is `tokio::time::Instant` so a
+/// paused-clock test drives whole windows with zero real waiting.
+struct GroupSummaries {
+    origin: tokio::time::Instant,
+    slots: Vec<GroupSlot>,
+}
+
+impl GroupSummaries {
+    fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            slots: Vec::new(),
+        }
+    }
+
+    /// Count one group verdict into its window. Returns the summary line when this
+    /// lookup closes a full window: the line reports the window that just ENDED
+    /// (`window_ms` is measured, like `peer_conn`'s periodic lines) and this
+    /// lookup opens the next one.
+    fn record(
+        &mut self,
+        group: usize,
+        verdict: &str,
+        total_ms: u128,
+        stagger: Duration,
+        deadline: Duration,
+        members: &[MemberRecord],
+    ) -> Option<String> {
+        let now_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if self.slots.len() <= group {
+            self.slots.resize_with(group + 1, GroupSlot::default);
+        }
+        let slot = &mut self.slots[group];
+        slot.stagger_ms = stagger.as_millis();
+        slot.deadline_ms = deadline.as_millis();
+        let mut summary = None;
+        match slot.window_start_ms {
+            None => slot.window_start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= GROUP_SUMMARY_MS => {
+                summary = Some(group_summary_line(
+                    group,
+                    now_ms - start,
+                    &slot.window,
+                    slot.stagger_ms,
+                    slot.deadline_ms,
+                ));
+                slot.window = GroupWindow::default();
+                slot.window_start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        let window = &mut slot.window;
+        window.lookups += 1;
+        match verdict {
+            "first-win" => window.first_win += 1,
+            "deadline" => window.deadline += 1,
+            _ => window.all_failed += 1,
+        }
+        for member in members {
+            match member.result {
+                "ok" => window.member_ok += 1,
+                "timeout" => window.member_timeout += 1,
+                "servfail" => window.member_servfail += 1,
+                _ => window.member_cancelled += 1,
+            }
+        }
+        window.last_total_ms = total_ms;
+        summary
+    }
+}
+
+/// `dns:group-summary|group=N|window_ms=…|lookups=…|first_win=…|deadline=…|
+/// all_failed=…|member_ok=…|member_timeout=…|member_servfail=…|
+/// member_cancelled=…|last_total_ms=…|stagger_ms=…|deadline_ms=…` — the ONLY line
+/// a healthy group writes, so the device sees the 2-upstream group's first wins
+/// and its configuration at a fixed ~1 line / 10 s per group instead of `2+len`
+/// lines per lookup.
+fn group_summary_line(
+    group: usize,
+    window_ms: u64,
+    window: &GroupWindow,
+    stagger_ms: u128,
+    deadline_ms: u128,
+) -> String {
+    format!(
+        "dns:group-summary|group={group}|window_ms={window_ms}|lookups={}|first_win={}|\
+         deadline={}|all_failed={}|member_ok={}|member_timeout={}|member_servfail={}|\
+         member_cancelled={}|last_total_ms={}|stagger_ms={stagger_ms}|deadline_ms={deadline_ms}",
+        window.lookups,
+        window.first_win,
+        window.deadline,
+        window.all_failed,
+        window.member_ok,
+        window.member_timeout,
+        window.member_servfail,
+        window.member_cancelled,
+        window.last_total_ms,
+    )
+}
+
+/// One group's race, its gated detail lines and its window summary. Generic over
+/// the member attempt so the paused-clock tests drive synthetic members with zero
+/// real waiting; [`query_member`] is the production attempt.
+///
+/// Emission rules (P6 V6 rate gate):
+/// - the three detail lines are written ONLY when the group was slow
+///   (`total_ms >= GROUP_SLOW_MS`) or not clean (any member `!= ok`, or a
+///   `deadline`/`all-failed` verdict) — a healthy fast first win writes none;
+/// - every verdict is counted into its group's window, and the first lookup to
+///   close a `GROUP_SUMMARY_MS` window emits ONE `dns:group-summary`.
+///
+/// The verdict is the race's OWN outcome, never re-derived from side channels: a
+/// returned answer is `first-win`, `None` at the group deadline is `deadline`,
+/// and `None` earlier is `all-failed`. A lone upstream has no group deadline, so
+/// it can only be `first-win` or `all-failed`.
+async fn race_observed<T, F, Fut>(
+    group: usize,
+    len: usize,
+    deadline: Duration,
+    summaries: Arc<Mutex<GroupSummaries>>,
+    attempt: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = MemberOutcome<T>> + Send + 'static,
+{
+    let started = tokio::time::Instant::now();
+    // Official upstream.go:407-425 tryRace: a lone member has no group race, so
+    // nothing is staggered and only its own exchange bound applies.
+    let stagger = if len <= 1 { Duration::ZERO } else { stagger_share(len, deadline) };
+    let collected = Arc::new(Mutex::new(GroupMembers::default()));
+    let mut attempt = attempt;
+    let (answer, winner) = if len == 1 {
+        collected.lock().unwrap().started(0, 0);
+        let outcome = attempt(0).await;
+        let elapsed_ms = started.elapsed().as_millis();
+        collected.lock().unwrap().finished(0, 0, outcome.token(), elapsed_ms);
+        (outcome.answer(), Some(0))
+    } else {
+        // The attempt's payload carries its own index, so the winning member is
+        // named exactly: a shared cell written by whichever future finished last
+        // could disagree with the value the race actually returned when two
+        // members answer in the same tick.
+        let members = collected.clone();
+        match race_staggered(len, deadline, move |idx| {
+            let started_at_ms = started.elapsed().as_millis();
+            members.lock().unwrap().started(idx, started_at_ms);
+            let member = attempt(idx);
+            let collected = members.clone();
+            async move {
+                let outcome = member.await;
+                let elapsed_ms = started.elapsed().as_millis().saturating_sub(started_at_ms);
+                collected
+                    .lock()
+                    .unwrap()
+                    .finished(idx, started_at_ms, outcome.token(), elapsed_ms);
+                outcome.answer().map(|value| (idx, value))
+            }
+        })
+        .await
+        {
+            Some((winner, value)) => (Some(value), Some(winner)),
+            None => (None, None),
+        }
+    };
+    let total_ms = started.elapsed().as_millis();
+    let verdict = if answer.is_some() {
+        "first-win"
+    } else if len > 1 && total_ms >= deadline.as_millis() {
+        // No answer and the group's whole deadline was spent: the members still
+        // in flight were aborted, they did not exhaust their own bounds.
+        "deadline"
+    } else {
+        "all-failed"
+    };
+    let members = std::mem::take(&mut *collected.lock().unwrap()).complete(total_ms);
+    let detailed = total_ms >= GROUP_SLOW_MS
+        || verdict != "first-win"
+        || members.iter().any(|member| member.result != "ok");
+    if detailed {
+        emit_group_line(&group_start_line(group, len, stagger, deadline));
+        for member in &members {
+            emit_group_line(&group_member_line(
+                group,
+                member.member,
+                member.started_at_ms,
+                member.result,
+                member.elapsed_ms,
+            ));
+        }
+        emit_group_line(&group_verdict_line(
+            group,
+            verdict,
+            total_ms,
+            if answer.is_some() { winner } else { None },
+        ));
+    }
+    if let Some(line) =
+        summaries
+            .lock()
+            .unwrap()
+            .record(group, verdict, total_ms, stagger, deadline, &members)
+    {
+        emit_group_line(&line);
+    }
+    answer
+}
+
 async fn race_groups(
     supply: Arc<SocketSupply>,
     groups: Vec<Vec<SocketAddr>>,
     query: &[u8],
     tcp: bool,
+    summaries: Arc<Mutex<GroupSummaries>>,
 ) -> Option<Vec<u8>> {
     let mut tasks = JoinSet::new();
-    for group in groups {
+    for (index, group) in groups.into_iter().enumerate() {
         let query = query.to_vec();
         let supply = supply.clone();
-        tasks.spawn(async move {
-            let upstream = DnsUpstream::new(supply);
-            for server in group {
-                if let Ok(reply) = upstream.exchange(server, &query, tcp).await {
-                    // Official forward retries SERVFAIL/REFUSED, accepts NXDOMAIN.
-                    if !matches!(reply.wire.get(3).map(|b| b & 15), Some(2 | 5)) {
-                        return Some(reply.wire);
-                    }
-                }
-            }
-            None
-        });
+        let summaries = summaries.clone();
+        // `group=` in every observation line is this index: groups of one
+        // request race concurrently, so the index is what joins their lines.
+        tasks.spawn(async move { race_group(index, supply, group, query, tcp, summaries).await });
     }
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some(wire)) = result {
@@ -598,6 +1028,46 @@ async fn race_groups(
         }
     }
     None
+}
+/// Official upstream.go:405-460 (@v0.84.0, #8643): the members of one group
+/// race under a single 5 s deadline with staggered starts, instead of strictly
+/// one after another at 4 s each (3 dead servers used to cost 12 s).
+async fn race_group(
+    group: usize,
+    supply: Arc<SocketSupply>,
+    servers: Vec<SocketAddr>,
+    query: Vec<u8>,
+    tcp: bool,
+    summaries: Arc<Mutex<GroupSummaries>>,
+) -> Option<Vec<u8>> {
+    let len = servers.len();
+    // Official upstream.go:407-425 tryRace: a lone member has no group race and
+    // keeps the exchange's own 4 s bound (UpstreamTimeout).
+    let deadline = if len == 1 { EXCHANGE_TIMEOUT } else { GROUP_DEADLINE };
+    race_observed(group, len, deadline, summaries, move |idx| {
+        let supply = supply.clone();
+        let query = query.clone();
+        let server = servers[idx];
+        async move { query_member(&DnsUpstream::new(supply), server, &query, tcp).await }
+    })
+    .await
+}
+/// One member attempt; Official forward retries SERVFAIL/REFUSED and accepts
+/// NXDOMAIN, so only those two rcodes and transport errors count as failures.
+async fn query_member(
+    upstream: &DnsUpstream,
+    server: SocketAddr,
+    query: &[u8],
+    tcp: bool,
+) -> MemberOutcome<Vec<u8>> {
+    match upstream.exchange(server, query, tcp).await {
+        Ok(reply) if !matches!(reply.wire.get(3).map(|b| b & 15), Some(2 | 5)) => {
+            MemberOutcome::Answer(reply.wire)
+        }
+        Ok(_) => MemberOutcome::Servfail,
+        Err(DnsUpstreamError::Timeout) => MemberOutcome::Timeout,
+        Err(_) => MemberOutcome::Servfail,
+    }
 }
 
 #[cfg(test)]
@@ -744,5 +1214,270 @@ mod tests {
         }
         assert_eq!(handle.stats().queries, 1);
         runtime.stop_and_join();
+    }
+
+    /// One fresh window-counter table per test: [`GroupSummaries`] is owned by a
+    /// runtime, never a process global, so parallel tests never share a window.
+    fn summaries() -> Arc<Mutex<GroupSummaries>> {
+        Arc::new(Mutex::new(GroupSummaries::new()))
+    }
+
+    /// P6 V6 rate gate, slow/failed half: three dead upstreams are exactly what
+    /// the detail lines exist for, so all of them are written — the group shape
+    /// once, every member's exit exactly once (in member order), one deadline
+    /// verdict. Member 0 is a real dead upstream, so its own 4 s exchange bound
+    /// fires first; members 1 and 2 are still in flight when the group deadline
+    /// aborts them, and they are recorded `cancelled` AT the verdict instant.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_group_logs_one_start_three_members_and_the_deadline_verdict() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let start = tokio::time::Instant::now();
+        let answer: Option<Vec<u8>> =
+            race_observed(0, 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+                if idx == 0 {
+                    tokio::time::sleep(EXCHANGE_TIMEOUT).await;
+                    MemberOutcome::Timeout
+                } else {
+                    std::future::pending::<MemberOutcome<Vec<u8>>>().await
+                }
+            })
+            .await;
+        assert!(answer.is_none(), "no member answers");
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            GROUP_DEADLINE,
+            "the whole group shares one 5 s deadline"
+        );
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=3|stagger_ms=2000|deadline_ms=5000",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000",
+                "dns:group-member|group=0|member=1|started_at_ms=2000|result=cancelled|elapsed_ms=3000",
+                "dns:group-member|group=0|member=2|started_at_ms=4000|result=cancelled|elapsed_ms=1000",
+                "dns:group-verdict|group=0|verdict=deadline|total_ms=5000",
+            ]
+        );
+    }
+
+    /// A first win that cancelled a member is never "healthy fast": the 2.5 s
+    /// group is both slow and non-clean, so its detail lines state the winner and
+    /// the cancelled member.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_win_logs_the_winner_and_the_cancelled_rest() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let start = tokio::time::Instant::now();
+        let answer = race_observed(1, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            if idx == 1 {
+                MemberOutcome::Answer(b"answer".to_vec())
+            } else {
+                std::future::pending::<MemberOutcome<Vec<u8>>>().await
+            }
+        })
+        .await;
+        assert_eq!(answer, Some(b"answer".to_vec()));
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(2500),
+            "member 1 starts on its stagger share and answers at once"
+        );
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=1|upstreams=2|stagger_ms=2500|deadline_ms=5000",
+                "dns:group-member|group=1|member=0|started_at_ms=0|result=cancelled|elapsed_ms=2500",
+                "dns:group-member|group=1|member=1|started_at_ms=2500|result=ok|elapsed_ms=0",
+                "dns:group-verdict|group=1|verdict=first-win|total_ms=2500|winner=1",
+            ]
+        );
+    }
+
+    /// Official upstream.go:407-425 tryRace: a lone upstream does NOT enter
+    /// `race_staggered` — it keeps only the exchange's own 4 s bound. The detail
+    /// lines still use the same shape, and the fields stay honest: `stagger_ms=0`
+    /// (nothing was staggered) and `deadline_ms=4000` (no group deadline was
+    /// armed); a lone member that runs out of its bound is `all-failed`, never
+    /// `deadline`.
+    #[tokio::test(start_paused = true)]
+    async fn a_single_upstream_group_reports_without_a_group_race() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            MemberOutcome::Answer(b"one".to_vec())
+        })
+        .await;
+        assert_eq!(answer, Some(b"one".to_vec()));
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=1000",
+                "dns:group-verdict|group=0|verdict=first-win|total_ms=1000|winner=0",
+            ]
+        );
+
+        let answer: Option<Vec<u8>> =
+            race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+                tokio::time::sleep(EXCHANGE_TIMEOUT).await;
+                MemberOutcome::Timeout
+            })
+            .await;
+        assert!(answer.is_none());
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000",
+                "dns:group-verdict|group=0|verdict=all-failed|total_ms=4000",
+            ]
+        );
+    }
+
+    /// P6 V6 rate gate, healthy half: an 8 ms first win writes NO detail line (a
+    /// 2-upstream group used to cost 4 lines per lookup, and a healthy device
+    /// flushes its ~1 minute hilog buffer with them). The lookup still lands in
+    /// its group's window; the first lookup to close a 10 s window writes ONE
+    /// `dns:group-summary` stating the 2-upstream configuration, so the device
+    /// can still read the group's first wins without a per-query flood.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_fast_first_win_writes_only_the_window_summary() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            if idx == 0 {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                MemberOutcome::Answer(b"fast".to_vec())
+            } else {
+                std::future::pending::<MemberOutcome<Vec<u8>>>().await
+            }
+        })
+        .await;
+        assert_eq!(answer, Some(b"fast".to_vec()));
+        assert!(
+            take_group_lines().is_empty(),
+            "a healthy 8 ms first win writes no detail line"
+        );
+
+        // Exactly one window later, answered in the same millisecond: the closing
+        // line reports the ENDED window (a measured `window_ms`) and this lookup
+        // opens the next one.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            if idx == 0 {
+                MemberOutcome::Answer(b"fast".to_vec())
+            } else {
+                std::future::pending::<MemberOutcome<Vec<u8>>>().await
+            }
+        })
+        .await;
+        assert_eq!(answer, Some(b"fast".to_vec()));
+        let summary = "dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
+                       deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
+                       member_servfail=0|member_cancelled=0|last_total_ms=8|\
+                       stagger_ms=2500|deadline_ms=5000";
+        assert_eq!(take_group_lines(), vec![summary]);
+
+        // The counters reset with the window: the next boundary reports only its
+        // own window (this lookup answered in 0 ms).
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            if idx == 0 {
+                MemberOutcome::Answer(b"fast".to_vec())
+            } else {
+                std::future::pending::<MemberOutcome<Vec<u8>>>().await
+            }
+        })
+        .await;
+        assert_eq!(answer, Some(b"fast".to_vec()));
+        assert_eq!(
+            take_group_lines(),
+            vec!["dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
+                  deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
+                  member_servfail=0|member_cancelled=0|last_total_ms=0|\
+                  stagger_ms=2500|deadline_ms=5000"],
+            "the counters reset with the window"
+        );
+    }
+
+    /// A first win slower than [`GROUP_SLOW_MS`] is worth the detail lines even
+    /// though every member succeeded; 249 ms stays in the aggregate.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_healthy_first_win_crosses_the_slow_gate() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            tokio::time::sleep(Duration::from_millis(249)).await;
+            MemberOutcome::Answer(b"n".to_vec())
+        })
+        .await;
+        assert_eq!(answer, Some(b"n".to_vec()));
+        assert!(
+            take_group_lines().is_empty(),
+            "249 ms is still a healthy fast lookup"
+        );
+
+        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            MemberOutcome::Answer(b"s".to_vec())
+        })
+        .await;
+        assert_eq!(answer, Some(b"s".to_vec()));
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=250",
+                "dns:group-verdict|group=0|verdict=first-win|total_ms=250|winner=0",
+            ]
+        );
+    }
+
+    /// The observation red line (`DnsStats`): whether it is a detail line or a
+    /// window summary, a group line carries indexes, result tokens and durations
+    /// ONLY — never a query name, a server address or a reply byte. Structural
+    /// check ("no dot": both addresses and domain names carry one) plus the two
+    /// literals the PC capture used.
+    #[tokio::test(start_paused = true)]
+    async fn group_lines_never_carry_a_domain_name_or_an_address() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer: Option<Vec<u8>> =
+            race_observed(0, 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+                if idx == 0 {
+                    tokio::time::sleep(EXCHANGE_TIMEOUT).await;
+                    MemberOutcome::Timeout
+                } else {
+                    std::future::pending::<MemberOutcome<Vec<u8>>>().await
+                }
+            })
+            .await;
+        assert!(answer.is_none());
+        // One window later, a healthy lookup closes the window: both line shapes
+        // are checked, not just the gated detail ones.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            MemberOutcome::Answer(b"ok".to_vec())
+        })
+        .await;
+        assert_eq!(answer, Some(b"ok".to_vec()));
+        let lines = take_group_lines();
+        assert!(
+            lines.iter().any(|line| line.starts_with("dns:group-summary|")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("dns:group-verdict|")),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(line.starts_with("dns:group-"), "{line}");
+            assert!(!line.contains('.'), "{line}");
+            assert!(!line.contains("223.5.5.5"), "{line}");
+            assert!(!line.contains("114.114.114.114"), "{line}");
+            assert!(!line.contains("example"), "{line}");
+        }
     }
 }

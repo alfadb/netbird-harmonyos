@@ -127,7 +127,9 @@ const statusDoc = (over: Record<string, unknown>): string => JSON.stringify({
 });
 
 // The EXACT native schema of connector_resource_status() (connector.rs
-// `ResourceSnapshot::to_json`), overridable per test.
+// `ResourceSnapshot::to_json`), overridable per test. `peer_auth` is the L5
+// section the current core always emits; a pre-L5 core omits the whole key,
+// which the projection must accept as UNKNOWN.
 const resourceDoc = (over: Record<string, unknown>): string => JSON.stringify({
   ok: true,
   connector: { present: true, generation: 3, running: true, state: 'connected',
@@ -139,18 +141,26 @@ const resourceDoc = (over: Record<string, unknown>): string => JSON.stringify({
   relay_carrier: { available: true, attached_lanes: 2, pending_opens: 1, foreign_clients: 0 },
   dns_lookups: { pending_receivers: 0 },
   wg: { available: false, reason: 'not-collected' },
+  peer_auth: { enabled: true, has_key: true, bound_token_present: true,
+    relay_protocol: 'v2' },
   ...over
 });
 
-// The 22 scalar leaves the event must carry, in the two records the shell
-// emits: NOTHING may be missing (a > MAX_LINE_CHARS record would have been
-// cut with `~` and silently lost its tail).
+// The 22 + 4 scalar leaves the event must carry, in the three records the
+// shell emits: NOTHING may be missing (a > MAX_LINE_CHARS record would have
+// been cut with `~` and silently lost its tail).
 const RESOURCE_LEAVES: string[] = [
   'conn_present', 'conn_gen', 'conn_running', 'conn_state', 'conn_starts', 'conn_stops',
   'ice_available', 'ice_sessions', 'ice_live', 'ice_stopped', 'ice_fds',
   'icesock_ready', 'icesock_queued', 'icesock_taken',
   'supply_installed', 'supply_pending', 'supply_queued',
   'relay_ready', 'relay_lanes', 'relay_opens', 'relay_foreign', 'dns_pending'
+];
+// L5 peer-auth diagnostics: booleans + one enum token only, NO key/token
+// material. They ride their own third record (the same 16-key line bound).
+const PEER_AUTH_LEAVES: string[] = [
+  'peer_auth_enabled', 'peer_auth_has_key', 'peer_auth_bound_token',
+  'peer_auth_relay_protocol'
 ];
 
 try {
@@ -311,7 +321,10 @@ try {
     snap.socket_supply.queued === 1 &&
     snap.relay_carrier.attached_lanes === 2 && snap.relay_carrier.pending_opens === 1 &&
     snap.relay_carrier.foreign_clients === 0 &&
-    snap.dns_lookups.pending_receivers === 0, JSON.stringify(snap));
+    snap.dns_lookups.pending_receivers === 0 &&
+    snap.peer_auth.enabled === true && snap.peer_auth.has_key === true &&
+    snap.peer_auth.bound_token_present === true &&
+    snap.peer_auth.relay_protocol === 'v2', JSON.stringify(snap));
 
   // -- arbitrary extra fields are IGNORED (never carried through) ----------
   const extraDoc = JSON.parse(resourceDoc({ peer_key: 'SENTINEL-KEY', relay_url: 'rels://SENTINEL' }));
@@ -346,6 +359,70 @@ try {
     busySample.relay_lanes === '0' && busySample.dns_pending === 'na',
     JSON.stringify(busySample));
 
+  // -- L5 peer_auth: present -> four leaves; absent -> UNKNOWN, no error ----
+  fake.resource = (): string => resourceDoc({});
+  const authSnap = m.connectorResourceStatus();
+  const authSample = m.nativeResourceSample(authSnap);
+  check('peer_auth: a present section projects its four leaves into the status document',
+    authSnap !== null && authSnap.peer_auth.enabled === true &&
+    authSnap.peer_auth.has_key === true &&
+    authSnap.peer_auth.bound_token_present === true &&
+    authSnap.peer_auth.relay_protocol === 'v2', JSON.stringify(authSnap));
+  check('peer_auth: the four leaves reach the flat sample as diagnostics-safe text',
+    authSample.peer_auth_enabled === 'true' && authSample.peer_auth_has_key === 'true' &&
+    authSample.peer_auth_bound_token === 'true' &&
+    authSample.peer_auth_relay_protocol === 'v2', JSON.stringify(authSample));
+  // A pre-L5 core omits the whole section: every leaf is the explicit UNKNOWN.
+  const oldCoreDoc = JSON.parse(resourceDoc({}));
+  delete oldCoreDoc.peer_auth;
+  fake.resource = (): string => JSON.stringify(oldCoreDoc);
+  const oldAuthSnap = m.connectorResourceStatus();
+  const oldAuthSample = m.nativeResourceSample(oldAuthSnap);
+  check('peer_auth: a missing section (pre-L5 core) is UNKNOWN, not an error',
+    oldAuthSnap !== null && oldAuthSnap.connector.generation === 3 &&
+    oldAuthSnap.peer_auth.enabled === null && oldAuthSnap.peer_auth.has_key === null &&
+    oldAuthSnap.peer_auth.bound_token_present === null &&
+    oldAuthSnap.peer_auth.relay_protocol === null &&
+    PEER_AUTH_LEAVES.every((k: string) => oldAuthSample[k] === 'na'),
+    JSON.stringify(oldAuthSample));
+  // false is a measured switch-off; null is UNKNOWN — never conflated.
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: false, has_key: false, bound_token_present: null,
+      relay_protocol: null }
+  });
+  const offAuthSample = m.nativeResourceSample(m.connectorResourceStatus());
+  check('peer_auth: false stays false while a null leaf renders na',
+    offAuthSample.peer_auth_enabled === 'false' &&
+    offAuthSample.peer_auth_has_key === 'false' &&
+    offAuthSample.peer_auth_bound_token === 'na' &&
+    offAuthSample.peer_auth_relay_protocol === 'na', JSON.stringify(offAuthSample));
+  // A type-anomalous leaf degrades to UNKNOWN; the document still reads.
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: 'yes', has_key: 1, bound_token_present: 'no',
+      relay_protocol: 7 }
+  });
+  const oddAuthSample = m.nativeResourceSample(m.connectorResourceStatus());
+  check('peer_auth: a type-anomalous leaf is na, never a fabricated boolean/token',
+    PEER_AUTH_LEAVES.every((k: string) => oddAuthSample[k] === 'na'),
+    JSON.stringify(oddAuthSample));
+  // The section's key set is exact: an extra or missing key is a DIFFERENT
+  // schema -> the whole snapshot is refused (the existing strictness).
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: true, has_key: true, bound_token_present: true,
+      relay_protocol: 'v2', token: 'SENTINEL-TOKEN' }
+  });
+  check('peer_auth: an extra key inside the section makes the whole snapshot malformed',
+    m.connectorResourceStatus() === null);
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: true, has_key: true, bound_token_present: true }
+  });
+  check('peer_auth: a missing key inside the section makes the whole snapshot malformed',
+    m.connectorResourceStatus() === null);
+  fake.resource = (): string => resourceDoc({ peer_auth: null });
+  check('peer_auth: a null section is malformed like every other section',
+    m.connectorResourceStatus() === null);
+  fake.resource = (): string => resourceDoc({});
+
   // -- valid values render as their own decimal text ------------------------
   const resourceSample = m.nativeResourceSample(snap);
   check('resource: a valid snapshot renders every leaf as its own text',
@@ -361,7 +438,7 @@ try {
     (() => {
       const na = m.nativeResourceSample(null);
       const keys = Object.keys(na);
-      return keys.length === 22 && keys.every((k: string) => na[k] === 'na');
+      return keys.length === 26 && keys.every((k: string) => na[k] === 'na');
     })());
 
   // -- malformed documents are null, never a throw --------------------------
@@ -565,7 +642,9 @@ try {
       'conn_state', 'conn_starts', 'conn_stops', 'ice_available', 'ice_sessions', 'ice_live',
       'ice_stopped', 'ice_fds', 'icesock_ready', 'icesock_queued', 'icesock_taken',
       'supply_installed', 'supply_pending', 'supply_queued', 'relay_ready', 'relay_lanes',
-      'relay_opens', 'relay_foreign', 'dns_pending']]
+      'relay_opens', 'relay_foreign', 'dns_pending',
+      'peer_auth_enabled', 'peer_auth_has_key', 'peer_auth_bound_token',
+      'peer_auth_relay_protocol']]
   ];
   // 0.0.26 gap 2: the VPN_* lifecycle markers mirrored into the app log by
   // `diagLifecycleMarker` — the event name is the marker lowercased (never a
@@ -634,23 +713,63 @@ try {
     'relay_opens': tickSample.relay_opens, 'relay_foreign': tickSample.relay_foreign,
     'dns_pending': tickSample.dns_pending
   };
+  const partC: Record<string, string | number> = {
+    'stage': 'peer_auth', 'seq': 3,
+    'peer_auth_enabled': tickSample.peer_auth_enabled,
+    'peer_auth_has_key': tickSample.peer_auth_has_key,
+    'peer_auth_bound_token': tickSample.peer_auth_bound_token,
+    'peer_auth_relay_protocol': tickSample.peer_auth_relay_protocol
+  };
   const recordA = core.buildRecord(ts, 42, 'vpn', 'native_resource_sample', partA, false);
   const recordB = core.buildRecord(ts, 42, 'vpn', 'native_resource_sample', partB, false);
+  const recordC = core.buildRecord(ts, 42, 'vpn', 'native_resource_sample', partC, false);
   check('each native_resource_sample part is bounded and unterminated (nothing cut)',
     recordA.length < core.MAX_LINE_CHARS && recordB.length < core.MAX_LINE_CHARS &&
-    recordA.indexOf('~') < 0 && recordB.indexOf('~') < 0 &&
-    Object.keys(partA).length <= 16 && Object.keys(partB).length <= 16,
-    `${recordA.length}/${recordB.length}`);
-  const emittedKeys: string[] = Object.keys(partA).concat(Object.keys(partB));
-  check('every scalar leaf of the native schema is emitted across the two parts',
+    recordC.length < core.MAX_LINE_CHARS &&
+    recordA.indexOf('~') < 0 && recordB.indexOf('~') < 0 && recordC.indexOf('~') < 0 &&
+    Object.keys(partA).length <= 16 && Object.keys(partB).length <= 16 &&
+    Object.keys(partC).length <= 16,
+    `${recordA.length}/${recordB.length}/${recordC.length}`);
+  const emittedKeys: string[] = Object.keys(partA).concat(Object.keys(partB)).concat(
+    Object.keys(partC));
+  check('every scalar leaf of the native schema is emitted across the three parts',
     RESOURCE_LEAVES.every((k: string) => emittedKeys.indexOf(k) >= 0) &&
-    RESOURCE_LEAVES.length === 22 && emittedKeys.length === 22 + 4,
+    PEER_AUTH_LEAVES.every((k: string) => emittedKeys.indexOf(k) >= 0) &&
+    RESOURCE_LEAVES.length === 22 && PEER_AUTH_LEAVES.length === 4 &&
+    emittedKeys.length === 22 + 4 + 6,
     RESOURCE_LEAVES.filter((k: string) => emittedKeys.indexOf(k) < 0).join(','));
-  check('the two parts correlate by the record envelope and are labelled stage/seq',
+  check('the three parts correlate by the record envelope and are labelled stage/seq',
     recordA.indexOf('role=vpn event=native_resource_sample') >= 0 &&
     recordB.indexOf('role=vpn event=native_resource_sample') >= 0 &&
+    recordC.indexOf('role=vpn event=native_resource_sample') >= 0 &&
     recordA.indexOf(' seq=1 stage=connector') >= 0 &&
-    recordB.indexOf(' seq=2 stage=transport') >= 0);
+    recordB.indexOf(' seq=2 stage=transport') >= 0 &&
+    recordC.indexOf(' seq=3 stage=peer_auth') >= 0);
+  // The four peer-auth leaves are NAMED after credentials but carry booleans +
+  // one enum token by construction (client/core/src/connector.rs
+  // `peer_auth_json`). This is the end-to-end guard the device report asked
+  // for: core document -> projection -> flat sample -> normalizeValue must keep
+  // the real leaf values instead of the redaction heuristic hiding them.
+  check('the peer_auth part reaches the record with its real leaf values, never redacted',
+    recordC === 'ts=' + ts + ' pid=42 role=vpn event=native_resource_sample ' +
+      'peer_auth_bound_token=true peer_auth_enabled=true peer_auth_has_key=true ' +
+      'peer_auth_relay_protocol=v2 seq=3 stage=peer_auth\n', recordC);
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: false, has_key: false, bound_token_present: false,
+      relay_protocol: 'v1' }
+  });
+  const offTick = m.nativeResourceSample(m.connectorResourceStatus());
+  fake.resource = (): string => resourceDoc({});
+  const recordOff = core.buildRecord(ts, 42, 'vpn', 'native_resource_sample',
+    { 'stage': 'peer_auth', 'seq': 3,
+      'peer_auth_enabled': offTick.peer_auth_enabled,
+      'peer_auth_has_key': offTick.peer_auth_has_key,
+      'peer_auth_bound_token': offTick.peer_auth_bound_token,
+      'peer_auth_relay_protocol': offTick.peer_auth_relay_protocol }, false);
+  check('an all-off peer_auth part keeps false/false/false/v1 end to end',
+    recordOff === 'ts=' + ts + ' pid=42 role=vpn event=native_resource_sample ' +
+      'peer_auth_bound_token=false peer_auth_enabled=false peer_auth_has_key=false ' +
+      'peer_auth_relay_protocol=v1 seq=3 stage=peer_auth\n', recordOff);
 
   // =========================================================================
   // (4) the extension wiring (source pins — the extension is not importable)
@@ -778,6 +897,12 @@ try {
     resourceMethod.includes('nativeResourceSample(connectorResourceStatus())') &&
     extText.split('connectorResourceStatus(').length === 2 &&
     extText.split('nativeResourceSample(').length === 2);
+  check('the peer_auth leaves ride a THIRD native_resource_sample part (stage/seq pinned)',
+    resourceMethod.split("diagMilestone('native_resource_sample'").length === 4 &&
+    resourceMethod.includes("'stage': 'peer_auth', 'seq': 3") &&
+    resourceMethod.includes("'peer_auth_enabled': sample.peer_auth_enabled") &&
+    resourceMethod.includes(
+      "'peer_auth_relay_protocol': sample.peer_auth_relay_protocol"));
   // STAGE 4 (official-alignment audit §2.7): the retired ICE socket pool took
   // its own 4 s top-up timer with it. 0.0.27 then replaced the 100 ms
   // socket-supply tick: the supply is event-driven now (the core's own enqueue
@@ -901,8 +1026,8 @@ try {
   check('every wired milestone name is the exact token the record pins above',
     milestones.every((mm: [string, string[]]) =>
       extText.includes(`'${mm[0]}'`)));
-  check('the wired milestone surface is exactly the 25 reviewed names / 30 helper calls',
-    milestones.length === 25 && extText.split('this.diagMilestone(').length === 31);
+  check('the wired milestone surface is exactly the 25 reviewed names / 31 helper calls',
+    milestones.length === 25 && extText.split('this.diagMilestone(').length === 32);
   check('every mirrored lifecycle marker is really wired into the extension',
     mirroredMarkers.every((mk: string) =>
       extText.includes(`this.diagLifecycleMarker('${mk}'`)));

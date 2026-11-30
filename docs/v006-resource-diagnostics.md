@@ -57,13 +57,14 @@
 
 - §1 的 9 个新读数接在**既有的** 60 s `mem_sample` 上（`NetBirdDiagnostics` / `NetBirdDiagnosticsCore`），没有新增定时器。
 - 原生端点 `connector_resource_status()`（006 additive，只读、非阻塞）的消费方**已落地**：VPN 扩展把它挂在**已有的** 60 s 写入器状态节拍上（`PHONE_LOG_STATUS_SAMPLE_MS = 60000`：`samplePhoneLogStatus()` → `sampleNativeResourceStatus()`），不做每 5 s 采样、不新增间隔。
-- 该快照是**两条**记录、不是一条：22 个标量叶子装不进单条有界行（超出 `MAX_LINE_CHARS` 会被记录构造器静默截断），故按 `stage=connector|seq=1` 与 `stage=transport|seq=2` 分成两条 `native_resource_sample`。字段名按原生分区加前缀；两段合计正好 22 个叶子，另加各自的 `stage`/`seq`。
+- 该快照是**三条**记录、不是一条：26 个标量叶子装不进单条有界行（超出 `MAX_LINE_CHARS` 会被记录构造器静默截断），故按 `stage=connector|seq=1`（既有 22 个叶子中的前 11 个）、`stage=transport|seq=2`（后 11 个）与 `stage=peer_auth|seq=3`（4 个 L5 peer-auth 叶子）分成三条 `native_resource_sample`。字段名按原生分区加前缀；三段合计正好 26 个叶子，另加各自的 `stage`/`seq`；同一 60 s 拍的三条记录靠记录信封（`ts` / `pid`）与 `seq` 关联。
 - 读取走 `NetBirdConnector.ets` 的防御性包装（`connectorResourceStatus()` / `nativeResourceSample()`）：导出缺失、抛错或文档不可解析 → 整份 `null` → 每个叶子渲染显式 `na`，绝不编造 `0`/`false`。
 
 ### 5.2 两份 schema（按当前代码）
 
-- **原生文档**：`connector`（present / generation / running / state / starts_total / stops_total）、`ice`（available / sessions_present / sessions_live / sessions_stopped / live_local_sockets）、`ice_sockets`（available / queued / taken）、`socket_supply`（installed / pending / queued）、`relay_carrier`（available / attached_lanes / pending_opens / foreign_clients）、`dns_lookups`（pending_receivers），共 **22 个标量叶子**。每个叶子独立 `try_lock`、非阻塞，忙则 `null`（未知），从不给假 `0`；`present:false`（未安装 connector）是已知的全零状态。
-- **shell 扁平记录**：`native_resource_sample` 两段——seq=1 为 `conn_present` / `conn_gen` / `conn_running` / `conn_state` / `conn_starts` / `conn_stops` / `ice_available` / `ice_sessions` / `ice_live` / `ice_stopped` / `ice_fds`；seq=2 为 `icesock_ready` / `icesock_queued` / `icesock_taken` / `supply_installed` / `supply_pending` / `supply_queued` / `relay_ready` / `relay_lanes` / `relay_opens` / `relay_foreign` / `dns_pending`。全部在该事件的公开字段白名单内。
+- **原生文档**：`connector`（present / generation / running / state / starts_total / stops_total）、`ice`（available / sessions_present / sessions_live / sessions_stopped / live_local_sockets）、`ice_sockets`（available / queued / taken）、`socket_supply`（installed / pending / queued）、`relay_carrier`（available / attached_lanes / pending_opens / foreign_clients）、`dns_lookups`（pending_receivers）、`peer_auth`（enabled / has_key / bound_token_present / relay_protocol；L5，旧 core 整段缺席），共 **26 个标量叶子**。每个叶子独立 `try_lock`、非阻塞，忙则 `null`（未知），从不给假 `0`；`present:false`（未安装 connector）是已知的全零状态。
+- **shell 扁平记录**：`native_resource_sample` 三段——seq=1 为 `conn_present` / `conn_gen` / `conn_running` / `conn_state` / `conn_starts` / `conn_stops` / `ice_available` / `ice_sessions` / `ice_live` / `ice_stopped` / `ice_fds`；seq=2 为 `icesock_ready` / `icesock_queued` / `icesock_taken` / `supply_installed` / `supply_pending` / `supply_queued` / `relay_ready` / `relay_lanes` / `relay_opens` / `relay_foreign` / `dns_pending`；seq=3（`stage=peer_auth`）为 `peer_auth_enabled` / `peer_auth_has_key` / `peer_auth_bound_token` / `peer_auth_relay_protocol`。全部在该事件的公开字段白名单内。
+- **peer-auth 四个叶子（seq=3）**：`peer_auth_enabled` 是启动配置的 `peer_auth_enabled` 开关（按 generation 固定）；`peer_auth_has_key` 表示该 generation 确实持有身份私钥（开关打开且 key 在场）；`peer_auth_bound_token` 表示最近一次下发的 relay 配置带了绑定 `authToken`；`peer_auth_relay_protocol` 是已安装 relay 凭据声明的协议——`v1` = legacy、`v2` = 绑定 token，`na` = 没有 relay 客户端 / 已停止 / 槽忙（未来新增的 token 原样写出，不压成 `na`）。**只有布尔与一个协议 token，绝不含私钥、token 本身或任何签名材料。** 旧 core 整段缺席时四个叶子全部 `na`（未知）；`present:false`（未安装 connector）是**诚实的开关关**——前三个叶子为 `false`，只有 `relay_protocol` 仍为 `na`（没有 relay 客户端可报）。该段的键集按四键精确校验，多键或少键都视为文档结构不符、整份快照被拒。
 
 ### 5.3 原生导出已随包
 
@@ -94,6 +95,6 @@
 - `client/entry/src/main/ets/vpnextensionability/NetBirdDiagnostics.ets` / `NetBirdDiagnosticsCore.ets`
 - `client/entry/src/main/ets/vpnextensionability/NetBirdConnector.ets`（`connectorResourceStatus` / `nativeResourceSample` 包装）
 - `client/entry/src/main/ets/vpnextensionability/NetBirdVpnExtensionAbility.ets`（`sampleNativeResourceStatus` 60 s 挂载、`vpn_destroy_phase`）
-- `client/entry/selfcheck/run-diagnostics.mts` / `run-phone-log.mts`（006 桥面字段白名单与两条记录）
+- `client/entry/selfcheck/run-diagnostics.mts` / `run-phone-log.mts`（006 桥面字段白名单与三条记录）
 - `client/core/src/connector.rs`（`connector_resource_status_json`）、`client/core/src/napi.rs`（属性注册）、`client/core/tests/connector_resource_status.rs`
 - `docs/phone-diagnostics-background.md` §1.4（字段契约）、§1.8 / §1.10（marker 与接线）、`docs/app-install-version-policy.md`（版本口径）

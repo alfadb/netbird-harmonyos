@@ -43,6 +43,15 @@
 //!   §3.3). `reject_auth` config reproduces the upstream failure mode: NO
 //!   response, direct close (§3.4). Success answers `AuthResponse` with the
 //!   configured instance URL.
+//! - Auth v2 / peer-auth (§3.1-§3.2/§3.6, L4b): when
+//!   [`TestServerConfig::peer_auth`] is set, a v2 Auth envelope is verified
+//!   like `relay/server/handshake.go:126-176` — Management token signature by
+//!   keyID, expiry, proof signature over
+//!   `(service=Relay, token, ts, hostname)`, optional hostname allow-list and
+//!   ±10 min skew, and `HashID(wgPub) == peerID`. Success answers the v2
+//!   `AuthResponse` envelope and stamps every later frame with v2; any
+//!   failure closes the socket with no response (spec §3.6). `peer_auth`
+//!   `None` is the pre-L4 server: v2 is refused, v1 only.
 //! - Subscribe/PeersOnline (§4.1): offline targets register interest and
 //!   stay SILENT until the peer authenticates (blocking-wait semantics, no
 //!   negative ack). Legacy mode additionally answers already-online targets
@@ -113,11 +122,61 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 use crate::relay::{
-    Frame, PeerId, RelayError, MAX_MESSAGE_SIZE, MSG_AUTH, MSG_AUTH_RESPONSE, MSG_CLOSE,
-    MSG_HEALTH_CHECK, MSG_PEERS_ONLINE, MSG_PEERS_WENT_OFFLINE, MSG_SUBSCRIBE_PEER_STATE,
-    MSG_TRANSPORT, MSG_UNSUBSCRIBE_PEER_STATE, TOKEN_SIGNATURE_LEN,
+    decode_proof_extension, Frame, PeerId, ProtocolVersion, RelayError, MAX_MESSAGE_SIZE, MSG_AUTH,
+    MSG_AUTH_RESPONSE, MSG_CLOSE, MSG_HEALTH_CHECK, MSG_PEERS_ONLINE, MSG_PEERS_WENT_OFFLINE,
+    MSG_SUBSCRIBE_PEER_STATE, MSG_TRANSPORT, MSG_UNSUBSCRIBE_PEER_STATE, PROTOCOL_V1, PROTOCOL_V2,
+    RelayProof, TOKEN_SIGNATURE_LEN,
 };
 use crate::ws::accept_key;
+
+/// Token signature domain-separation context (`shared/peerauth/token.go:23`).
+const TOKEN_CONTEXT: &[u8] = b"netbird-peer-auth-token-v1";
+/// Bound-token payload offset: `algo 1 + signature 64` (`token.go:25-29`).
+const TOKEN_PAYLOAD_START: usize = 1 + 64;
+/// Bound-token field offsets inside the payload: keyID 4, expiry 8, wgPub 32,
+/// authPub 32 (`token.go:25-29`).
+const TOKEN_OFFSET_KEY_ID: usize = TOKEN_PAYLOAD_START;
+const TOKEN_OFFSET_EXPIRY: usize = TOKEN_OFFSET_KEY_ID + 4;
+const TOKEN_OFFSET_WG_PUB: usize = TOKEN_OFFSET_EXPIRY + 8;
+const TOKEN_OFFSET_AUTH_PUB: usize = TOKEN_OFFSET_WG_PUB + 32;
+
+/// Peer-auth proof timestamp skew when [`PeerAuthVerifier::check_time`] is on
+/// (`shared/peerauth/verifier.go:11-13`: 10 minutes).
+pub const PEER_AUTH_MAX_SKEW_SECS: u64 = 600;
+
+/// Static peer-auth verifier config for the fake relay server — the Rust
+/// replay of `relay/server/handshake.go:126-176` (spec §7.1). Tests hold the
+/// Management signing key themselves and configure its public key here, so
+/// the whole token→proof→peerID chain is verified against real Ed25519
+/// signatures without any Go binary.
+#[derive(Clone, Default)]
+pub struct PeerAuthVerifier {
+    /// keyID (u32be from the token) → Management Ed25519 public key (32 B).
+    pub management_keys: HashMap<u32, [u8; 32]>,
+    /// Accepted proof hostnames (bare, no port); empty = skip the check
+    /// (upstream `--peer-auth-hostnames` semantics, `proof.go:63-67`).
+    pub hostnames: Vec<String>,
+    /// `--peer-auth-required`: a v1 (legacy) Auth is refused instead of
+    /// falling back to the HMAC path.
+    pub required: bool,
+    /// `--peer-auth-check-time`: enforce the ±10 min proof skew.
+    pub check_time: bool,
+    /// Clock pin for tests driving the client on a virtual clock; `None` =
+    /// real system time (what a production relay would use).
+    pub now_unix: Option<u64>,
+}
+
+impl std::fmt::Debug for PeerAuthVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerAuthVerifier")
+            .field("key_ids", &self.management_keys.keys().collect::<Vec<_>>())
+            .field("hostnames", &self.hostnames)
+            .field("required", &self.required)
+            .field("check_time", &self.check_time)
+            .field("now_unix", &self.now_unix)
+            .finish()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // public config / handle / stats
@@ -184,6 +243,10 @@ pub struct TestServerConfig {
     /// were written against: online targets register no interest, and the
     /// single interest table is consumed by the first event that fires.
     pub faithful_presence: bool,
+    /// L4b peer-auth verifier (spec §7.1). `None` = the pre-L4 server: a v2
+    /// Auth envelope is refused (silent close), so v1 is the only handshake
+    /// — exactly the upstream server without `--peer-auth-public-keys`.
+    pub peer_auth: Option<PeerAuthVerifier>,
 }
 
 impl Default for TestServerConfig {
@@ -195,6 +258,7 @@ impl Default for TestServerConfig {
             server_healthcheck_interval: None,
             op_timeout: Duration::from_secs(30),
             faithful_presence: true,
+            peer_auth: None,
         }
     }
 }
@@ -217,6 +281,18 @@ pub struct ServerStats {
     pub pre_auth_drops: u64,
     /// Auth attempts rejected (silent close, spec §3.4).
     pub auth_rejected: u64,
+    /// L4b: v2 handshakes that failed token/proof/peerID verification.
+    pub v2_auth_rejected: u64,
+    /// L4b/L5: v2 handshakes that PASSED the full bound-token verification
+    /// (proof that a reconnect/credential upgrade actually went through the
+    /// v2 path rather than being counted only as a TCP accept). Two names for
+    /// the same counter: `v2_auth_ok` is read by the L5 truth table,
+    /// `v2_auth_accepted` by the credential-withdrawal tests.
+    pub v2_auth_ok: u64,
+    pub v2_auth_accepted: u64,
+    /// L4b: static shape token naming the last v2 verification failure
+    /// (no token or signature bytes, ever).
+    pub last_peer_auth_error: Option<&'static str>,
     /// Payload bytes forwarded to online destinations (§4.2).
     pub transport_bytes_forwarded: u64,
     /// Transport frames silently dropped because the destination was offline.
@@ -246,6 +322,10 @@ struct ConnEntry {
     outbound: UnboundedSender<ConnMsg>,
     /// Control plane into the connection's read loop.
     ctrl: UnboundedSender<Ctrl>,
+    /// Protocol version selected for this connection, so broadcasts
+    /// (PeersOnline/PeersWentOffline) can be stamped per recipient
+    /// (`SelectVersion` per connection, `relay/server/peer.go`).
+    version: ProtocolVersion,
 }
 
 /// Server→client WS message (server frames are never masked, RFC 6455 §5.1).
@@ -519,9 +599,21 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 /// Per-connection state.
-#[derive(Default)]
 struct ConnState {
     peer: Option<PeerId>,
+    /// Version selected for this connection (v1 unless a v2 Auth was
+    /// verified): every server frame to this client is stamped with it
+    /// (`ValidateConnectionVersion`, message.go:264-274).
+    version: ProtocolVersion,
+}
+
+impl Default for ConnState {
+    fn default() -> Self {
+        ConnState {
+            peer: None,
+            version: ProtocolVersion::V1,
+        }
+    }
 }
 
 /// What the read loop should do next.
@@ -584,7 +676,11 @@ async fn run_conn(mut stream: TcpStream, shared: Arc<Shared>) {
         let mut reg = shared.registry.lock().expect("registry lock");
         reg.conns.insert(
             conn_id,
-            ConnEntry { outbound: out_tx.clone(), ctrl: ctrl_tx.clone() },
+            ConnEntry {
+                outbound: out_tx.clone(),
+                ctrl: ctrl_tx.clone(),
+                version: ProtocolVersion::V1,
+            },
         );
     }
     let writer = tokio::spawn(writer_task(wr, out_rx, shared.config.op_timeout));
@@ -717,29 +813,32 @@ fn unregister_conn(shared: &Shared, conn_id: u64) {
 /// pre-faithful single-table semantics: deliver + consume wholesale (the
 /// `exclude_conn` source-suppression is faithful-only).
 fn fire_came_online(shared: &Shared, peer: &PeerId, exclude_conn: Option<u64>) {
-    let Ok(payload) = (Frame::PeersOnline { peer_ids: vec![peer.clone()] }).encode() else {
-        return;
-    };
-    let targets: Vec<UnboundedSender<ConnMsg>> = {
+    let targets: Vec<(UnboundedSender<ConnMsg>, ProtocolVersion)> = {
         let mut reg = shared.registry.lock().expect("registry lock");
-        if shared.config.faithful_presence {
+        let ids: Vec<u64> = if shared.config.faithful_presence {
             reg.interest_online
                 .remove(peer)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|c| Some(*c) != exclude_conn)
-                .filter_map(|c| reg.conns.get(&c).map(|e| e.outbound.clone()))
                 .collect()
         } else {
             reg.interest
                 .remove(peer)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|c| reg.conns.get(&c).map(|e| e.outbound.clone()))
                 .collect()
-        }
+        };
+        ids.into_iter()
+            .filter_map(|c| reg.conns.get(&c).map(|e| (e.outbound.clone(), e.version)))
+            .collect()
     };
-    for tx in targets {
+    for (tx, version) in targets {
+        let Ok(payload) =
+            (Frame::PeersOnline { peer_ids: vec![peer.clone()] }).encode_with_version(version)
+        else {
+            continue;
+        };
         let _ = tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload: payload.clone() });
     }
 }
@@ -750,17 +849,11 @@ fn fire_came_online(shared: &Shared, peer: &PeerId, exclude_conn: Option<u64>) {
 /// single-table entry (pre-faithful fake-server behavior). The caller
 /// guarantees `peer` is actually offline.
 fn fire_went_offline(shared: &Shared, peer: &PeerId) {
-    let Ok(payload) = (Frame::PeersWentOffline { peer_ids: vec![peer.clone()] }).encode() else {
-        return;
-    };
-    let targets: Vec<UnboundedSender<ConnMsg>> = {
+    let targets: Vec<(UnboundedSender<ConnMsg>, ProtocolVersion)> = {
         let mut reg = shared.registry.lock().expect("registry lock");
-        if shared.config.faithful_presence {
+        let ids: Vec<u64> = if shared.config.faithful_presence {
             match reg.interest_offline.get(peer) {
-                Some(waiters) => waiters
-                    .iter()
-                    .filter_map(|c| reg.conns.get(c).map(|e| e.outbound.clone()))
-                    .collect(),
+                Some(waiters) => waiters.clone(),
                 None => Vec::new(),
             }
         } else {
@@ -768,13 +861,159 @@ fn fire_went_offline(shared: &Shared, peer: &PeerId) {
                 .remove(peer)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|c| reg.conns.get(&c).map(|e| e.outbound.clone()))
                 .collect()
-        }
+        };
+        ids.into_iter()
+            .filter_map(|c| reg.conns.get(&c).map(|e| (e.outbound.clone(), e.version)))
+            .collect()
     };
-    for tx in targets {
+    for (tx, version) in targets {
+        let Ok(payload) =
+            (Frame::PeersWentOffline { peer_ids: vec![peer.clone()] }).encode_with_version(version)
+        else {
+            continue;
+        };
         let _ = tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload: payload.clone() });
     }
+}
+
+/// Management key ID of a peer-auth public key: first 4 bytes of its SHA-256
+/// (`Ed25519KeyID`, `token.go:68-72`).
+pub fn peer_auth_key_id(public_key: &[u8; 32]) -> u32 {
+    let digest = crate::util::sha256(public_key);
+    u32::from_be_bytes(digest[..4].try_into().expect("sha256 is 32 bytes"))
+}
+
+/// Sign a 141-byte bound token exactly like Management
+/// (`IssueEd25519Token` + `issue`, `token.go:88-93`/`155-189`), from a
+/// fabricated test seed. The peer's WireGuard public key and auth public key
+/// are bound into the token, which is what makes
+/// `HashID(WGPub) == peerID` and the proof's `authPub` verifiable.
+pub fn issue_bound_token(
+    seed: &[u8; 32],
+    expiry_unix: u64,
+    wg_pub: &[u8; 32],
+    auth_pub: &[u8; 32],
+) -> Vec<u8> {
+    use ring::signature::KeyPair as _;
+    let keypair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+        .expect("a 32-byte seed is always an Ed25519 key");
+    let management_pub: [u8; 32] =
+        keypair.public_key().as_ref().try_into().expect("32-byte Ed25519 public key");
+    let mut token = vec![0u8; TOKEN_OFFSET_AUTH_PUB + 32];
+    token[0] = crate::peer_auth::ALGO_ED25519;
+    token[TOKEN_OFFSET_KEY_ID..TOKEN_OFFSET_EXPIRY]
+        .copy_from_slice(&peer_auth_key_id(&management_pub).to_be_bytes());
+    token[TOKEN_OFFSET_EXPIRY..TOKEN_OFFSET_WG_PUB].copy_from_slice(&expiry_unix.to_be_bytes());
+    token[TOKEN_OFFSET_WG_PUB..TOKEN_OFFSET_AUTH_PUB].copy_from_slice(wg_pub);
+    token[TOKEN_OFFSET_AUTH_PUB..].copy_from_slice(auth_pub);
+    // tokenSignedMessage = context || algo || payload (token.go:183-189).
+    let mut signed = Vec::with_capacity(TOKEN_CONTEXT.len() + 1 + 76);
+    signed.extend_from_slice(TOKEN_CONTEXT);
+    signed.push(crate::peer_auth::ALGO_ED25519);
+    signed.extend_from_slice(&token[TOKEN_PAYLOAD_START..]);
+    token[1..TOKEN_PAYLOAD_START].copy_from_slice(keypair.sign(&signed).as_ref());
+    token
+}
+
+/// Verify a v2 bound-token handshake exactly like
+/// `relay/server/handshake.go:126-176` (spec §3.6): the Management key set
+/// itself (`keys.Validate()`), the token signature with the key named by keyID,
+/// expiry, then upstream `VerifyProof` in ORDER — skew, **the wire host must
+/// already be normalized**, allow-list (each entry normalized with the SAME
+/// rule), proof signature — plus the `HashID(wgPub) == peerID` binding. On
+/// failure returns a static shape token — never any token/signature bytes.
+///
+/// The caller has ALREADY parsed the extension area (upstream parses it before
+/// any token work, `handshake.go:126-134`); a frame with no proof never reaches
+/// this function, exactly like upstream's `ErrNoProof` → `validateLegacy` branch.
+fn verify_bound_auth(
+    verifier: &PeerAuthVerifier,
+    peer_id: &PeerId,
+    token: &[u8],
+    proof: &RelayProof,
+    now_unix: u64,
+) -> Result<(), &'static str> {
+    use ring::signature::{UnparsedPublicKey, ED25519};
+
+    // `VerifyToken` starts with `keys.Validate()` (`token.go:126-129`): a
+    // verifier holding NO Management key is a configuration error
+    // (`ErrKeyConfig`), NOT an unknown-key-id verdict on this token.
+    if verifier.management_keys.is_empty() {
+        return Err("keys-not-configured");
+    }
+    if token.len() < TOKEN_OFFSET_AUTH_PUB + 32 {
+        return Err("token-short");
+    }
+    if token[0] != crate::peer_auth::ALGO_ED25519 {
+        return Err("token-algo");
+    }
+    let key_id = u32::from_be_bytes(
+        token[TOKEN_OFFSET_KEY_ID..TOKEN_OFFSET_EXPIRY]
+            .try_into()
+            .expect("4-byte key id"),
+    );
+    let Some(management_pub) = verifier.management_keys.get(&key_id) else {
+        return Err("unknown-key-id");
+    };
+    // The signed token message is `context || algo || payload` over the 76
+    // payload bytes; the keyID is only a lookup hint, never trusted alone.
+    let mut signed = Vec::with_capacity(TOKEN_CONTEXT.len() + 1 + 76);
+    signed.extend_from_slice(TOKEN_CONTEXT);
+    signed.push(crate::peer_auth::ALGO_ED25519);
+    signed.extend_from_slice(&token[TOKEN_PAYLOAD_START..]);
+    UnparsedPublicKey::new(&ED25519, management_pub)
+        .verify(&signed, &token[1..TOKEN_PAYLOAD_START])
+        .map_err(|_| "bad-token-signature")?;
+    let expiry = u64::from_be_bytes(
+        token[TOKEN_OFFSET_EXPIRY..TOKEN_OFFSET_WG_PUB]
+            .try_into()
+            .expect("8-byte expiry"),
+    );
+    if now_unix >= expiry {
+        return Err("token-expired");
+    }
+    // Upstream `VerifyProof` order (`proof.go:57-79`): the ±10 min skew FIRST,
+    // then the "the wire host is already normalized" rule (`host != p.Hostname`
+    // ⇒ ErrMalformedHost), then the allow-list, then the signature.
+    if verifier.check_time && now_unix.abs_diff(proof.timestamp_secs) > PEER_AUTH_MAX_SKEW_SECS {
+        return Err("stale-proof");
+    }
+    match crate::peer_auth::normalize_proof_host(&proof.host) {
+        Ok(host) if host == proof.host => {}
+        // A proof for a spelling the signer's own normalizer would rewrite is
+        // refused no matter what the allow-list says.
+        _ => return Err("host-not-normalized"),
+    }
+    // `containsHost` normalizes EVERY entry with the same rule before
+    // comparing (`proof.go:119-129`).
+    if !verifier.hostnames.is_empty()
+        && !verifier.hostnames.iter().any(|entry| {
+            crate::peer_auth::normalize_proof_host(entry).ok().as_deref() == Some(&proof.host)
+        })
+    {
+        return Err("host-mismatch");
+    }
+    let auth_pub = &token[TOKEN_OFFSET_AUTH_PUB..TOKEN_OFFSET_AUTH_PUB + 32];
+    // A host that cannot be encoded (over 255 bytes) makes the proof message
+    // unassemblable: refuse the handshake instead of panicking (blocker B).
+    let msg = crate::peer_auth::build_proof_message(
+        crate::peer_auth::SERVICE_RELAY,
+        token,
+        proof.timestamp_secs,
+        &proof.host,
+    )
+    .map_err(|_| "malformed-proof-host")?;
+    UnparsedPublicKey::new(&ED25519, auth_pub)
+        .verify(&msg, &proof.signature)
+        .map_err(|_| "bad-proof-signature")?;
+    // handshake.go:166-176: the peerID the client presented must BE the hash
+    // id of the WireGuard key the token vouches for.
+    let wg_b64 = crate::util::base64(&token[TOKEN_OFFSET_WG_PUB..TOKEN_OFFSET_AUTH_PUB]);
+    if &PeerId::from_wg_pubkey_string(&wg_b64) != peer_id {
+        return Err("peer-id-mismatch");
+    }
+    Ok(())
 }
 
 /// Dispatch one decoded relay frame. Returns `true` when the connection must
@@ -786,7 +1025,15 @@ fn handle_relay_frame(
     conn: &mut ConnState,
     bytes: &[u8],
 ) -> bool {
-    let frame = match Frame::decode(bytes) {
+    // The first byte is the version; the rest of the frame must be parsed
+    // with it (`ReadVersion` + `ValidateConnectionVersion`,
+    // message.go:220-274). A connection with no established version accepts
+    // either advertised version for its first Auth frame.
+    let Some(version) = bytes.first().and_then(|b| ProtocolVersion::from_byte(*b)) else {
+        shared.bump_stats(|s| s.bad_frames_rx += 1);
+        return true;
+    };
+    let frame = match Frame::decode_with_version(bytes, version) {
         Ok(frame) => frame,
         Err(RelayError::UnknownType(_)) => {
             // upstream server disconnects on unknown types (peer.go:104-108)
@@ -798,7 +1045,7 @@ fn handle_relay_frame(
             return true;
         }
     };
-    if !matches!(frame, Frame::Auth { .. }) && conn.peer.is_none() {
+    if !matches!(frame, Frame::Auth { .. } | Frame::AuthV2 { .. }) && conn.peer.is_none() {
         // Auth must be the FIRST frame (relay/server/handshake.go); the
         // upstream probe branch silently closes everything else pre-auth.
         shared.bump_stats(|s| s.pre_auth_drops += 1);
@@ -810,6 +1057,15 @@ fn handle_relay_frame(
             if shared.config.reject_auth {
                 shared.bump_stats(|s| s.auth_rejected += 1);
                 return true; // §3.4: NO response — silent close
+            }
+            // `--peer-auth-required` (handshake.go:154-162): a legacy Auth
+            // carrying no proof is refused, never downgraded.
+            if shared.config.peer_auth.as_ref().is_some_and(|verifier| verifier.required) {
+                shared.bump_stats(|s| {
+                    s.auth_rejected += 1;
+                    s.last_peer_auth_error = Some("peer-auth-required");
+                });
+                return true;
             }
             // Frame::decode validated the token structure (algo byte, 32B
             // raw signature, non-empty ASCII payload). Upstream additionally
@@ -826,8 +1082,12 @@ fn handle_relay_frame(
                 reg.conn_peer.insert(conn_id, peer_id.clone());
                 // A real connection replaces any control-plane fiction.
                 reg.scripted_online.remove(&peer_id);
+                if let Some(entry) = reg.conns.get_mut(&conn_id) {
+                    entry.version = ProtocolVersion::V1;
+                }
             }
             conn.peer = Some(peer_id.clone());
+            conn.version = ProtocolVersion::V1;
             // §5: server-initiated HealthCheck sender (configurable cadence;
             // upstream sends every 25s). Exits when the connection's writer
             // goes away (send fails → break).
@@ -869,7 +1129,127 @@ fn handle_relay_frame(
             fire_came_online(shared, &peer_id, exclude);
             false
         }
-        Frame::AuthResponse { .. } => {
+        Frame::AuthV2 { peer_id, token, ext } => {
+            shared.bump_stats(|s| s.frames_rx_by_type[MSG_AUTH as usize] += 1);
+            if shared.config.reject_auth {
+                shared.bump_stats(|s| s.auth_rejected += 1);
+                return true;
+            }
+            // Upstream parses the extension area FIRST and branches on
+            // `ErrNoProof` before it looks at the verifier at all
+            // (`handshake.go:126-146`).
+            let proof = match decode_proof_extension(&ext) {
+                Ok(Some(proof)) => proof,
+                // No proof entry = the "legacy client" signal. Upstream runs
+                // `validateLegacy`: `--peer-auth-required` refuses it, and
+                // otherwise the HMAC validator judges the (here: bound,
+                // algo=2) token — which it cannot accept. The DIAGNOSTIC names
+                // which policy decided, so this branch stays distinguishable
+                // from a damaged proof (`malformed-extension`).
+                Ok(None) => {
+                    let reason = if shared
+                        .config
+                        .peer_auth
+                        .as_ref()
+                        .is_some_and(|verifier| verifier.required)
+                    {
+                        "peer-auth-required"
+                    } else {
+                        "legacy-token-invalid"
+                    };
+                    shared.bump_stats(|s| {
+                        s.v2_auth_rejected += 1;
+                        s.last_peer_auth_error = Some(reason);
+                    });
+                    return true;
+                }
+                Err(_) => {
+                    shared.bump_stats(|s| {
+                        s.v2_auth_rejected += 1;
+                        s.last_peer_auth_error = Some("malformed-extension");
+                    });
+                    return true;
+                }
+            };
+            let Some(verifier) = shared.config.peer_auth.as_ref() else {
+                // Upstream `errPeerAuthNotConfigured` (handshake.go:144-146):
+                // a bound-token client presenting a proof to a relay with no
+                // verifier keys.
+                shared.bump_stats(|s| {
+                    s.v2_auth_rejected += 1;
+                    s.last_peer_auth_error = Some("verifier-not-configured");
+                });
+                return true;
+            };
+            let now_unix = verifier.now_unix.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            if let Err(reason) =
+                verify_bound_auth(verifier, &peer_id, token.as_bytes(), &proof, now_unix)
+            {
+                // §3.6: verification failure = NO response, close the socket.
+                shared.bump_stats(|s| {
+                    s.v2_auth_rejected += 1;
+                    s.last_peer_auth_error = Some(reason);
+                });
+                return true;
+            }
+            shared.bump_stats(|s| {
+                s.v2_auth_ok += 1;
+                s.v2_auth_accepted += 1;
+            });
+            {
+                let mut reg = shared.registry.lock().expect("registry lock");
+                reg.peer_conn.insert(peer_id.clone(), conn_id);
+                reg.conn_peer.insert(conn_id, peer_id.clone());
+                reg.scripted_online.remove(&peer_id);
+                if let Some(entry) = reg.conns.get_mut(&conn_id) {
+                    entry.version = ProtocolVersion::V2;
+                }
+            }
+            conn.peer = Some(peer_id.clone());
+            conn.version = ProtocolVersion::V2;
+            if let Some(interval) = shared.config.server_healthcheck_interval {
+                let tx = out_tx.clone();
+                let stats = shared.stats.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(interval);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tick.tick().await;
+                        stats.lock().expect("stats lock").server_healthchecks_sent += 1;
+                        match Frame::HealthCheck.encode_with_version(ProtocolVersion::V2) {
+                            Ok(payload) => {
+                                if tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload }).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            // V2 AuthResponse envelope (message.go:160-181): the selected
+            // version is min(advertised = 2, supported = 2) = 2.
+            let reply = Frame::AuthResponseV2 {
+                instance_url: shared.config.instance_url.clone(),
+                ext: Vec::new(),
+            };
+            match reply.encode_with_version(ProtocolVersion::V2) {
+                Ok(payload) => {
+                    let _ = out_tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload });
+                }
+                Err(_) => return true,
+            }
+            let exclude =
+                if shared.config.faithful_presence { Some(conn_id) } else { None };
+            fire_came_online(shared, &peer_id, exclude);
+            false
+        }
+        Frame::AuthResponse { .. } | Frame::AuthResponseV2 { .. } => {
             // server does not receive this (§8.1 minimal table: ignore)
             shared.bump_stats(|s| s.frames_rx_by_type[MSG_AUTH_RESPONSE as usize] += 1);
             false
@@ -888,7 +1268,7 @@ fn handle_relay_frame(
                 Some(tx) => {
                     // §4.2: the 36B field is REWRITTEN to the SENDER id.
                     let forwarded = Frame::Transport { peer_id: sender, payload: payload.clone() };
-                    match forwarded.encode() {
+                    match forwarded.encode_with_version(conn.version) {
                         Ok(wire) => {
                             let _ = tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload: wire });
                         }
@@ -909,7 +1289,7 @@ fn handle_relay_frame(
         }
         Frame::HealthCheck => {
             shared.bump_stats(|s| s.frames_rx_by_type[MSG_HEALTH_CHECK as usize] += 1);
-            match Frame::HealthCheck.encode() {
+            match Frame::HealthCheck.encode_with_version(conn.version) {
                 Ok(payload) => {
                     let _ = out_tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload });
                 }
@@ -919,7 +1299,7 @@ fn handle_relay_frame(
         }
         Frame::Close => {
             shared.bump_stats(|s| s.frames_rx_by_type[MSG_CLOSE as usize] += 1);
-            if let Ok(payload) = Frame::Close.encode() {
+            if let Ok(payload) = Frame::Close.encode_with_version(conn.version) {
                 let _ = out_tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload });
             }
             true // §4.2: reply Close and end the connection
@@ -958,7 +1338,7 @@ fn handle_relay_frame(
                 }
             }
             if !online.is_empty() {
-                match (Frame::PeersOnline { peer_ids: online }).encode() {
+                match (Frame::PeersOnline { peer_ids: online }).encode_with_version(conn.version) {
                     Ok(payload) => {
                         let _ = out_tx.send(ConnMsg::Ws { opcode: OP_BINARY, payload });
                     }

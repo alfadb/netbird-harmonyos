@@ -133,6 +133,16 @@ function stageRecorded(stage: string, result: string): boolean {
       fields['result'] === result;
   });
 }
+// 0.0.60 V5 de-dupe: a later trigger inside RECOVERY_DEDUPE_WINDOW_MS on an
+// already-recovered generation is recorded through the EXISTING
+// `vpn_recovery_skip` milestone (reason=recently-recovered) — the reviewed
+// milestone surface stays closed.
+function recoverySkipRecorded(reason: string): boolean {
+  return diagEvents().some((e: Record<string, unknown>): boolean => {
+    const fields: Record<string, string> = (e['fields'] as Record<string, string>) ?? {};
+    return e['name'] === 'vpn_recovery_skip' && fields['reason'] === reason;
+  });
+}
 // 0.0.54 data-plane watchdog: the persistent `vpn_dataplane_stale` record —
 // the reason token and how many SECONDS the stale run had lasted.
 function dataPlaneStaleRecorded(reason: string, minAgeSeconds: number): boolean {
@@ -509,10 +519,15 @@ try {
     extText.includes('private recoveryAbort(stage: string, netId: number, epoch: number): void {') &&
     extText.includes("this.diagLifecycleMarker('VPN_NETWORK_RECOVERY_ABORT', `stage=${stage}`)") &&
     extText.includes("`VPN_NETWORK_RECOVERY_ABORT|stage=${stage}|netId=${String(netId)}|`"));
-  check('D4 `networkDirty` is still the recovery bookkeeping and is cleared only by a COMPLETE leg',
-    (recoveryBody.match(/this\.networkDirty = false;/g) ?? []).length === 1 &&
+  check('D4 `networkDirty` is still the recovery bookkeeping: released by a COMPLETE leg, or by the ' +
+    '0.0.60 V5 de-dupe check that VERIFIES this generation was already rebuilt',
+    (recoveryBody.match(/this\.networkDirty = false;/g) ?? []).length === 2 &&
     recoveryBody.indexOf('this.networkDirty = false;') >
-    recoveryBody.indexOf("this.recoveryAbort('spare-socket'"));
+      recoveryBody.indexOf('if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {') &&
+    recoveryBody.indexOf('this.networkDirty = false;') <
+      recoveryBody.indexOf('this.networkRecoveryActive = true;') &&
+    recoveryBody.lastIndexOf('this.networkDirty = false;') >
+      recoveryBody.indexOf("this.recoveryAbort('spare-socket'"));
   check('D5 the watcher tick owns the retry, before the status read and every early return',
     extText.indexOf('this.retryPhysicalNetworkRecovery();') >
     extText.indexOf('this.maybeCloseInterfaceStatsWindow();') &&
@@ -1295,6 +1310,240 @@ try {
     extText.includes("this.noteNetworkAvailability('netCapabilitiesChange');"),
     JSON.stringify({ physicalChanged: G['__NB_PHYSICAL_CHANGED'],
       wired: extText.indexOf('this.noteNetworkAvailability(') }));
+
+  // -------------------------------------------------------------------------
+  // O. 0.0.60 V5 de-dupe (PC same-Wi-Fi switch 2026-11-30,
+  // artifacts/diag-20261130-pc/netswitch/): ONE network generation ran the
+  // recovery chain TWICE. Pass 1 rebuilt the data plane on the switch
+  // (47.670-47.736: WG socket :53340 + mux re-armed, every stage `ok`, 15 ICE
+  // sessions established) and pass 2 (49.910-49.915) re-opened/re-protected/
+  // re-fed the WG socket and re-armed the mux over a NEW port (`replaced=1`),
+  // which tore down the 19 ICE sessions pass 1 had just built
+  // (`N11_ICE|failed|...|reason=ice-mux-replaced` x19, peers_online 1 -> 0).
+  // Exactly ONE `vpn_net_switch` existed, so the second pass was a re-entry
+  // (the 15 s retry reading a not-yet-caught-up status document), not a second
+  // switch. A later trigger on the SAME generation (netId + epoch) inside
+  // RECOVERY_DEDUPE_WINDOW_MS must only VERIFY the rebuilt generation; a
+  // generation change and a FAILED first pass still run the full chain.
+  // -------------------------------------------------------------------------
+  seedWifi(1301, '192.168.30.9');
+  await sleepMs(300);
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  G['__NB_PATH_STATE'] = undefined;
+  G['__NB_STATUS'] = WATCHER_STATUS;
+  const o1 = recoveryAbility(mod, 1300, FakeConnection); // the PREVIOUS generation
+  o1['lanRoamArmed'] = false;
+  (o1['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netCapabilitiesChange', 1301, 1301);
+  await sleepMs(400);
+  const o1Recovered = lastLine('VPN_NETWORK_RECOVERED|');
+  check('O1 the netCapabilitiesChange switch runs the chain ONCE and COMPLETES on the new generation',
+    supplyOf('WG_OPEN') === 1 && supplyOf('WG_FEED') === 1 && supplyOf('ICE_MUX_ARM') === 1 &&
+    o1Recovered.indexOf('netId=1301') > 0 &&
+    Number(o1['recoverySocketsReadyNetId']) === 1301 &&
+    Number(o1['recoverySocketsReadyEpoch']) === Number(o1['networkEpoch']) &&
+    Number(o1['recoverySocketsReadyAtMs']) > 0,
+    JSON.stringify({ recovered: o1Recovered, open: supplyOf('WG_OPEN'),
+      feed: supplyOf('WG_FEED'), mux: supplyOf('ICE_MUX_ARM'),
+      completed: [o1['recoverySocketsReadyNetId'], o1['recoverySocketsReadyEpoch']] }));
+
+  // The second trigger is the REAL 15 s retry (`retryPhysicalNetworkRecovery`),
+  // the path that fired pass 2 in the capture: the connector state the last
+  // status read saw is still `reconnecting` and it has been down > 15 s, so the
+  // retry passes its gate and re-enters `recoverPhysicalNetwork`.
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  o1['recoveryRetryAtMs'] = 0;
+  o1['recoveryRetryArmed'] = true;
+  o1['connectorStateNow'] = 'reconnecting';
+  o1['connectorDownSinceMs'] = Date.now() - 16000;
+  await sleepMs(1200); // 1.2 s after the completed chain (the capture's 2.2 s shape)
+  (o1['retryPhysicalNetworkRecovery'] as () => void)();
+  await sleepMs(300);
+  check('O2 the 15 s retry 1.2 s after COMPLETION only verifies: no WG open/protect/feed, no mux re-arm',
+    supplyOf('WG_OPEN') === 0 && supplyOf('WG_FEED') === 0 && supplyOf('ICE_MUX_ARM') === 0 &&
+    supplyOf('MGMT_ADDR') === 0 && recoverySkipRecorded('recently-recovered') &&
+    o1['lastRecoveryOutcome'] === 'recently-recovered' &&
+    o1['networkDirty'] === false && o1['recoveryRetryArmed'] === false &&
+    Number(o1['recoveryAttemptCount']) === 1 &&
+    lastLine('VPN_NETWORK_RECOVERY_ATTEMPT|').indexOf('result=recently-recovered') > 0,
+    JSON.stringify({ open: supplyOf('WG_OPEN'), feed: supplyOf('WG_FEED'),
+      mux: supplyOf('ICE_MUX_ARM'), skip: recoverySkipRecorded('recently-recovered'),
+      attempt: lastLine('VPN_NETWORK_RECOVERY_ATTEMPT|'),
+      outcome: o1['lastRecoveryOutcome'], dirty: o1['networkDirty'],
+      armed: o1['recoveryRetryArmed'], count: o1['recoveryAttemptCount'] }));
+
+  // The other real second trigger: the stale data-plane watchdog on the REAL
+  // watcher tick. The status document is still catching up (connected +
+  // device_up, but signal/session not yet), which is exactly the shape that
+  // fired the watchdog in the capture's window.
+  seedWifi(1401, '192.168.40.9');
+  await sleepMs(200);
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  G['__NB_STATUS'] = WATCHER_STATUS;
+  const o2 = recoveryAbility(mod, 1400, FakeConnection);
+  o2['lanRoamArmed'] = false;
+  (o2['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netCapabilitiesChange', 1401, 1401);
+  await sleepMs(400);
+  const o2FirstPassMux = supplyOf('ICE_MUX_ARM');
+  G['__NB_STATUS'] = {
+    running: true, state: 'connected', peer_count: 19, route_count: 4,
+    reconnects: 0, terminal: false,
+    signal: { registered: false, reconnects: 0, last_error: null },
+    wg: { device_up: true, ready: true, peers_with_session: 0 }
+  };
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  const o2Tick = watcherTick(o2);
+  o2['lastWatcherTickMs'] = Date.now();
+  o2['dataPlaneStaleSinceMs'] = Date.now() - 31000;
+  o2['lastDataPlaneRecoveryMs'] = 0;
+  o2['lanRoamArmed'] = false;
+  await sleepMs(1100);
+  o2Tick();
+  await sleepMs(500);
+  check('O3 a stale-watchdog trigger 1.1 s after completion is the CHECK path, not a rebuild',
+    o2FirstPassMux === 1 && dataPlaneStaleEvents() >= 1 &&
+    supplyOf('WG_OPEN') === 0 && supplyOf('WG_FEED') === 0 && supplyOf('ICE_MUX_ARM') === 0 &&
+    recoverySkipRecorded('recently-recovered') && lastLine('VPN_NETWORK_RECOVERED|') === '' &&
+    o2['networkDirty'] === false && o2['recoveryRetryArmed'] === false,
+    JSON.stringify({ firstPassMux: o2FirstPassMux, stale: dataPlaneStaleEvents(),
+      open: supplyOf('WG_OPEN'), feed: supplyOf('WG_FEED'), mux: supplyOf('ICE_MUX_ARM'),
+      recovered: lastLine('VPN_NETWORK_RECOVERED|'), dirty: o2['networkDirty'] }));
+
+  // A NEW generation (new netId, epoch bumped with it) leaves the window: the
+  // chain must run again in FULL — that is the normal switch.
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  seedWifi(1402, '192.168.41.9');
+  G['__NB_STATUS'] = WATCHER_STATUS;
+  (o2['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netCapabilitiesChange', 1402, 1402);
+  await sleepMs(400);
+  check('O4 a netId change inside the window still runs the chain in FULL',
+    supplyOf('WG_OPEN') === 1 && supplyOf('WG_FEED') === 1 && supplyOf('ICE_MUX_ARM') === 1 &&
+    lastLine('VPN_NETWORK_RECOVERED|').indexOf('netId=1402') > 0 &&
+    !recoverySkipRecorded('recently-recovered') &&
+    Number(o2['recoverySocketsReadyNetId']) === 1402 &&
+    Number(o2['recoverySocketsReadyEpoch']) === Number(o2['networkEpoch']),
+    JSON.stringify({ open: supplyOf('WG_OPEN'), feed: supplyOf('WG_FEED'),
+      mux: supplyOf('ICE_MUX_ARM'), recovered: lastLine('VPN_NETWORK_RECOVERED|'),
+      completed: [o2['recoverySocketsReadyNetId'], o2['recoverySocketsReadyEpoch']],
+      skip: recoverySkipRecorded('recently-recovered') }));
+
+  // A FAILED first pass stamps NOTHING (and would clear a stamp): the next
+  // trigger must run the full chain — the window only exists for a pass whose
+  // socket/mux half completed with no stage failure.
+  seedWifi(1501, '192.168.50.9');
+  await sleepMs(200);
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '' }; // no protected address
+  G['__NB_STATUS'] = WATCHER_STATUS;
+  const o3 = recoveryAbility(mod, 1500, FakeConnection, ''); // and no last-known-good
+  o3['lanRoamArmed'] = false;
+  (o3['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netCapabilitiesChange', 1501, 1501);
+  await sleepMs(300);
+  const o3Aborts = linesWith('VPN_NETWORK_RECOVERY_ABORT|');
+  check('O5 a FAILED first pass (protected-dns) opens no window and stamps nothing',
+    o3Aborts.length === 1 && o3Aborts[0].indexOf('|stage=protected-dns|') > 0 &&
+    supplyOf('WG_OPEN') === 0 && supplyOf('ICE_MUX_ARM') === 0 &&
+    Number(o3['recoverySocketsReadyAtMs']) === 0 &&
+    o3['networkDirty'] === true,
+    JSON.stringify({ aborts: o3Aborts, open: supplyOf('WG_OPEN'),
+      completedAt: o3['recoverySocketsReadyAtMs'], dirty: o3['networkDirty'] }));
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  o3['recoveryRetryAtMs'] = 0;
+  o3['recoveryRetryArmed'] = true;
+  (o3['retryPhysicalNetworkRecovery'] as () => void)();
+  await sleepMs(400);
+  check('O6 after a FAILED first pass the next trigger runs the full chain (no check path)',
+    supplyOf('WG_OPEN') === 1 && supplyOf('WG_FEED') === 1 && supplyOf('ICE_MUX_ARM') === 1 &&
+    lastLine('VPN_NETWORK_RECOVERED|').indexOf('netId=1501') > 0 &&
+    !recoverySkipRecorded('recently-recovered') &&
+    Number(o3['recoverySocketsReadyAtMs']) > 0,
+    JSON.stringify({ open: supplyOf('WG_OPEN'), feed: supplyOf('WG_FEED'),
+      mux: supplyOf('ICE_MUX_ARM'), recovered: lastLine('VPN_NETWORK_RECOVERED|'),
+      skip: recoverySkipRecorded('recently-recovered') }));
+
+  // A stage failure AFTER the socket/mux half is the same rule (requirement 3):
+  // `recoveryAbort` clears the stamp for EVERY stage token, so the next trigger
+  // runs the full chain even though this generation's WG socket was rebuilt.
+  seedWifi(1601, '192.168.60.9');
+  await sleepMs(200);
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  G['__NB_STATUS'] = WATCHER_STATUS;
+  G['__NB_MGMT_FD'] = -1; // the SPARE stage (after ice-mux) cannot open its socket
+  const o4 = recoveryAbility(mod, 1600, FakeConnection);
+  o4['lanRoamArmed'] = false;
+  (o4['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netCapabilitiesChange', 1601, 1601);
+  await sleepMs(400);
+  const o4Aborts = linesWith('VPN_NETWORK_RECOVERY_ABORT|');
+  check('O7 a stage failure AFTER the mux re-arm CLEARS the window (no stale "healthy" claim)',
+    supplyOf('WG_OPEN') === 1 && supplyOf('ICE_MUX_ARM') === 1 &&
+    o4Aborts.length === 1 && o4Aborts[0].indexOf('|stage=spare-socket|') > 0 &&
+    Number(o4['recoverySocketsReadyAtMs']) === 0 &&
+    lastLine('VPN_NETWORK_RECOVERED|') === '',
+    JSON.stringify({ aborts: o4Aborts, open: supplyOf('WG_OPEN'),
+      mux: supplyOf('ICE_MUX_ARM'), stamp: o4['recoverySocketsReadyAtMs'] }));
+  G['__NB_MGMT_FD'] = undefined;
+  resetSupply();
+  resetLog();
+  resetDiagEvents();
+  o4['recoveryRetryAtMs'] = 0;
+  o4['recoveryRetryArmed'] = true;
+  (o4['retryPhysicalNetworkRecovery'] as () => void)();
+  await sleepMs(400);
+  check('O8 the trigger after that late failure runs the whole chain again',
+    supplyOf('WG_OPEN') === 1 && supplyOf('WG_FEED') === 1 && supplyOf('ICE_MUX_ARM') === 1 &&
+    lastLine('VPN_NETWORK_RECOVERED|').indexOf('netId=1601') > 0 &&
+    !recoverySkipRecorded('recently-recovered'),
+    JSON.stringify({ open: supplyOf('WG_OPEN'), feed: supplyOf('WG_FEED'),
+      mux: supplyOf('ICE_MUX_ARM'), recovered: lastLine('VPN_NETWORK_RECOVERED|') }));
+
+  // The wiring the behaviour above depends on is the SHIPPED one: the 15 s
+  // window is a named constant, the stamp is written where the socket/mux half
+  // completes (and refreshed at the chase end), the check runs on the real entry
+  // (after the in-flight guard, before the attempt bookkeeping), and the check
+  // reads the SAME status document.
+  check('O9 the de-dupe window, the rebuild stamp and the check are the shipped ones',
+    extText.includes('const RECOVERY_DEDUPE_WINDOW_MS: number = 15000;') &&
+    extText.split('this.recoverySocketsReadyAtMs = Date.now();').length === 3 &&
+    extText.includes('private recoveryDedupeApplies(nowMs: number): boolean {') &&
+    extText.includes('private recoveryGenerationCheck(): string {') &&
+    extText.includes("this.noteRecoverySkip('recently-recovered');") &&
+    extText.includes("result=dedupe-check:${failure}") &&
+    extText.includes("if (this.dnsPathUnusableNow()) { return 'protected-path'; }") &&
+    extText.includes('const live: ConnectorStatusResult | null = pollStatusOrNull();') &&
+    extText.indexOf('if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {') >
+      extText.indexOf('if (this.networkRecoveryActive) {') &&
+    extText.indexOf('if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {') <
+      extText.indexOf('this.networkRecoveryActive = true;') &&
+    extText.indexOf('this.recoverySocketsReadyAtMs = 0;') >
+      extText.indexOf('private recoveryAbort(stage: string, netId: number, epoch: number): void {') &&
+    extText.indexOf('this.recoverySocketsReadyAtMs = 0;') <
+      extText.indexOf('private async recoveryAwait<T>'),
+    JSON.stringify({ dedupe: extText.indexOf('if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {'),
+      active: extText.indexOf('this.networkRecoveryActive = true;') }));
 } catch (error) {
   failedCount++;
   console.log(`FAIL harness — ${(error as Error).message}`);

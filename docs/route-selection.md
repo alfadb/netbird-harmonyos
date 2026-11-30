@@ -21,7 +21,7 @@
 
 ## 三、开发者要点
 
-- **只有一个过滤点**：core 在应用 NetworkMap 时只调用一次 `filter_selected`；之后 shell 快照、`net_routes_all`、WG managed routes、`host.apply` 看到的是同一份过滤后的路由列表。
+- **只有一个过滤入口**：core 在应用 NetworkMap（以及运行时重新应用选择）时，都先 `reconcile_exit_nodes` 再 `filter_selected_exit_nodes`；之后 shell 快照、`net_routes_all`、WG managed routes、`host.apply` 看到的是同一份过滤后的路由列表。`connector_routes_json` 的 `selection` 报的是 reconcile 之后的状态，`networks[]` 另带加法字段 `auto_apply`（该 NetID 是否有任一候选 `skip_auto_apply=false`），供界面镜像「全部启用」的出口收口。
 - **peer 的基础 `allowed_ips` 不受影响**：选择只作用于管理路由；对端 overlay 的 `/32` 等地址即使「全部停用」也保留。
 - **界面读的是未过滤的离线缓存** `netbird-routes.json`，展示管理端 advertised 的全部行（含已关闭的）；真正生效由 core 过滤。`available:true` + `networks:[]` 表示「已连接但确实没有路由」，不是「没有目录」。
 - **全部停用不会退回 `0.0.0.0/0`**：显式快照生效路由为空时，平台 VpnConfig 不回填模板默认路由，只保留基础的非默认条目（隧道 overlay 地址/网段模板）和基础排除项。
@@ -37,7 +37,8 @@
 ## 四、v1 范围与已知限制
 
 - v1 只实现**显式 IPv4 路由**，包含显式 `0.0.0.0/0` exit 路由（同样按 NetID 开关，界面单独分区）。
-- **不是**官方 Windows v0.80 的完整 exit-node 语义：没有 exit 自动跳过（autoSkip）、没有 exit 互斥、没有 DNS、没有 IPv6 支持。
+- **exit 路由已对齐上游 v0.84 语义（本版起）**：没有已保存偏好时，只自动启用**一个**管理端未标记「不自动应用」（`skip_auto_apply=false`）的出口，多个候选按 NetID 字典序取第一个；全部出口都被标记 `skip_auto_apply=true` 时**一个都不自动开**，要由用户自己选。用户显式选择（选中或取消）优先于该标记；出口互斥，同一时刻至多一个出口生效，「全部启用」同样收口到单个出口。出口 A→B 切换不改变平台默认前缀集合（始终只有一条 `0.0.0.0/0`），因此不触发 VPN 重建；只有出口从无到有/从有到无才走既有受控重建（自动路径仍受 3 次 / 30 秒预算约束）。core 的和解结果写进内存中的选择状态（`selected_routes` / `deselected_routes`），由 `connector_routes_json` 的 `selection` 暴露；它**不单独写进**偏好文件 `netbird-route-selection.json`——否则下次启动会把管理端自动选中的出口当成用户显式选择，管理端之后再改 `skip_auto_apply` 也不再自动切换。只有用户的开关 / 「全部启用」/「全部停用」动作才落盘。
+- 仍**没有** DNS 支持和 IPv6 出口（`::/0`）；普通子网路由仍是「默认全开」。
 - 若剩余生效路由里仍有 `0.0.0.0/0`（或更宽前缀），被关闭的子网**仍可能经该 exit 走出去**（正常的剩余最长前缀匹配）。因此「关闭管理网络」**不承诺**强制改走物理链路。
 - 应用新选择要销毁并重建本机 VPN 连接：**切换瞬间可能短暂中断数据**。中断时长**尚未测量**，因此**不承诺零中断**。
 - **旧限制已消除（宿主机验证）**：过去初始生效路由集为空时，shell 回执（ACK）也是空集，之后服务端新增路由可能需要重连才能生效；新路径不再如此。真机层面仍未验证，见第五节。
