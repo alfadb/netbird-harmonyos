@@ -467,6 +467,12 @@ export const PUBLIC_FIELD_KEYS: string[] = [
   'ice_sessions', 'ice_stopped', 'icesock_queued', 'icesock_ready',
   'icesock_taken', 'relay_foreign', 'relay_lanes', 'relay_opens',
   'relay_ready', 'supply_installed', 'supply_pending', 'supply_queued',
+  // L5 peer-auth diagnostics (the `peer_auth` section of the same native
+  // document): two booleans, the bound-token presence and the relay protocol
+  // token — NEVER the identity key or the token itself. They ride a THIRD
+  // `native_resource_sample` record, same closed-set discipline.
+  'peer_auth_bound_token', 'peer_auth_enabled', 'peer_auth_has_key',
+  'peer_auth_relay_protocol',
   // 2026-10-13 observability increment (device report §C/D/G1): the three
   // facts the shell could not persist before — `purpose` (the socket a supply
   // request asked for: dns/management/signal/relay), `mtu` (the effective
