@@ -52,7 +52,7 @@
 //!
 //! A peer that advertises `PeerCapabilityComponentNetworkMap` receives
 //! `SyncResponse.NetworkMapEnvelope` with `NetworkMap` (field 5) left empty
-//! (management.proto L819-824). This crate does NOT advertise that
+//! (management.proto L161-165 @v0.84.0). This crate does NOT advertise that
 //! capability and pins `syncMessageVersion = 0` (`Base`) in its meta — see
 //! [`crate::grpc::build_peer_system_meta`]. If a components envelope
 //! arrives anyway (`SyncResponse.version == 1` with the envelope set), that
@@ -125,7 +125,7 @@ impl SyncStreamError {
 /// The 3-state `session_deadline_unix` encoding matches
 /// `crate::grpc::LoginOutcome`: `None` = field unset (keep the current
 /// deadline), `Some(0)` = explicit "expiry disabled / not SSO", `Some(t)` =
-/// absolute deadline (management.proto L281-291; consumed upstream at
+/// absolute deadline (management.proto L294-297 @v0.84.0; consumed upstream at
 /// engine.go:1022 → engine_authsession.go:32-66).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncUpdate {

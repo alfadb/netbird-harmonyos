@@ -52,8 +52,10 @@
 //!              (proto/README.md: provenance + license);
 //!              `ManagementService/Login(setupKey, meta, jwtToken,
 //!              peerKeys)` → decoded LoginResponse session info; the
-//!              upstream EncryptedMessage NaCl body-encryption layer is
-//!              explicitly NOT implemented (module docs)
+//!              upstream EncryptedMessage NaCl body encryption (crypto_box,
+//!              X25519 + XSalsa20-Poly1305) IS implemented in `envelope.rs`
+//!              (N3-3: GetServerKey → seal → open) and used here for the
+//!              Login/Sync/Logout/ExtendAuthSession bodies (module docs)
 //! - `btkeep`, `chunk`, `hilog`, `net`, `sys`, `util` — support modules,
 //!              verbatim from the probe
 //!

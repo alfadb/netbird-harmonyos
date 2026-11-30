@@ -19,7 +19,7 @@
 //! | this API | wire field | evidence @ pinned commit |
 //! | --- | --- | --- |
 //! | `LoginParams::setup_key` | `LoginRequest.setupKey` (1) | management.proto L175-186 |
-//! | `LoginParams::meta` | `LoginRequest.meta: PeerSystemMeta` (2) | management.proto L257-278 |
+//! | `LoginParams::meta` | `LoginRequest.meta: PeerSystemMeta` (2) | management.proto L261-284 @v0.84.0 |
 //! | `LoginParams::jwt_token` | `LoginRequest.jwtToken` (3) | management.proto L181 |
 //! | `LoginParams::peer_keys.wg_pub_key` | `PeerKeys.wgPubKey: bytes` (2) | management.proto L190-196 |
 //! | `LoginParams::peer_keys.ssh_pub_key` | `PeerKeys.sshPubKey: bytes` (1) | management.proto L190-196 |
@@ -34,12 +34,12 @@
 //! ## JWT reality (do not guess)
 //!
 //! `LoginResponse` = `{netbirdConfig, peerConfig, Checks, sessionExpiresAt}`
-//! (management.proto L280-293). It carries **no JWT**. The `jwtToken` is an
+//! (management.proto L286-299 @v0.84.0). It carries **no JWT**. The `jwtToken` is an
 //! INPUT (SSO token, management.proto L181); REST `/api/*` credentials come
 //! from the IdP/SSO flow (out of scope) or a PAT. "Session information" the
 //! response actually yields: `sessionExpiresAt` (3-state: unset → no info;
-//! set-zero → expiry disabled; set → absolute deadline; comment L288-291) and
-//! the peer's VPN config (`PeerConfig.address`, L404-426).
+//! set-zero → expiry disabled; set → absolute deadline; comment L294-297 @v0.84.0)
+//! and the peer's VPN config (`PeerConfig.address`, L414-436 @v0.84.0).
 //!
 //! ## Message-body encryption (N3-3): GetServerKey + NaCl crypto_box
 //!
@@ -240,7 +240,7 @@ pub struct PeerKeySet {
 }
 
 /// Minimal peer system metadata (`PeerSystemMeta` subset,
-/// management.proto L257-278; unknown-to-us fields are simply not set).
+/// management.proto L261-284 @v0.84.0; unknown-to-us fields are simply not set).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerMeta {
     pub hostname: String,
@@ -308,12 +308,12 @@ pub enum LoginBodyMode {
 pub struct LoginOutcome {
     /// Full decoded response (netbirdConfig / peerConfig / checks included).
     pub response: proto::LoginResponse,
-    /// `sessionExpiresAt`, 3-state per management.proto L288-291:
+    /// `sessionExpiresAt`, 3-state per management.proto L294-297 @v0.84.0:
     /// `None` = field unset (no info — keep any deadline you had);
     /// `Some(0)` = explicit "expiry disabled"; `Some(t)` = absolute deadline
     /// in unix seconds.
     pub session_deadline_unix: Option<i64>,
-    /// The peer's assigned VPN IP (`PeerConfig.address`, L404-406), if set.
+    /// The peer's assigned VPN IP (`PeerConfig.address`, L414-416 @v0.84.0), if set.
     pub peer_address: Option<String>,
     /// S1/S2（证书姿态）: the management certificate-posture challenge
     /// (`LoginResponse.Checks.certificateChallenge`, management.proto
@@ -333,7 +333,7 @@ pub struct LoginOutcome {
 ///
 /// | gRPC code | class | rationale |
 /// | --- | --- | --- |
-/// | Unauthenticated, PermissionDenied | `Auth` | credential/authorization rejected (upstream: invalid setup key → PermissionDenied, management.proto L33-35) |
+/// | Unauthenticated, PermissionDenied | `Auth` | credential/authorization rejected (upstream: invalid setup key → PermissionDenied, management.proto L12-14 @v0.84.0) |
 /// | InvalidArgument, NotFound, AlreadyExists, FailedPrecondition, OutOfRange, Aborted, Cancelled, Unimplemented | `Request` | the call itself was rejected |
 /// | Internal, Unknown, DataLoss, ResourceExhausted | `Server` | server-side failure |
 /// | Unavailable | `Network` | transient connectivity (server unreachable) |
@@ -535,7 +535,7 @@ impl ManagementGrpcClient {
         self.envelope_keys.clone()
     }
 
-    /// `ManagementService/GetServerKey` (management.proto L24, L314-320):
+    /// `ManagementService/GetServerKey` (management.proto L24, L320-327 @v0.84.0):
     /// the server's base64 WireGuard public key, used as the envelope peer
     /// key. Upstream wraps this with a 5s context (grpc.go:537-549); the
     /// deadline here is the client-wide `request_timeout` (Timeout class),
@@ -607,7 +607,7 @@ impl ManagementGrpcClient {
         self.login_with_mode(params, LoginBodyMode::Encrypted).await
     }
 
-    /// `ManagementService/Login` (management.proto L33-36, L175-186) with an
+    /// `ManagementService/Login` (management.proto L14, L175-186 @v0.84.0) with an
     /// explicit body mode. The encrypted path mirrors upstream
     /// `GrpcClient::login` (grpc.go:585-637): `GetServerKey` → seal body →
     /// send → open reply with the same server key. The peer identity on the
@@ -678,7 +678,7 @@ impl ManagementGrpcClient {
         }
         .map_err(|e| ManagementError::Parse(format!("LoginResponse decode failed: {e}")))?;
 
-        // 3-state sessionExpiresAt (management.proto L288-291).
+        // 3-state sessionExpiresAt (management.proto L294-297 @v0.84.0).
         let session_deadline_unix = response.session_expires_at.as_ref().map(|ts| ts.seconds);
         let peer_address = response
             .peer_config
@@ -856,8 +856,8 @@ impl ManagementGrpcClient {
     /// `ManagementService/ExtendAuthSession` — upstream
     /// `GrpcClient.ExtendAuthSession` (grpc.go:662-699): seal
     /// `ExtendAuthSessionRequest{jwtToken, meta}` (fields 1/2,
-    /// management.proto L298-304) and open the sealed
-    /// `ExtendAuthSessionResponse{sessionExpiresAt}` (L306-310). Refreshes
+    /// management.proto L304-309 @v0.84.0) and open the sealed
+    /// `ExtendAuthSessionResponse{sessionExpiresAt}` (L312-318 @v0.84.0). Refreshes
     /// only the SSO session deadline; no network-map sync, no tunnel churn
     /// (grpc.go:658-661 comment, engine_authsession.go:72-107).
     ///
@@ -914,7 +914,7 @@ impl ManagementGrpcClient {
 /// 3-state semantics: `None` = field unset (no info — keep the deadline
 /// already anchored), `Some(0)` = explicit "expiry disabled / not SSO",
 /// `Some(t)` = absolute deadline in unix seconds
-/// (management.proto L306-310; decoding at engine_authsession.go:32-66).
+/// (management.proto L312-318 @v0.84.0; decoding at engine_authsession.go:32-66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtendAuthSessionOutcome {
     pub session_deadline_unix: Option<i64>,
