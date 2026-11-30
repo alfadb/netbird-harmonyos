@@ -70,13 +70,20 @@
 //! - `skip_auto_apply` is consulted **only** for exit nodes (upstream
 //!   `applyExitNodeFilter`); it never disables a plain subnet route, and this
 //!   module does not invent such a bypass.
+//! - The connector owns the wiring: every applied NetworkMap and every live
+//!   selection update goes through `connector.rs`'s ONE entry
+//!   `effective_routes` = [`RouteSelector::reconcile_exit_nodes`] then
+//!   [`RouteSelector::filter_selected_exit_nodes`] (upstream
+//!   `updateRouteSelectorFromManagement` → `FilterSelectedExitNodes`), so the
+//!   single active exit comes from the reconcile's state write.
 //!
 //! ## Out of scope (deliberately)
 //!
 //! No IPv6 and no `-v6` exit pairing: the management parser rejects IPv6
 //! prefixes today ([`crate::network_map`]), so upstream `SyncPairedSelection` /
 //! `mirrorV6ExitPairSelections` has no input here. No DNS, no persistence, no
-//! NAPI/connector wiring, no compatibility layer for the upstream Go document
+//! NAPI surface and no connector dependency (the connector calls in; this
+//! module never calls out), no compatibility layer for the upstream Go document
 //! shape (see below).
 //!
 //! ## Persisted JSON shape (local state, snake_case)

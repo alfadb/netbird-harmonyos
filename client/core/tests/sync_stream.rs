@@ -31,6 +31,11 @@
 //! 6. the components wire format (`version=1` + NetworkMapEnvelope) is an
 //!    explicit error; a SyncResponse without NetworkMap yields
 //!    `network_map: None` with the 3-state deadline semantics preserved
+//! 7. a single frame LARGER than tonic's 4 MiB default decodes: the
+//!    management channel carries upstream's 16 MiB receive limit
+//!    (`defaultMaxRecvMsgSize`, `shared/management/client/grpc.go:38-45`
+//!    @ v0.84.0), so a large-account legacy NetworkMap does not fail the
+//!    stream with `OutOfRange` → `Closed` → endless reconnect
 //!
 //! NetworkMap decode boundaries (empty peers / unknown future fields /
 //! missing fields) are pinned at the unit level in `src/network_map.rs`.
@@ -438,6 +443,8 @@ fn base_snapshot() -> SyncResponse {
             }),
             flow: None,
             metrics: None,
+            // v0.84.0 field; this client does not implement peer-auth.
+            auth_token: Vec::new(),
         }),
         network_map: Some(netbird_core::grpc::proto::NetworkMap {
             serial: 5,
@@ -908,5 +915,56 @@ async fn response_without_network_map_keeps_deadline_semantics() {
         update.session_deadline_unix,
         Some(0),
         "set-zero is Some(0) = explicit expiry-disabled (3-state)"
+    );
+}
+
+/// One Sync frame larger than tonic's 4 MiB default must still decode.
+///
+/// Upstream's management client raises the gRPC receive limit to 16 MiB
+/// (`EnvMaxRecvMsgSize` / `defaultMaxRecvMsgSize = 1024*1024*16`,
+/// `shared/management/client/grpc.go:38-45` @ v0.84.0; also so in v0.81.4),
+/// overriding the gRPC library default of 4 MB. A large account's legacy
+/// NetworkMap snapshot exceeds 4 MiB in a SINGLE frame; with the tonic
+/// default the client fails that frame with `OutOfRange` (`Closed` here),
+/// which the retry loop treats as just another stream break — it reconnects
+/// forever and never applies a snapshot.
+///
+/// The oversized peer FQDN is payload only: conversion keeps it verbatim
+/// (`PeerInfo::from_proto`), so what this test pins is the decode boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_sync_frame_decodes() {
+    const BIG_FQDN: usize = 5 * 1024 * 1024;
+    let mut snapshot = base_snapshot();
+    if let Some(map) = snapshot.network_map.as_mut() {
+        map.serial = 9;
+        map.remote_peers =
+            vec![mgmt_peer("UEVFUjFBQQ==", "10.30.30.1", &"f".repeat(BIG_FQDN))];
+    }
+    let encoded_len = snapshot.encoded_len();
+    assert!(
+        encoded_len > 4 * 1024 * 1024,
+        "fixture must exceed tonic's 4 MiB default decode limit, got {encoded_len} bytes"
+    );
+
+    let mock = SyncMock::default();
+    mock.sync_script
+        .lock()
+        .expect("script")
+        .push_back(SyncStep::UpdatesThen(vec![snapshot], None));
+    let addr = spawn_mock(mock).await;
+
+    let mut session = SyncSession::new(connect_plain(addr, client_keys()).await, peer_meta());
+    session.connect().await.expect("connect");
+    let update = session
+        .next_update()
+        .await
+        .expect("a >4 MiB frame must decode (upstream max recv is 16 MiB)");
+    let map = update.network_map.as_ref().expect("network map");
+    assert_eq!(map.serial, 9);
+    assert_eq!(map.peers.len(), 1);
+    assert_eq!(
+        map.peers[0].fqdn.as_deref().map(str::len),
+        Some(BIG_FQDN),
+        "the whole oversized payload is applied, not truncated"
     );
 }

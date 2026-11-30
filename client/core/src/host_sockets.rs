@@ -1538,13 +1538,13 @@ fn run_wg_loopback_pair() -> Result<String, String> {
     let mut dev_a = WgDevice::adopt(cfg_a, fa, tun_a_fd).map_err(|e| format!("adopt A: {e}"))?;
     let mut dev_b = WgDevice::adopt(cfg_b, fb, tun_b_fd).map_err(|e| format!("adopt B: {e}"))?;
     dev_a
-        .set_peers(&[WgPeerSpec::new(pub_b.clone(), vec![(ADDR_B, 32)])])
+        .set_peers(&[WgPeerSpec::new(pub_b.clone(), vec![(ADDR_B, 32)])], sys::mono_ms())
         .map_err(|e| format!("peers A: {e}"))?;
     dev_a
         .set_endpoint(&pub_b, [127, 0, 0, 1], port_b, sys::mono_ms())
         .map_err(|e| format!("endpoint A: {e}"))?;
     dev_b
-        .set_peers(&[WgPeerSpec::new(pub_a.clone(), vec![(ADDR_A, 32)])])
+        .set_peers(&[WgPeerSpec::new(pub_a.clone(), vec![(ADDR_A, 32)])], sys::mono_ms())
         .map_err(|e| format!("peers B: {e}"))?;
     dev_b
         .set_endpoint(&pub_a, [127, 0, 0, 1], port_a, sys::mono_ms())

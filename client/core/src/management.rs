@@ -71,7 +71,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Pinned upstream reference commit this module's protocol facts come from.
-pub const UPSTREAM_COMMIT: &str = "7e791d3e2972ddb763bb0e5c3bff4f9e14f70033";
+pub const UPSTREAM_COMMIT: &str = "22eac80ddcb056b2c4738309240bda2711bafd98";
 
 /// `GET` — list peers. Upstream-confirmed (openapi.yml `/api/peers`).
 pub const ENDPOINT_PEERS: &str = "/api/peers";
