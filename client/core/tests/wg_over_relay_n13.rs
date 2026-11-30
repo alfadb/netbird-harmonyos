@@ -1053,6 +1053,7 @@ fn spawn_connector(
         relay_enabled,
         relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: test_private_key_b64(7),
+            peer_auth_key: None,
             materials: real_clock_materials(),
         }),
     );

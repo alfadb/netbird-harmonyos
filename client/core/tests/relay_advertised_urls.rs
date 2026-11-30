@@ -445,6 +445,7 @@ impl DecB64 {
 fn test_relay_attach(clock: &VirtualClock) -> RelayAttach {
     RelayAttach {
         wg_pubkey_b64: "emlwdGVkLXRlc3QtbG9jYWwtd2drZXk=".to_string(),
+        peer_auth_key: None,
         materials: Arc::new(RelayMaterials {
             clock: Arc::new(clock.clone()),
             dialer: Arc::new(netbird_core::relay_client::TcpDialer),

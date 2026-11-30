@@ -1545,6 +1545,12 @@ impl core::fmt::Debug for RelayMaterials {
 #[derive(Clone, Debug)]
 pub struct RelayAttach {
     pub wg_pubkey_b64: String,
+    /// L4: the peer-auth Ed25519 identity key the relay v2 proof is signed
+    /// with. `Some` exactly when the start config has `peer_auth_enabled`
+    /// and supplied `peer_auth_key` (config parsing rejects enabled-without-
+    /// key); the v2 path refuses to dial when it is absent. Sensitive:
+    /// `PeerAuthKey`'s own `Debug` prints the public key only.
+    pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
     pub materials: Arc<RelayMaterials>,
 }
 
@@ -2929,12 +2935,12 @@ impl ConnectorShared {
 
     /// Apply one Sync's `RelayServers` (relay spec §6.1/§6.2): the first
     /// advertisement starts the client; the SAME URL set only refreshes the
-    /// token (`update_token` — a live session is NOT reconnected, the
-    /// protocol has no in-band re-auth); a CHANGED URL set replaces the
+    /// credential (`update_credential` — a live session is NOT reconnected,
+    /// the protocol has no in-band re-auth); a CHANGED URL set replaces the
     /// client (old one stopped — its teardown is the relay Close frame +
-    /// socket close). Fail-closed: an unusable token/URL set never touches a
-    /// live client and never starts one; every outcome is logged (counts and
-    /// url values only — never token material).
+    /// socket close). Fail-closed: an unusable credential/URL set never
+    /// touches a live client and never starts one; every outcome is logged
+    /// (counts and url values only — never token material).
     fn relay_apply(&self, relay: &crate::network_map::RelayServers) {
         let Some(attach) = self.relay_attach.as_ref() else {
             return;
@@ -2943,33 +2949,86 @@ impl ConnectorShared {
             self.relay_drop("relay-urls-empty");
             return;
         }
-        // L2 credential-form switch (two-state, never mixed):
-        // - ON + bound `authToken` → this is the peer-auth path; the legacy
-        //   two-field token MUST NOT be consumed and v1 MUST NOT be dialed.
-        //   Relay v2 is L4, so the relay is left EXACTLY as it is and the log
-        //   line is the diagnostic (never a silent "token unusable").
-        // - ON + no bound token → either the server is still legacy (fall
-        //   through to the legacy pair, with a diagnostic) or it sent neither
-        //   form at all (fail-closed, specific diagnostic).
-        // - OFF → the pre-L2 behavior byte for byte; a stray `authToken` is
-        //   NOT read (one diagnostic line when it shows up).
+        let Some(credential) = self.relay_credential(attach, relay) else {
+            return;
+        };
+        self.relay_apply_credential(attach, relay, credential);
+    }
+
+    /// Resolve the ONE credential form of this sync's `RelayServers`
+    /// (spec §0 第 1 条: never mixed; L2's two-state switch):
+    ///
+    /// - ON + bound `authToken` → [`RelayCredential::Bound`]: the v2 envelope,
+    ///   the legacy two-field token NOT consumed, v1 NEVER dialed. This is
+    ///   where L4b replaced L2's "relay v2 待 L4" diagnostic-only branch.
+    /// - ON + no bound token → the legacy pair with a diagnostic (server is
+    ///   still legacy) or fail-closed when it sent neither form.
+    /// - OFF → the pre-L2 behavior byte for byte; a stray `authToken` is not
+    ///   read (one diagnostic line when it shows up).
+    ///
+    /// Every refusal is a logged, typed outcome — never a silent "unusable
+    /// token".
+    fn relay_credential(
+        &self,
+        attach: &RelayAttach,
+        relay: &crate::network_map::RelayServers,
+    ) -> Option<crate::relay_client::RelayCredential> {
+        use crate::relay_client::RelayCredential;
         let legacy_token_present =
             !relay.token_payload.is_empty() && !relay.token_signature.is_empty();
+        let legacy = |relay: &crate::network_map::RelayServers| {
+            match crate::relay::AuthToken::from_management(
+                &relay.token_payload,
+                &relay.token_signature,
+            ) {
+                Ok(token) => Some(RelayCredential::Legacy(token)),
+                Err(e) => {
+                    hilog::emit(&format!(
+                        "connector: relay token unusable (reason token: {e:?}) — relay not updated"
+                    ));
+                    None
+                }
+            }
+        };
         if self.peer_auth_enabled {
             if !relay.auth_token.is_empty() {
+                let token = match crate::relay::BoundAuthToken::from_bytes(&relay.auth_token) {
+                    Ok(token) => token,
+                    Err(e) => {
+                        hilog::emit(&format!(
+                            "connector: bound auth token unusable (reason token: {e:?}) — \
+                             relay not updated (fail-closed)"
+                        ));
+                        return None;
+                    }
+                };
+                let Some(key) = attach.peer_auth_key.clone() else {
+                    hilog::emit(
+                        "connector: bound auth token present but no peer-auth identity key — \
+                         relay not updated (fail-closed)",
+                    );
+                    return None;
+                };
+                // The stored host is the connector-observed one; every DIAL
+                // re-signs the proof for the host it actually dials.
+                let host = relay
+                    .urls
+                    .first()
+                    .and_then(|url| crate::relay_client::RelayUrl::parse(url).ok())
+                    .and_then(|url| crate::relay_client::normalize_proof_host(url.host()))
+                    .unwrap_or_default();
                 hilog::emit(&format!(
-                    "connector: bound auth token present (len={}) — relay v2 待 L4 \
-                     (legacy relay token fields skipped, no v1 dial, relay unchanged)",
-                    relay.auth_token.len()
+                    "connector: bound auth token drives relay protocol v2 (len={}, host={host})",
+                    token.wire_len()
                 ));
-                return;
+                return Some(RelayCredential::Bound(token, key, host));
             }
             if !legacy_token_present {
                 hilog::emit(
                     "connector: peer_auth_enabled but server sent no bound token \
                      (legacy relay token also absent) — relay not updated (fail-closed)",
                 );
-                return;
+                return None;
             }
             hilog::emit(
                 "connector: peer_auth_enabled but server sent no bound token — \
@@ -2981,24 +3040,23 @@ impl ConnectorShared {
                  keeping the legacy relay token path",
             );
         }
-        let token = match crate::relay::AuthToken::from_management(
-            &relay.token_payload,
-            &relay.token_signature,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                hilog::emit(&format!(
-                    "connector: relay token unusable (reason token: {e:?}) — relay not updated"
-                ));
-                return;
-            }
-        };
+        legacy(relay)
+    }
+
+    /// Install/refresh/replace the relay client for one already-resolved
+    /// credential (see [`ConnectorShared::relay_apply`] for the lifecycle).
+    fn relay_apply_credential(
+        &self,
+        attach: &RelayAttach,
+        relay: &crate::network_map::RelayServers,
+        credential: crate::relay_client::RelayCredential,
+    ) {
         let mut slot = self.relay.lock_poison();
         match slot.client.as_ref() {
             Some(client) if slot.urls == relay.urls && client.state() == crate::relay_client::RelayState::Dead => {
                 slot.client = None;
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
                         hilog::emit("connector: dead relay client restarted (same urls)");
@@ -3009,7 +3067,7 @@ impl ConnectorShared {
                 }
             }
             Some(client) if slot.urls == relay.urls => {
-                client.update_token(token);
+                client.update_credential(credential);
                 hilog::emit(&format!(
                     "connector: relay token refreshed (urls={})",
                     slot.urls.len()
@@ -3021,7 +3079,7 @@ impl ConnectorShared {
                 hilog::emit("connector: relay urls changed — restarting relay client");
                 slot.client = None;
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
                         hilog::emit(&format!(
@@ -3036,7 +3094,7 @@ impl ConnectorShared {
             }
             None => {
                 slot.urls = relay.urls.clone();
-                match Self::relay_start(attach, relay, token) {
+                match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
                         hilog::emit(&format!(
@@ -3057,11 +3115,12 @@ impl ConnectorShared {
     fn relay_start(
         attach: &RelayAttach,
         relay: &crate::network_map::RelayServers,
-        token: crate::relay::AuthToken,
-    ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {        let mut cfg = crate::relay_client::RelayClientConfig::new(
+        credential: crate::relay_client::RelayCredential,
+    ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {
+        let mut cfg = crate::relay_client::RelayClientConfig::new_with_credential(
             &relay.urls,
             &attach.wg_pubkey_b64,
-            token,
+            credential,
         )?
         .with_clock(attach.materials.clock.clone())
         .with_dialer(attach.materials.dialer.clone());
@@ -3163,18 +3222,13 @@ impl ConnectorShared {
         if relay.urls.is_empty() {
             return;
         }
-        // L2: with a bound token the switch owns the credential form — never
-        // hand a foreign client the legacy token (L4 wires the v2 envelope).
-        if self.peer_auth_enabled && !relay.auth_token.is_empty() {
+        // L4: the credential form is resolved by the SAME switch as
+        // `relay_apply` — a bound token gives every foreign client a v2
+        // credential (and its own per-host proof), a legacy server keeps the
+        // legacy pair. [`ConnectorShared::relay_credential`] already logged
+        // this sync's refusal, so a `None` here is silent.
+        let Some(credential) = self.relay_credential(attach, relay) else {
             return;
-        }
-        let token = match crate::relay::AuthToken::from_management(
-            &relay.token_payload,
-            &relay.token_signature,
-        ) {
-            Ok(t) => t,
-            // relay_apply already reported this sync's token as unusable.
-            Err(_) => return,
         };
         let mut urls = Vec::with_capacity(relay.urls.len());
         for url in &relay.urls {
@@ -3183,7 +3237,7 @@ impl ConnectorShared {
                 Err(_) => return,
             }
         }
-        carrier.set_foreign_ctx(attach.clone(), urls, token);
+        carrier.set_foreign_ctx(attach.clone(), urls, credential);
     }
 
     /// The running relay client handle, if any (slot reader shared by the
@@ -4065,12 +4119,12 @@ struct ForeignRelayEntry {
 }
 
 /// Everything needed to start a relay client for a FOREIGN URL: the SAME
-/// management-issued token as the home client (one token store upstream),
-/// the local WG public key (peerID derivation) and the injected seams.
-/// The token is SECRET: manual Debug redacts it (credential discipline).
+/// management-issued credential as the home client (one token store
+/// upstream), the local WG public key (peerID derivation) and the injected
+/// seams. The credential is SECRET: manual Debug redacts it.
 pub struct ForeignRelayCtx {
     pub attach: RelayAttach,
-    pub token: crate::relay::AuthToken,
+    pub credential: crate::relay_client::RelayCredential,
     /// The HOME configured URL set (the home-match rule of
     /// [`choose_relay_url`] while the home client has no live session).
     pub urls: Vec<crate::relay_client::RelayUrl>,
@@ -4080,7 +4134,7 @@ impl Clone for ForeignRelayCtx {
     fn clone(&self) -> Self {
         ForeignRelayCtx {
             attach: self.attach.clone(),
-            token: self.token.clone(),
+            credential: self.credential.clone(),
             urls: self.urls.clone(),
         }
     }
@@ -4090,7 +4144,7 @@ impl core::fmt::Debug for ForeignRelayCtx {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ForeignRelayCtx")
             .field("urls", &self.urls.iter().map(|u| u.config_string()).collect::<Vec<_>>())
-            .field("token", &"<redacted>")
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -4590,12 +4644,12 @@ impl RelayCarrier {
     fn start_relay_client(
         attach: &RelayAttach,
         urls: &[String],
-        token: crate::relay::AuthToken,
+        credential: crate::relay_client::RelayCredential,
     ) -> Result<crate::relay_client::RelayClient, crate::relay_client::RelayClientError> {
-        let mut cfg = crate::relay_client::RelayClientConfig::new(
+        let mut cfg = crate::relay_client::RelayClientConfig::new_with_credential(
             urls,
             &attach.wg_pubkey_b64,
-            token,
+            credential,
         )?
         .with_clock(attach.materials.clock.clone())
         .with_dialer(attach.materials.dialer.clone());
@@ -4674,7 +4728,7 @@ impl RelayCarrier {
             let client = Self::start_relay_client(
                 &ctx.attach,
                 &[canonical.clone()],
-                ctx.token.clone(),
+                ctx.credential.clone(),
             )
             .inspect_err(|e| {
                 hilog::emit(&format!(
@@ -4866,12 +4920,12 @@ impl RelayCarrier {
         &self,
         attach: RelayAttach,
         urls: Vec<crate::relay_client::RelayUrl>,
-        token: crate::relay::AuthToken,
+        credential: crate::relay_client::RelayCredential,
     ) {
         *self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(ForeignRelayCtx { attach, urls, token: token.clone() });
+            Some(ForeignRelayCtx { attach, urls, credential: credential.clone() });
         for entry in self.foreign.lock().unwrap_or_else(PoisonError::into_inner).values() {
-            entry.client.update_token(token.clone());
+            entry.client.update_credential(credential.clone());
         }
     }
 
@@ -8554,6 +8608,7 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
         config.relay_enabled,
         config.relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: config.keys.public_key_base64(),
+            peer_auth_key: config.peer_auth_key.clone(),
             materials: Arc::new(RelayMaterials::from_connector_transport(&config.transport, None)),
         }),
         // 证书姿态 S2：可选的应用沙箱证书目录（absent = 不签、不发 proof）。
@@ -8720,6 +8775,7 @@ pub fn connector_start_with_socket_json(
         config.relay_enabled,
         config.relay_enabled.then(|| RelayAttach {
             wg_pubkey_b64: config.keys.public_key_base64(),
+            peer_auth_key: config.peer_auth_key.clone(),
             materials: Arc::new(RelayMaterials::from_connector_transport(
                 &config.transport, Some(supply),
             )),
@@ -16378,6 +16434,7 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
     fn relay_test_attach(clock: Arc<crate::relay_client::VirtualClock>) -> RelayAttach {
         RelayAttach {
             wg_pubkey_b64: "ZW1yZWxheS1jb25uZWN0b3ItbG9jYWwtd2drZXk=".to_string(),
+            peer_auth_key: None,
             materials: Arc::new(RelayMaterials {
                 clock,
                 dialer: Arc::new(crate::relay_client::TcpDialer),
@@ -16502,12 +16559,183 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         server.shutdown().await;
     }
 
-    /// L2: switch ON + a bound `authToken` → the connector must NOT consume
-    /// the legacy two-field token and must NOT dial v1. Relay stays untouched
-    /// (nothing started, nothing refreshed) until L4 implements the v2
-    /// envelope; the log line is the diagnostic ("relay v2 待 L4").
+    // ---- L4b: bound token ⇒ relay protocol v2 -----------------------------
+
+    /// Management signing seed for the L4b fixtures (fabricated test key).
+    const PEER_AUTH_MGMT_SEED: [u8; 32] = [3u8; 32];
+    /// WireGuard key bound into the test token (and the relay attach's
+    /// `wg_pubkey_b64`, so `HashID(wgPub) == peerID` holds).
+    const PEER_AUTH_WG_PUB: [u8; 32] = [9u8; 32];
+
+    fn peer_auth_management_pub(seed: &[u8; 32]) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .expect("32-byte seed");
+        key.public_key().as_ref().try_into().expect("32-byte public key")
+    }
+
+    /// Relay attach carrying the peer-auth identity key and a WG public key
+    /// that the test token binds.
+    fn relay_test_attach_with_key(
+        clock: Arc<crate::relay_client::VirtualClock>,
+        key: crate::peer_auth::PeerAuthKey,
+    ) -> RelayAttach {
+        let mut attach = relay_test_attach(clock);
+        attach.wg_pubkey_b64 = crate::util::base64(&PEER_AUTH_WG_PUB);
+        attach.peer_auth_key = Some(key);
+        attach
+    }
+
+    /// Fake relay with the Rust replay of the upstream peer-auth verifier.
+    fn peer_auth_verifier(mgmt_pub: [u8; 32]) -> crate::relay_testserver::PeerAuthVerifier {
+        let mut management_keys = std::collections::HashMap::new();
+        management_keys.insert(crate::relay_testserver::peer_auth_key_id(&mgmt_pub), mgmt_pub);
+        crate::relay_testserver::PeerAuthVerifier {
+            management_keys,
+            hostnames: vec!["127.0.0.1".to_string()],
+            required: true,
+            check_time: true,
+            now_unix: Some(RELAY_TEST_EPOCH),
+        }
+    }
+
+    /// L4b: switch ON + a bound `authToken` ⇒ the connector dials protocol v2
+    /// with the length-prefixed token and a freshly signed proof; the fake
+    /// relay verifies token signature, expiry, proof signature, hostname and
+    /// the peerID⇔wgPub binding before answering a v2 AuthResponse. The
+    /// legacy pair is never consumed and v1 is never dialed (`required`
+    /// would count it).
     #[tokio::test(flavor = "multi_thread")]
-    async fn peer_auth_bound_token_does_not_dial_legacy_relay() {
+    async fn peer_auth_bound_token_dials_v2_and_never_v1() {
+        use crate::relay_testserver::{
+            issue_bound_token, RelayTestServer, TestServerConfig,
+        };
+
+        let mgmt_pub = peer_auth_management_pub(&PEER_AUTH_MGMT_SEED);
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(peer_auth_verifier(mgmt_pub)),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock.clone(), key.clone())),
+            true,
+        ));
+        let token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = token.clone();
+
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "v2 bound-token handshake reaches Ready",
+        )
+        .await;
+        let st = shared.relay_status();
+        assert!(st.token_valid, "bound expiry parsed from the token payload");
+        assert_eq!(st.urls, relay.urls);
+        assert_eq!(st.frames_tx, 1, "exactly the v2 Auth frame");
+        assert_eq!(st.frames_rx, 1, "exactly the v2 AuthResponse");
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(server.stats().v2_auth_rejected, 0, "verified: {:?}", server.stats().last_peer_auth_error);
+        assert_eq!(
+            server.stats().auth_rejected, 0,
+            "the legacy path was never even attempted (`required` would refuse it)"
+        );
+
+        // Same URL, fresh bound token → credential refresh, NO reconnect.
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 7_200,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&relay);
+        assert_eq!(server.stats().connections_accepted, 1, "token refresh never reconnects");
+        assert!(shared.relay_status().token_valid);
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    /// L4b negative: the relay's verifier holds a DIFFERENT Management public
+    /// key ⇒ the token signature fails ⇒ silent close (no response). The
+    /// client reports `auth-rejected` and never downgrades to v1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_bad_bound_token_is_rejected_and_never_falls_back_to_v1() {
+        use crate::relay_testserver::{
+            issue_bound_token, RelayTestServer, TestServerConfig,
+        };
+
+        // The verifier trusts seed [4], the token is signed by seed [3].
+        let wrong_pub = peer_auth_management_pub(&[4u8; 32]);
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(peer_auth_verifier(wrong_pub)),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("fake relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        let mut relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || server.stats().v2_auth_rejected > 0,
+            "the fake relay refuses the wrongly-signed token",
+        )
+        .await;
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().last_error_class.as_deref() == Some("auth-rejected"),
+            "the client reports auth-rejected",
+        )
+        .await;
+        // The keyID resolves to nothing the verifier trusts (a verifier that
+        // DID hold the id under another key would fail at the signature step
+        // instead — both are the same refusal).
+        assert_eq!(server.stats().last_peer_auth_error, Some("unknown-key-id"));
+        assert_eq!(
+            server.stats().auth_rejected, 0,
+            "no v1 fallback: a legacy Auth would have been refused here"
+        );
+        assert!(!shared.relay_ready(), "a rejected handshake is never ready");
+        assert_eq!(server.stats().connections_accepted, 1, "no redial at this virtual time");
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
+    /// L4b fail-closed guard: a bound token with no identity key on the
+    /// attach never reaches the wire (nothing started, no URL recorded).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_auth_bound_token_without_key_stays_fail_closed() {
         use crate::relay_testserver::{RelayTestServer, TestServerConfig};
 
         let server = RelayTestServer::start(TestServerConfig::default()).await.expect("fake relay");
@@ -16525,13 +16753,12 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
 
         shared.relay_apply(&relay);
 
-        // nothing started synchronously, no URL recorded, no v1 dial possible
-        assert!(shared.relay_handle().is_none(), "bound token must not start a v1 client");
+        assert!(shared.relay_handle().is_none(), "no key ⇒ no v2 client");
         let st = shared.relay_status();
         assert!(st.urls.is_empty(), "relay slot not updated: {:?}", st.urls);
         assert_eq!(st.state, "disconnected");
         assert!(!st.token_valid);
-        assert_eq!(server.stats().connections_accepted, 0, "no v1 connection attempt");
+        assert_eq!(server.stats().connections_accepted, 0, "no connection attempt");
         server.shutdown().await;
     }
 
@@ -18743,6 +18970,7 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
     ) -> RelayAttach {
         RelayAttach {
             wg_pubkey_b64: wg_pubkey_b64.to_string(),
+            peer_auth_key: None,
             materials: Arc::new(RelayMaterials {
                 clock,
                 dialer: Arc::new(crate::relay_client::TcpDialer),
@@ -19190,7 +19418,7 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         let dead = RelayCarrier::start_relay_client(
             &ctx.attach,
             &[canonical.clone()],
-            ctx.token.clone(),
+            ctx.credential.clone(),
         )
         .expect("the terminal instance starts");
         // let the worker really subscribe before stopping: a `stop()` that
@@ -19280,7 +19508,7 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         let client = RelayCarrier::start_relay_client(
             &ctx.attach,
             &[canonical.clone()],
-            ctx.token.clone(),
+            ctx.credential.clone(),
         )
         .expect("instance starts");
         fx.carrier
