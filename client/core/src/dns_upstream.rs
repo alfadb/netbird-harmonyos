@@ -21,13 +21,23 @@ use tokio::{
 };
 
 // Official upstream.go:92 UpstreamTimeout; shared by supply, I/O and TC retry.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
+// `pub(crate)` for the group-query observation: a lone member keeps ONLY this
+// bound (Official upstream.go:407-425 tryRace), and its line must state it.
+pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
 // Official upstream.go:100-107 (@v0.84.0, #8643): one race per group shares
 // this deadline, and raceMinPerUpstreamTimeout floors the stagger between
 // members so the first two never start back to back.
 pub(crate) const GROUP_DEADLINE: Duration = Duration::from_secs(5);
 const MIN_STAGGER: Duration = Duration::from_secs(2);
 const MAX_WIRE: usize = u16::MAX as usize;
+
+/// The stagger share of one group race: `max(deadline / len, 2 s)`
+/// (Official upstream.go:100-107 `raceMinPerUpstreamTimeout`). Shared with the
+/// group-start observation line so the reported `stagger_ms=` is exactly the
+/// value the race uses — never a second, drifting copy of the formula.
+pub(crate) fn stagger_share(len: usize, deadline: Duration) -> Duration {
+    (deadline / len.max(1) as u32).max(MIN_STAGGER)
+}
 
 #[derive(Debug)]
 pub struct DnsExchange {
@@ -260,7 +270,7 @@ where
         return None;
     }
     let deadline_at = Instant::now() + deadline;
-    let stagger = (deadline / len as u32).max(MIN_STAGGER);
+    let stagger = stagger_share(len, deadline);
     let mut tasks = JoinSet::new();
     let mut next = 0usize;
     let mut next_start = Instant::now();
