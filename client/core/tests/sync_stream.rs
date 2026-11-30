@@ -443,6 +443,8 @@ fn base_snapshot() -> SyncResponse {
             }),
             flow: None,
             metrics: None,
+            // v0.84.0 field; this client does not implement peer-auth.
+            auth_token: Vec::new(),
         }),
         network_map: Some(netbird_core::grpc::proto::NetworkMap {
             serial: 5,

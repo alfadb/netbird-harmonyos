@@ -3,18 +3,37 @@
 
 ## management.proto
 
-- **来源**：netbirdio/netbird tag `v0.81.4`，commit
-  `7e791d3e2972ddb763bb0e5c3bff4f9e14f70033`（2026-10-24；该 tag 为 annotated
-  tag，tag 对象 `2cbeca2bf22ecab597dd96d70ad53e1ed73ac4aa`）。
+- **来源**：netbirdio/netbird tag `v0.84.0`，commit
+  `22eac80ddcb056b2c4738309240bda2711bafd98`（2026-11-27；该 tag 为 annotated
+  tag，tag 对象 `29b71cc3f4541ea119721d489375cbd225b23296`）。
 - **上游路径**：`shared/management/proto/management.proto`
 - **复制方式**：与上述 tag 逐字复制，未做任何修改（sha256
-  `8916e1256cc32c586f2a8618cd1d2a0dcf79d8f736df3d8ebc45cb32cbb3a207`，
+  `19839fd13bcceb647e9716ba503fd2451b74667541abd57efe03aa8a0d08c9ee`，
   与 `refs/netbird` 内同路径文件一致）。
 - **SessionExtend**：`PKCEAuthorizationFlowRequest.SessionExtend = 1` 由 v0.81.4
-  **原生提供**，本目录为该 tag 的逐字副本、sha256 与上游一致。会话续期必须发送
-  此标志，上游服务端据此强制 `prompt=login`（`applySessionExtendFlowPolicy`）；
-  本仓 `client/core/src/grpc.rs` 的 `get_pkce_authorization_flow(session_extend)`
-  是唯一发送方。
+  **原生提供**（v0.84.0 继续提供，该字段未变），本目录为该 tag 的逐字副本、sha256
+  与上游一致。会话续期必须发送此标志，上游服务端据此强制 `prompt=login`
+  （`applySessionExtendFlowPolicy`）；本仓 `client/core/src/grpc.rs` 的
+  `get_pkce_authorization_flow(session_extend)` 是唯一发送方。
+- **v0.84.0 相对 v0.81.4 的差异是纯增量**：与上一 pin（v0.81.4，sha256
+  `8916e1256cc32c58…`）相比，本副本只有**新增字段**与若干注释措辞调整
+  （"agent" → "client"），没有删除、改名或改号：
+  - `PeerKeys.authPubKey = 3`（bytes）
+  - `Flags.serverVNCAllowed = 18`
+  - `PeerSystemMeta.sysHardwareUUID = 21`
+  - `NetbirdConfig.authToken = 7`（bytes）
+  - `NetworkMap.vncAuth = 14`，并新增消息 `VNCAuth` 与 `SessionPubKey`
+  - `PeerCompact.login_expired = 15`
+  - `PolicyCompact.session_pub_key = 14` / `session_display_name = 15`
+  - `NetworkResourceRaw.skip_auto_apply = 10`
+  - `enum RuleProtocol.NETBIRD_VNC = 7`
+
+  这些字段本客户端**目前既不读取也不填充**：本仓只为对齐 pin 换取可核验的协议
+  副本，不因字段存在就实现相应行为。
+- **抬 pin ≠ 支持 peer-auth**：v0.84.0 的 peer-auth 依赖 `PeerKeys.authPubKey` /
+  `NetbirdConfig.authToken` 等字段与新的 Signal/Relay 认证流程（上游 #8493），
+  本客户端仍走 **legacy** 认证路径。字段出现在 proto 里只说明线上格式留了位置，
+  不代表本客户端实现了 peer-auth；两者不得混为一谈。
 - **许可**：**BSD-3-Clause**。上游根 LICENSE 声明仅顶层 `management/`、`signal/`、
   `relay/`、`combined/` 四个目录为 AGPLv3；本文件位于 `shared/` 目录下，不在该
   排除列表内，适用 BSD-3-Clause。原文件**没有**内嵌版权/许可头（文件以
@@ -37,8 +56,10 @@ codegen（`build.rs`）通过 `protox::Compiler` 内建的
 
 ## signalexchange.proto（N4a）
 
-- **来源**：同上 tag `v0.81.4` / commit
-  `7e791d3e2972ddb763bb0e5c3bff4f9e14f70033`。
+- **来源**：同上 tag `v0.84.0` / commit
+  `22eac80ddcb056b2c4738309240bda2711bafd98`。该文件自 v0.81.4 起
+  **逐字节未变**：v0.84.0 与 v0.81.4 的 sha256 完全相同（见下方复制方式），
+  因此本次抬 pin 未改动此文件。
 - **上游路径**：`shared/signal/proto/signalexchange.proto`
 - **复制方式**：逐字复制，未做任何修改（sha256 复制前后一致；
   `9374413168551f7ded6c009dda2bfaa55e111bf138f2fe61780752a05c566ab9`）。
@@ -64,4 +85,5 @@ sha256sum "$repo_root/client/core/proto/management.proto" \
 ```
 
 `refs/netbird` 按主仓 gitlink 固定版本，初始化命令见[根 README](../../../README.md#上游参考仓)。
-两个文件均为 v0.81.4 逐字副本，上述四份 sha256 应两两一致；不一致即说明副本被改动。
+两个文件均为 v0.84.0 逐字副本（`signalexchange.proto` 自 v0.81.4 起未变），上述四份
+sha256 应两两一致；不一致即说明副本被改动。

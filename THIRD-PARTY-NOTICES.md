@@ -16,7 +16,7 @@
 
 NetBird GmbH & AUTHORS 的 BSD-3-Clause 原版权、条款与免责全文保存在 [固定 67c2041 上游 LICENSE](docs/release/0.0.49/dependencies/licenses/netbird-67c2041/LICENSE)。文本取自 `67c2041fb5534c19d7b2320617cfc3aaab8e7d3d` 的 git 对象：除顶层 management/、signal/、relay/、combined/ 外适用 BSD-3-Clause，上述服务端目录适用 AGPLv3；已保存能取得的相应目录许可证。未用上游最新 main 的声明替代固定 snapshot。
 
-引入的 management.proto 和 signalexchange.proto 位于上游 shared/；当前基线为 tag `v0.81.4`（commit `7e791d3e2972ddb763bb0e5c3bff4f9e14f70033`，2026-10-24），两个 proto 均为该 tag 的逐字副本，`SessionExtend` 由该 tag 原生提供（不再是从 67c2041 追加的字段）。当前 SHA-256、准确路径与新增历史固定许可证据见源码说明。客户端还参照固定 67c2041 的协议和行为实现；未核全逐行来源，不作“全部只来自 BSD”或已完成所有许可义务的结论。独立非官方项目不代表 NetBird 维护、背书或支持。WireGuard 等名称/商标归各权利人所有。
+引入的 management.proto 和 signalexchange.proto 位于上游 shared/；当前基线为 tag `v0.84.0`（commit `22eac80ddcb056b2c4738309240bda2711bafd98`，2026-11-27），两个 proto 均为该 tag 的逐字副本，`SessionExtend` 由该 tag 原生提供（不再是从 67c2041 追加的字段）；相对 v0.81.4，`management.proto` 只有新增字段（纯增量），`signalexchange.proto` 逐字节未变，且**抬 pin 不等于本客户端支持 peer-auth**（peer-auth 仍是 legacy 路径）。当前 SHA-256、准确路径与新增历史固定许可证据见源码说明。客户端还参照固定 67c2041 的协议和行为实现；未核全逐行来源，不作“全部只来自 BSD”或已完成所有许可义务的结论。独立非官方项目不代表 NetBird 维护、背书或支持。WireGuard 等名称/商标归各权利人所有。
 
 ## 尚存缺口
 

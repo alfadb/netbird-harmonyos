@@ -733,6 +733,8 @@ mod tests {
             }),
             flow: None,
             metrics: None,
+            // v0.84.0 field; peer-auth is not implemented, so it stays empty.
+            auth_token: Vec::new(),
         };
         let servers = NetbirdServers::from_proto(&cfg);
         assert_eq!(servers.stuns, vec!["stun:stun.netbird.io:3478"]);
