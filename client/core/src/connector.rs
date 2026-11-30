@@ -949,6 +949,11 @@ pub struct ConnectorConfig {
     /// deliberately NOT invoked, so a config without `route_selection` behaves
     /// exactly as before this increment.
     pub route_selection: RouteSelector,
+    /// L1 peer-auth 身份私钥（可选）：配置 JSON 的 `peer_auth_key`（PKCS#8
+    /// Ed25519 PEM 或裸 DER 字符串），与 `private_key` 同一文档、由 ArkTS
+    /// 持久化。`None` = 未配置；本字段**不**决定开关（L5），也不参与登录/
+    /// Signal/Relay 接线（L2-L4）。`PeerAuthKey` 的 `Debug` 只暴露公钥。
+    pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
 }
 
 impl ConnectorConfig {
@@ -974,7 +979,8 @@ impl ConnectorConfig {
     ///   "route_selection": {
     ///     "selected_routes": [], "deselected_routes": ["HostInternal"],
     ///     "deselect_all": false
-    ///   }
+    ///   },
+    ///   "peer_auth_key": "-----BEGIN PRIVATE KEY-----\n... (optional)"
     /// }
     /// ```
     ///
@@ -1020,6 +1026,13 @@ impl ConnectorConfig {
     /// T0 e15ac: this is the SEED only. The same state can be replaced live by
     /// `connector_route_selection_set_json`, serialized with the map pipeline,
     /// so a user toggle takes effect without a restart/reconnect.
+    ///
+    /// `peer_auth_key` (L1, optional): the peer-auth Ed25519 identity key as a
+    /// PKCS#8 PEM (or bare DER) string, persisted by the shell like
+    /// `private_key`. Absent = not configured. Shape is validated here
+    /// (`crate::peer_auth::PeerAuthKey::from_pkcs8`); the peer-auth ENABLE
+    /// switch and every login/Signal/Relay use are later increments (L2-L5),
+    /// so this field alone changes no behavior.
     pub fn from_json(text: &str) -> Result<ConnectorConfig, ConfigError> {
         let doc = config::parse_document(text)?;
         let entries = match doc {
@@ -1050,6 +1063,9 @@ impl ConnectorConfig {
         // decision B: the optional startup selection state (absent = default
         // all-selected). Validated here, before any Sync can run.
         let mut route_selection: Option<RouteSelector> = None;
+        // L1: optional peer-auth identity key (absent = not configured; the
+        // enable switch is L5 and no protocol path reads it yet).
+        let mut peer_auth_key: Option<crate::peer_auth::PeerAuthKey> = None;
 
         for (key, val) in &entries {
             match key.as_str() {
@@ -1163,6 +1179,18 @@ impl ConnectorConfig {
                         }
                     }
                 }
+                // L1: optional peer-auth identity key — shape-checked at parse
+                // time; absent = not configured (the enable switch is L5).
+                "peer_auth_key" => {
+                    let s = field_str(val, "peer_auth_key")?;
+                    let key = crate::peer_auth::PeerAuthKey::from_pkcs8(s.as_bytes()).map_err(
+                        |e| ConfigError::Field {
+                            field: "peer_auth_key",
+                            reason: e.to_string(),
+                        },
+                    )?;
+                    peer_auth_key = Some(key);
+                }
                 _ => {} // unknown fields ignored
             }
         }
@@ -1208,6 +1236,7 @@ impl ConnectorConfig {
             advertised_candidates,
             relay_enabled,
             route_selection: route_selection.unwrap_or_default(),
+            peer_auth_key,
         })
     }
 }
@@ -10153,6 +10182,41 @@ mod tests {
         );
         let err = ConnectorConfig::from_json(&bad_flag).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "force_default_route", .. }), "{err}");
+    }
+
+    // L1: peer-auth 身份密钥的配置接线（缺失 = 未配置；坏 PEM 拒绝；Debug 不泄漏私钥）
+    #[test]
+    fn config_peer_auth_key_is_optional_and_validated() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(cfg.peer_auth_key.is_none(), "缺失 peer_auth_key = 未配置");
+
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = key.to_pkcs8_pem();
+        let doc = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"peer_auth_key\":\"{}\"}}",
+            test_private_key_b64(1),
+            crate::util::json_escape(&pem)
+        );
+        let cfg = ConnectorConfig::from_json(&doc).expect("config with peer_auth_key");
+        assert_eq!(
+            cfg.peer_auth_key.as_ref().expect("key present").public_key(),
+            key.public_key()
+        );
+        // Debug 只暴露公钥（PeerAuthKey 的格式化实现），私钥 PEM 不得出现
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("PeerAuthKey"), "{debug}");
+        assert!(!debug.contains("PRIVATE KEY"), "Debug leaked the key: {debug}");
+
+        let bad_pem = "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n";
+        let bad = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"peer_auth_key\":\"{}\"}}",
+            test_private_key_b64(1),
+            crate::util::json_escape(bad_pem)
+        );
+        let err = ConnectorConfig::from_json(&bad).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
     }
 
     /// N3-7 gap 3: `terminal` = the worker ENDED BY ITSELF (fatal /
