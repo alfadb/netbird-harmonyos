@@ -492,17 +492,13 @@ pub const METADATA_SIGNATURE: &str = "x-netbird-auth-sig-bin";
 /// 10-minute skew so a cached proof never approaches staleness.
 pub const PROOF_REFRESH_SECS: u64 = 300;
 
-/// Hostname normalization failure. The non-ASCII case is explicit: this
-/// build declares no IDNA/punycode crate (Cargo.lock's `idna` is only a
-/// transitive dependency of hickory-proto), so an A-label cannot be derived
-/// locally. Refusing is the honest alternative to signing a host the server
-/// can never match.
+/// Hostname normalization failure. Non-ASCII (IDN) hosts are converted to
+/// their punycode A-label by the shared rule, so only malformed / unencodable
+/// hosts fail here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignalAuthError {
-    /// The dialed host is not ASCII (would need `domain.PunycodeString`).
-    NonAsciiHost,
     /// Empty host, a forbidden character (`/[] `), or >255 bytes
-    /// (`shared/peerauth/proof.go:86-96`).
+    /// (`shared/peerauth/proof.go:86-96`), or an IDNA conversion failure.
     MalformedHost(String),
     /// The proof message cannot be assembled (token > u16 / host > u8). A
     /// RECOVERABLE error, never a panic: the release build is
@@ -517,9 +513,6 @@ pub enum SignalAuthError {
 impl core::fmt::Display for SignalAuthError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SignalAuthError::NonAsciiHost => {
-                write!(f, "non-ASCII signal host unsupported")
-            }
             SignalAuthError::MalformedHost(host) => {
                 write!(f, "malformed signal host {host:?}")
             }
@@ -535,10 +528,11 @@ impl std::error::Error for SignalAuthError {}
 
 /// Reduce a dialed Signal host to the form both sides sign, mirroring
 /// upstream `NormalizeHostname` (`shared/peerauth/proof.go:86-107`):
-/// TrimSpace → lower-case → strip ONE trailing dot; reject empty,
-/// `"/[]"` or space; an IP address takes `netip.Addr.Unmap()` canonical form
-/// (v4-mapped IPv6 → IPv4, IPv6 compressed); ASCII domains are already their
-/// own A-label. Total length ≤255 (the proof's u8 host-length field).
+/// TrimSpace → IDNA A-label for a non-ASCII (IDN) host → lower-case → strip ONE
+/// trailing dot; reject empty, `"/[]"` or space; an IP address takes
+/// `netip.Addr.Unmap()` canonical form (v4-mapped IPv6 → IPv4, IPv6
+/// compressed); ASCII domains are already their own A-label. Total length ≤255
+/// (the proof's u8 host-length field).
 ///
 /// Blocker C: this is a THIN WRAPPER around
 /// [`crate::peer_auth::normalize_proof_host`] — the Relay path calls the very
@@ -547,15 +541,12 @@ impl std::error::Error for SignalAuthError {}
 /// result is additionally guaranteed to be an ASCII gRPC metadata value
 /// (`x-netbird-auth-host`): control bytes are refused by the shared rule.
 ///
-/// **Deliberate deviation**: upstream converts a non-ASCII (IDN) host to its
-/// punycode A-label via `netbirdio/domain`. No IDNA crate is declared here
-/// (and adding one is out of scope), so a non-ASCII host is REFUSED with
-/// [`SignalAuthError::NonAsciiHost`] instead — only IDN deployments differ.
+/// IDN hosts are converted the same way upstream does it
+/// (`golang.org/x/net/idna` in `NormalizeHostname`), so an IDN deployment
+/// signs exactly the host the server's allow-list holds.
 pub fn normalize_signal_hostname(host: &str) -> Result<String, SignalAuthError> {
-    crate::peer_auth::normalize_proof_host(host).map_err(|err| match err {
-        crate::peer_auth::PeerAuthError::HostNotAscii => SignalAuthError::NonAsciiHost,
-        _ => SignalAuthError::MalformedHost(host.to_string()),
-    })
+    crate::peer_auth::normalize_proof_host(host)
+        .map_err(|_| SignalAuthError::MalformedHost(host.to_string()))
 }
 
 /// Mutable proof state: the current token and the cached `(ts, signature)`.
@@ -2112,17 +2103,18 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         );
     }
 
-    /// Non-ASCII (IDN) hosts: this build has NO usable IDNA/punycode crate
-    /// (Cargo.lock's `idna` is a transitive dep of hickory, not declared),
-    /// so A-label conversion is not available — refuse with the documented
-    /// message instead of signing a host the server can never match.
+    /// Non-ASCII (IDN) hosts: converted to their punycode A-label by the
+    /// shared rule, so the signal path signs exactly the host upstream's
+    /// `NormalizeHostname` (`proof.go:86-107`, `golang.org/x/net/idna`) signs.
     #[test]
-    fn signal_host_non_ascii_is_refused_with_explicit_error() {
-        let err = normalize_signal_hostname("bücher.example").expect_err("IDN refused");
-        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
-        let err = SignalAuth::new(&fixed_token(), fixed_key(), "сигнал.example")
-            .expect_err("IDN refused at construction");
-        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+    fn signal_host_idn_is_converted_to_its_alabel() {
+        assert_eq!(
+            normalize_signal_hostname("bücher.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
+        let auth = SignalAuth::new(&fixed_token(), fixed_key(), "сигнал.example")
+            .expect("IDN host is accepted at construction");
+        assert_eq!(auth.hostname(), "xn--80afooiv.example");
     }
 
     /// Blocker C: a host that cannot be a gRPC ASCII metadata value (control

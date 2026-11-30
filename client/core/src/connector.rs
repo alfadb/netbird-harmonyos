@@ -1365,12 +1365,13 @@ impl ConnectorConfig {
     }
 }
 
-/// 证书姿态 S2：按 `cert_store_dir` 打开只读证书存储。
+/// 证书姿态 S2：按 `cert_store_dir` 打开只读证书存储（**目录内容快照**）。
 ///
 /// `None`（未配置）⇒ 不打开；目录不存在 ⇒ 空 store（`Ok(empty)`，不是
 /// 错误）；打不开 / 不是目录 ⇒ `None` 并只记一行**脱敏**状态。无论哪种分支
 /// 都不影响连接——上游把「没有候选证书」同样当成「不发 proof」
-/// （`collect.go:50-59`）。启动路径与单测共用这一个入口。
+/// （`collect.go:50-59`）。S3 在每次 challenge generation 变化时重新调用它
+/// 枚举目录（证书轮换无需重启会话），启动路径与单测也共用这一个入口。
 fn open_cert_proof_store(
     dir: Option<&str>,
 ) -> Option<Arc<crate::certproof::CertProofStore>> {
@@ -1936,12 +1937,13 @@ struct ConnectorShared {
     /// `apply_update` / Login 成功后短暂持有，emit 观测行在锁外完成，绝不与
     /// `inner` 或数据面锁嵌套。
     cert_posture: Mutex<CertPostureState>,
-    /// 证书姿态 S2：本次会话的只读证书存储（`ConnectorConfig.cert_store_dir`
-    /// 存在时在 [`ConnectorHandle::spawn_with_relay_selected`] 里打开并放入；
-    /// `None` = 没配置或打不开）。`OnceLock` 与 `ice` / `signal` 同形态：spawn
-    /// 只写一次，S3 只读。**不含材料可打印**：`CertProofStore` 的 `Debug`
-    /// 只有条数与算法名。
-    cert_proof_store: std::sync::OnceLock<Arc<crate::certproof::CertProofStore>>,
+    /// 证书姿态 S2：本次会话的证书存储**目录**（`ConnectorConfig.cert_store_dir`
+    /// 存在时在 [`ConnectorHandle::spawn_with_relay_selected`] 里写入一次；
+    /// `None` = 没配置）。目录**内容不缓存**：S3 在每次 challenge generation
+    /// 变化时重新枚举（见 [`Self::cert_proof_store`]），所以证书热轮换在下一次
+    /// generation 生效，不再需要重启会话——与上游每次收集重新读目录一致
+    /// （`client/internal/certproof/store.go:90-110` @v0.84.0）。
+    cert_store_dir: OnceLock<String>,
     /// 证书姿态 S3：当前 challenge generation 的 proof 缓存（独立叶子锁；
     /// sync 路径只读，收集只在 generation 变化时发生一次）。见
     /// [`CertProofCache`]。
@@ -2324,7 +2326,7 @@ impl ConnectorShared {
                 recreate: RecreateStatus::default(),
             }),
             cert_posture: Mutex::new(CertPostureState::default()),
-            cert_proof_store: std::sync::OnceLock::new(),
+            cert_store_dir: OnceLock::new(),
             cert_proof_cache: Mutex::new(CertProofCache::default()),
             cert_wg_pub_key: OnceLock::new(),
             cert_proof_sender: OnceLock::new(),
@@ -3532,12 +3534,21 @@ impl ConnectorShared {
     }
 
     /// 证书姿态 S2 只读句柄：S3 用它（配合 [`Self::cert_posture`] 的
-    /// challenge）签名并组装 proof。`None` = 本次会话没有配置
-    /// `cert_store_dir`（或 store 打不开），即「没有可签的证书」——与上游
-    /// 零配置移动端同档，不是错误。
+    /// challenge）签名并组装 proof。
+    ///
+    /// **语义**：每次调用都从 `cert_store_dir` 重新枚举一次目录，返回**当前**
+    /// 磁盘内容的快照。目录小、且只在 challenge generation 变化时由
+    /// [`Self::refresh_cert_proofs`] 调用，所以不缓存目录 mtime、也不加定时器
+    /// ——证书轮换（换文件/换链）在下一次 generation 直接生效，不需重启会话
+    /// （上游 `fileStore.Candidates` 同样每次收集重新枚举目录，
+    /// `client/internal/certproof/store.go:90-110` @v0.84.0）。
+    ///
+    /// `None` = 没配置 `cert_store_dir`（或目录打不开，只记一行脱敏状态），
+    /// 即「没有可签的证书」——与上游零配置移动端同档，不是错误；目录不存在
+    /// / 为空 ⇒ `Some(空 store)`，同样只表现为「不发 proof」。
     #[allow(dead_code)] // S3 接入点；S2 只有单测调用。
     fn cert_proof_store(&self) -> Option<Arc<crate::certproof::CertProofStore>> {
-        self.cert_proof_store.get().cloned()
+        open_cert_proof_store(self.cert_store_dir.get().map(String::as_str))
     }
 
     /// 证书姿态 S3：安装 `SyncMeta` 上送接缝（登录成功后调用一次；生产实现
@@ -3557,12 +3568,14 @@ impl ConnectorShared {
     /// @v0.84.0）。没有 store / 不知道 peer WG 公钥 ⇒ 什么都不做，行为与 S3 前
     /// 逐字节相同。
     fn refresh_cert_proofs(&self) {
-        let Some(store) = self.cert_proof_store() else { return; };
         let Some(wg_pub_key) = self.cert_wg_pub_key.get() else { return; };
         let posture = self.cert_posture();
         if posture.generation == 0 {
             return;
         }
+        // 证书轮换：generation 变了才重新枚举目录，拿磁盘上的最新候选。目录
+        // 小、且这是**唯一**的收集触发点，所以不做 mtime 缓存、不加定时器。
+        let Some(store) = self.cert_proof_store() else { return; };
         let mut cache = self.cert_proof_cache.lock_poison();
         if cache.for_generation == posture.generation {
             return; // same generation: neither recompute nor re-send
@@ -7120,9 +7133,10 @@ impl SignalRuntime {
         // L3: the Signal proof handler is built once the dialed HOST is known
         // (the token may still be empty — Management pushes it later, and the
         // handler must already exist so that push can re-register the stream).
-        // A non-ASCII (IDN) host is an explicit parse-class failure: this
-        // build has no IDNA/punycode crate, and silently registering as legacy
-        // would be fatal against a peer-auth-required Signal.
+        // An IDN host is converted to its punycode A-label by the shared rule
+        // (upstream `NormalizeHostname`); a host IDNA itself rejects stays an
+        // explicit parse-class failure — silently registering as legacy would
+        // be fatal against a peer-auth-required Signal.
         let auth = {
             let token = self.auth_token.lock_poison();
             match signal_auth_for_link(materials.auth_key.as_ref(), &token, &endpoint) {
@@ -7591,10 +7605,11 @@ impl ConnectorHandle {
             peer_auth_enabled,
             peer_auth_enabled && secrets.peer_auth_key.is_some(),
         ));
-        // 证书姿态 S2：配置了 `cert_store_dir` 就打开只读证书存储，挂到共享
-        // 状态上供 S3 取用。这里**只读**，不调 `proofs`、不发任何东西（S3）。
-        if let Some(store) = open_cert_proof_store(cert_store_dir.as_deref()) {
-            let _ = shared.cert_proof_store.set(store);
+        // 证书姿态 S2：配置了 `cert_store_dir` 就只记下目录；目录内容由 S3
+        // 在每次 challenge generation 变化时重新枚举（证书轮换无需重启会话）。
+        // 这里**不读盘**，不调 `proofs`、不发任何东西（S3）。
+        if let Some(dir) = cert_store_dir.as_deref() {
+            let _ = shared.cert_store_dir.set(dir.to_string());
         }
         // 证书姿态 S3：proof 签在 peer 的 WG 公钥上（32B）。工厂知道身份密钥；
         // 测试桩不知道 ⇒ 不签名，行为与「没有 store」相同。
@@ -14980,9 +14995,9 @@ mod tests {
         );
     }
 
-    /// S2: `cert_store_dir` → 只读 store 句柄挂到 shared（S3 从这里取）。
-    /// 未配置 ⇒ `None`；空目录 ⇒ 打开成功但 0 候选；**普通文件** ⇒ None
-    /// （只记脱敏状态，不影响连接）。
+    /// S2: `cert_store_dir` 挂在 shared 上，S3 的 getter 每次重新枚举。
+    /// 未配置 ⇒ `None`；空/缺失目录 ⇒ 打开成功但 0 候选；**普通文件** ⇒
+    /// None（只记脱敏状态，不影响连接）。
     #[test]
     fn cert_posture_store_handle_is_wired_read_only() {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -15002,12 +15017,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp store dir");
         let dir_text = dir.to_str().expect("utf8 temp path").to_string();
 
-        let store = open_cert_proof_store(Some(&dir_text)).expect("an empty store opens");
-        assert_eq!(store.candidates(), 0);
-        assert!(
-            shared.cert_proof_store.set(store).is_ok(),
-            "spawn stores the handle once"
-        );
+        let _ = shared.cert_store_dir.set(dir_text.clone());
         let handle = shared
             .cert_proof_store()
             .expect("S3 reads the store through this getter");
@@ -15018,7 +15028,12 @@ mod tests {
         std::fs::write(&file, b"x").expect("write file");
         assert!(open_cert_proof_store(Some(file.to_str().expect("utf8 path"))).is_none());
 
+        // 目录消失 ⇒ 仍是一份空 store（不是错误，下次 generation 照常刷新）。
         std::fs::remove_dir_all(&dir).ok();
+        let empty = shared
+            .cert_proof_store()
+            .expect("a missing store directory is an empty store, not an error");
+        assert_eq!(empty.candidates(), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -15054,10 +15069,11 @@ mod tests {
     }
 
     /// An Ed25519 `root → intermediate → leaf` chain written in the upstream
-    /// store layout; returns the OPENED store plus the ROOT PEM a challenge
-    /// must carry to select that chain. The store reads every candidate into
-    /// memory on open, so the fixture directory can go away immediately.
-    fn cert_proof_fixture(tag: &str) -> (Arc<crate::certproof::CertProofStore>, String) {
+    /// store layout. Returns the LIVE temp dir (S3 re-enumerates it on every
+    /// generation change, rotation tests overwrite it), the ROOT PEM a
+    /// challenge must carry to select that chain, and the leaf DER in
+    /// `device.pem`.
+    fn cert_proof_fixture(tag: &str) -> (crate::certproof::test_support::TempDir, String, Vec<u8>) {
         let dir = crate::certproof::test_support::TempDir::new(tag);
         let (leaf, intermediate, root, key) =
             crate::certproof::test_support::make_chain(&rcgen::PKCS_ED25519);
@@ -15067,10 +15083,7 @@ mod tests {
             &[&leaf, &intermediate, &root],
             &key,
         );
-        let store = Arc::new(
-            crate::certproof::CertProofStore::open(dir.path()).expect("open fixture store"),
-        );
-        (store, crate::certproof::test_support::cert_pem(&root))
+        (dir, crate::certproof::test_support::cert_pem(&root), leaf)
     }
 
     fn proof_challenge(nonce: &[u8], ca_pem: &str) -> crate::grpc::proto::CertificateChallenge {
@@ -15093,23 +15106,38 @@ mod tests {
         shared.apply_update(&NoopCertWg, &NoopHost, &update);
     }
 
-    /// A shared wired the S3 way: real fixture store, a peer WG public key and
-    /// a recording upload seam.
-    fn cert_proof_shared() -> (ConnectorShared, Arc<RecordingCertSender>, String) {
+    /// A shared wired the S3 way: the certificate store DIR, a peer WG public
+    /// key and a recording upload seam.
+    fn cert_proof_shared_wired(
+        dir: &crate::certproof::test_support::TempDir,
+    ) -> (ConnectorShared, Arc<RecordingCertSender>) {
         let shared = ConnectorShared::new(false, None);
-        let (store, ca_pem) = cert_proof_fixture("s3-proofs");
-        assert!(shared.cert_proof_store.set(store).is_ok());
+        let _ = shared
+            .cert_store_dir
+            .set(dir.path().to_str().expect("utf8 temp path").to_string());
         let _ = shared
             .cert_wg_pub_key
             .set([0x42u8; crate::certproof::WG_PUB_KEY_LEN]);
         let sender = RecordingCertSender::new();
         let _ = shared.cert_proof_sender.set(sender.clone());
-        (shared, sender, ca_pem)
+        (shared, sender)
+    }
+
+    /// [`cert_proof_shared_wired`] with the fixture chain plus its ROOT PEM.
+    fn cert_proof_shared() -> (
+        ConnectorShared,
+        Arc<RecordingCertSender>,
+        String,
+        crate::certproof::test_support::TempDir,
+    ) {
+        let (dir, ca_pem, _leaf) = cert_proof_fixture("s3-proofs");
+        let (shared, sender) = cert_proof_shared_wired(&dir);
+        (shared, sender, ca_pem, dir)
     }
 
     #[test]
     fn cert_posture_proofs_refresh_per_generation_and_resend_on_new_nonce() {
-        let (shared, sender, ca_pem) = cert_proof_shared();
+        let (shared, sender, ca_pem, _dir) = cert_proof_shared();
         let first_nonce = vec![0x11u8; 40];
         apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
 
@@ -15152,6 +15180,58 @@ mod tests {
         assert_eq!(sends[1][0].nonce, second_nonce);
     }
 
+    /// 证书轮换不再需要重启会话：S3 在每次 challenge generation 变化时重新
+    /// 枚举 `cert_store_dir`。链 A → gen1 的 proof 是 A；把目录内容换成链 B
+    /// （同一个 shared）→ gen2 的 proof 就是 B；目录被删 → gen3 的 proofs
+    /// 为空且不报错。上游同样每次收集重新枚举目录
+    /// （`client/internal/certproof/store.go:90-110` @v0.84.0）。
+    #[test]
+    fn cert_posture_store_reopens_on_every_generation_change() {
+        let (dir, ca_a, leaf_a) = cert_proof_fixture("s3-rotate");
+        let (shared, sender) = cert_proof_shared_wired(&dir);
+        let first_nonce = vec![0x66u8; 40];
+        apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_a));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 1);
+        assert_eq!(cache.proofs.len(), 1, "gen1 proves the fixture chain A");
+        assert_eq!(cache.proofs[0].chain[0], leaf_a, "gen1 signs chain A's leaf");
+        assert_eq!(sender.sends().len(), 1);
+
+        // Certificate rotation: the SAME directory now holds chain B.
+        let (leaf_b, intermediate_b, root_b, key_b) =
+            crate::certproof::test_support::make_chain(&rcgen::PKCS_ED25519);
+        crate::certproof::test_support::write_chain(
+            dir.path(),
+            "device.pem",
+            &[&leaf_b, &intermediate_b, &root_b],
+            &key_b,
+        );
+        let ca_b = crate::certproof::test_support::cert_pem(&root_b);
+        apply_cert_challenge(&shared, proof_challenge(&[0x77u8; 40], &ca_b));
+
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 2);
+        assert_eq!(cache.proofs.len(), 1, "gen2 picks up the rotated chain B");
+        assert_eq!(
+            cache.proofs[0].chain[0], leaf_b,
+            "gen2 proves chain B without restarting the session"
+        );
+        assert_eq!(sender.sends().len(), 2, "the rotated generation re-sends");
+
+        // The store directory disappears: no candidates ⇒ an empty proof set,
+        // NOT an error (upstream treats os.ErrNotExist as "no candidates").
+        std::fs::remove_dir_all(dir.path()).expect("remove store dir");
+        apply_cert_challenge(&shared, proof_challenge(&[0x88u8; 40], &ca_b));
+        let cache = shared.cert_proof_cache.lock_poison().clone();
+        assert_eq!(cache.for_generation, 3);
+        assert!(
+            cache.proofs.is_empty(),
+            "a missing store yields no proof, not an error"
+        );
+        assert_eq!(sender.sends().len(), 3, "the empty generation still refreshes once");
+    }
+
     #[test]
     fn cert_posture_without_store_computes_and_sends_nothing() {
         let shared = ConnectorShared::new(false, None);
@@ -15168,14 +15248,14 @@ mod tests {
 
     #[test]
     fn cert_posture_falls_back_to_the_previous_challenge() {
-        let (shared, sender, ca_pem) = cert_proof_shared();
+        let (shared, sender, ca_pem, _dir) = cert_proof_shared();
         let first_nonce = vec![0x44u8; 40];
         apply_cert_challenge(&shared, proof_challenge(&first_nonce, &ca_pem));
 
         // A new window whose CA the store cannot chain to: the current
         // challenge proves nothing, so the PREVIOUS window's nonce is used
         // (management still accepts it — challenge.go:137-140 @v0.84.0).
-        let (_foreign_store, foreign_ca) = cert_proof_fixture("s3-foreign");
+        let (_foreign_dir, foreign_ca, _foreign_leaf) = cert_proof_fixture("s3-foreign");
         apply_cert_challenge(&shared, proof_challenge(&[0x55u8; 40], &foreign_ca));
 
         let cache = shared.cert_proof_cache.lock_poison().clone();
@@ -16475,10 +16555,12 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
                 .is_none()
         );
 
-        // non-ASCII host is an explicit error (no IDNA crate in this build).
-        let err = signal_auth_for_link(Some(&key), &token, "https://bücher.example:10000")
-            .expect_err("IDN host refused");
-        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+        // IDN host: converted to its punycode A-label (upstream
+        // `NormalizeHostname`, proof.go:86-107) — same rule as Relay.
+        let idn = signal_auth_for_link(Some(&key), &token, "https://bücher.example:10000")
+            .expect("IDN host is valid")
+            .expect("auth material");
+        assert_eq!(idn.hostname(), "xn--bcher-kva.example");
     }
 
     #[test]

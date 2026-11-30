@@ -1170,6 +1170,7 @@ dependencies = [
  "futures-core",
  "hickory-proto",
  "hyper-util",
+ "idna",
  "prost",
  "prost-types",
  "protox",

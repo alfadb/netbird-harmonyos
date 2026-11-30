@@ -112,12 +112,13 @@ peer-auth 的客户端开关只影响「是否上报公钥 / 是否消费 token�
 
 ## 5. 已知限制
 
-- **非 ASCII（IDN）host 直接 fail-closed**：本仓没有 IDNA/punycode 依赖。
-  Signal 侧对非 ASCII host 报 `non-ASCII signal host unsupported`（parse 类），
-  链路**不启动**——不会退化成「悄悄以 legacy 注册」，因为那在 required 服务端
-  上是致命失败。Relay 侧 host 只做「去空白 → 小写 → 去单个尾点」，**不做
-  punycode / IPv6 压缩**。使用 IDN 域名时，请把服务端 `--peer-auth-hostnames`
-  配成客户端实际拨号的 ASCII/IP 形式，或使用 ASCII 域名。
+- **IDN host 按 punycode A-label 处理**：非 ASCII（IDN）host 先用 UTS46 转成
+  A-label（`idna` 1.1，与上游 `NormalizeHostname` 的 `golang.org/x/net/idna`
+  一致），再走小写 / 去单个尾点 / IP 规范形 / 长度规则；Signal 与 Relay 共用
+  同一条规则。服务端 `--peer-auth-hostnames` 请配成同一 A-label 形式（例如
+  `exämple.com` 配 `xn--exmple-cua.com`）或 IP 形式。IDNA 明确拒绝的码点仍是
+  parse 类失败、链路**不启动**——不会退化成「悄悄以 legacy 注册」，因为那在
+  required 服务端上是致命失败。
 - **hostname 规范化必须两端一致**：客户端只做上述规范化；服务端 `--peer-auth-hostnames`
   逐字比较。大小写、尾点、IPv4 映射的 IPv6 等写法差异都会导致拒绝。
 - **`--peer-auth-check-time` 依赖设备时钟**：偏移超过 ±10 分钟即被拒。
