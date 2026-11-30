@@ -259,24 +259,26 @@ pub struct LoginParams {
     pub meta: PeerMeta,
 }
 
-/// S1（证书姿态）：从下发的 `repeated Checks` 里取出 certificate-posture 的
-/// nonce。
+/// S1/S2（证书姿态）：从下发的 `repeated Checks` 里取出 certificate-posture
+/// 的 **challenge**（nonce + CA PEM）。
 ///
 /// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 挂在
-/// `Checks.certificateChallenge` 上（management.proto L717-736），下发点是
+/// `Checks.certificateChallenge` 上（management.proto L771-791），下发点是
 /// Login 响应（`server.go:795`）、首个 Sync 响应（`:1035`）与每次推送的
-/// update（`peer_update_handler.go:131`），全部 @v0.84.0。S1 只收集 nonce：
-/// 不签名、不发 proof（那是 S2/S3）。`Checks` 的其余字段（`files` 等）与
-/// `CertificateChallenge.caCertificates` 继续忽略。
+/// update（`peer_update_handler.go:131`），全部 @v0.84.0。S1 只存 nonce；
+/// S2 需要 `caCertificates` 才能选链（`shared/management/certposture/chain.go:15-22`），
+/// 所以这里连同 CA 一起交出去（S3 才签名/上送）。
 ///
 /// 一次响应可带多个 `Checks`（proto 是 repeated）：取第一个带非空 nonce 的
 /// challenge；空 nonce 视同未下发，不覆盖已有的有效 challenge。
-pub(crate) fn certificate_challenge_nonce(checks: &[proto::Checks]) -> Option<Vec<u8>> {
+pub(crate) fn certificate_challenge(
+    checks: &[proto::Checks],
+) -> Option<proto::CertificateChallenge> {
     checks
         .iter()
         .filter_map(|check| check.certificate_challenge.as_ref())
-        .map(|challenge| challenge.nonce.clone())
-        .find(|nonce| !nonce.is_empty())
+        .find(|challenge| !challenge.nonce.is_empty())
+        .cloned()
 }
 
 /// How the `EncryptedMessage.body` is produced/consumed on `login`.
@@ -306,12 +308,13 @@ pub struct LoginOutcome {
     pub session_deadline_unix: Option<i64>,
     /// The peer's assigned VPN IP (`PeerConfig.address`, L404-406), if set.
     pub peer_address: Option<String>,
-    /// S1（证书姿态）: the management certificate-posture nonce
-    /// (`LoginResponse.Checks.certificateChallenge.nonce`, management.proto
-    /// L149-150 / L719-724; upstream stamps it on the login reply at
-    /// `server.go:795` @v0.84.0). `None` = no challenge in this reply.
-    /// Collection only — S1 never signs it (S2) nor sends a proof (S3).
-    pub certificate_challenge: Option<Vec<u8>>,
+    /// S1/S2（证书姿态）: the management certificate-posture challenge
+    /// (`LoginResponse.Checks.certificateChallenge`, management.proto
+    /// L771-791; upstream stamps it on the login reply at `server.go:795`
+    /// @v0.84.0). `None` = no challenge in this reply. S1 only stores it;
+    /// S2 uses `ca_certificates` to pick chains and `nonce` to sign — the
+    /// proof itself is sent by S3, nothing here signs.
+    pub certificate_challenge: Option<proto::CertificateChallenge>,
 }
 
 // ---------------------------------------------------------------------------
@@ -675,10 +678,11 @@ impl ManagementGrpcClient {
             .as_ref()
             .map(|cfg| cfg.address.clone())
             .filter(|addr| !addr.is_empty());
-        // S1（证书姿态）: the same nonce the Sync stream carries rides the
-        // login reply's `Checks` (upstream `stampCertificateChallenges` on the
-        // login response, server.go:795 @v0.84.0).
-        let certificate_challenge = certificate_challenge_nonce(&response.checks);
+        // S1/S2（证书姿态）: the same challenge the Sync stream carries rides
+        // the login reply's `Checks` (upstream `stampCertificateChallenges` on
+        // the login response, server.go:795 @v0.84.0). The whole challenge
+        // (nonce + CA PEM) is kept: S2 needs the CAs to pick a chain.
+        let certificate_challenge = certificate_challenge(&response.checks);
         Ok(LoginOutcome {
             response,
             session_deadline_unix,

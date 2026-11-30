@@ -521,9 +521,10 @@ async fn login_encrypted_envelope_server_really_decrypts_and_replies() {
 }
 
 /// S1 (证书姿态): the certificate-posture nonce rides
-/// `LoginResponse.Checks.certificateChallenge`（management.proto L149-150；
-/// 上游 Login 下发点 server.go:795 @v0.84.0）。Login must surface it on the
-/// outcome so the connector can store it — S1 does NOT sign or send anything.
+/// `LoginResponse.Checks.certificateChallenge`（management.proto L771-791；
+/// 上游 Login 下发点 server.go:795 @v0.84.0）。Login must surface the WHOLE
+/// challenge (nonce + CA PEM) on the outcome so S1 can store the nonce and S2
+/// can pick a chain — neither signs nor sends anything (S3 does that).
 #[tokio::test(flavor = "multi_thread")]
 async fn login_surfaces_certificate_posture_challenge() {
     let ca = make_test_ca("S1 cert-posture CA");
@@ -541,7 +542,11 @@ async fn login_surfaces_certificate_posture_challenge() {
     let addr = spawn_tls_management(&ca, svc).await;
     let mut client = connect_tls(&ca, addr).await;
     let outcome = client.login(login_params("")).await.expect("login ok");
-    assert_eq!(outcome.certificate_challenge.as_deref(), Some(nonce.as_slice()));
+    let challenge = outcome
+        .certificate_challenge
+        .expect("login reply carries the certificate challenge");
+    assert_eq!(challenge.nonce, nonce);
+    assert_eq!(challenge.ca_certificates, vec!["CA-PEM".to_string()]);
 }
 
 /// The default body mode must be the ENCRYPTED path: against a mock that

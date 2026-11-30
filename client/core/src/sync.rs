@@ -72,7 +72,7 @@
 use crate::backoff::{Clock, ExponentialBackoff, MonotonicClock, OsRandom, Rng};
 use crate::envelope::EnvelopeKeyPair;
 use crate::grpc::{
-    certificate_challenge_nonce, map_grpc_status, proto, ManagementGrpcClient, PeerMeta,
+    certificate_challenge, map_grpc_status, proto, ManagementGrpcClient, PeerMeta,
 };
 use crate::management::ManagementError;
 use crate::network_map::{NetbirdServers, NetworkMap};
@@ -135,15 +135,15 @@ pub struct SyncUpdate {
     /// The network map (`SyncResponse.NetworkMap`, field 5); `None` =
     /// absent from this snapshot.
     pub network_map: Option<NetworkMap>,
-    /// S1（证书姿态）: the certificate-posture nonce
-    /// (`SyncResponse.Checks.certificateChallenge.nonce`, management.proto
-    /// L149-150 / L719-724; `None` = this snapshot carried no non-empty nonce).
-    /// It rides the FIRST Sync response (upstream `sendInitialSync`,
-    /// `server.go:1035`) and every pushed update
-    /// (`peer_update_handler.go:131`), all @v0.84.0. S1 only collects it — the
-    /// `Checks` fields other than this challenge stay ignored, and nothing is
-    /// signed or sent back (S2/S3).
-    pub certificate_challenge: Option<Vec<u8>>,
+    /// S1/S2（证书姿态）: the certificate-posture challenge
+    /// (`SyncResponse.Checks.certificateChallenge`, management.proto
+    /// L771-791; `None` = this snapshot carried no non-empty nonce). It rides
+    /// the FIRST Sync response (upstream `sendInitialSync`, `server.go:1035`)
+    /// and every pushed update (`peer_update_handler.go:131`), all @v0.84.0.
+    /// S1 stores the nonce; S2 also needs `ca_certificates` to pick a chain.
+    /// The `Checks` fields other than this challenge stay ignored, and
+    /// nothing is signed or sent back here (S2/S3).
+    pub certificate_challenge: Option<proto::CertificateChallenge>,
 }
 
 impl SyncUpdate {
@@ -166,9 +166,10 @@ impl SyncUpdate {
             None => None,
         };
         let netbird_config = resp.netbird_config.as_ref().map(NetbirdServers::from_proto);
-        // S1（证书姿态）: `Checks` is no longer dropped wholesale — only the
-        // certificate-posture nonce is kept, every other field stays ignored.
-        let certificate_challenge = certificate_challenge_nonce(&resp.checks);
+        // S1/S2（证书姿态）: `Checks` is no longer dropped wholesale — the
+        // certificate-posture challenge (nonce + CA PEM) is kept, every other
+        // field stays ignored.
+        let certificate_challenge = certificate_challenge(&resp.checks);
         Ok(SyncUpdate {
             session_deadline_unix: resp.session_expires_at.map(|ts| ts.seconds),
             netbird_config,

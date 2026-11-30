@@ -964,6 +964,19 @@ pub struct ConnectorConfig {
     /// 持久化。`None` = 未配置；本字段**不**决定开关（L5），也不参与登录/
     /// Signal/Relay 接线（L2-L4）。`PeerAuthKey` 的 `Debug` 只暴露公钥。
     pub peer_auth_key: Option<crate::peer_auth::PeerAuthKey>,
+    /// 证书姿态 S2（可选）：证书存储目录 —— 配置 JSON 的 `cert_store_dir`。
+    ///
+    /// 目录布局照抄上游 `client/internal/certproof/store.go`（见
+    /// [`crate::certproof`] 的模块文档：`<name>.pem` 放 leaf 先的 PEM 链，
+    /// `<name>.key` 放 PKCS#8 私钥）。上游用环境变量 `NB_CERT_STORE_DIR`
+    /// （`store.go:18-20`）；本仓由壳层把应用沙箱路径（如
+    /// `filesDir/netbird-cert-store/`）写进启动 JSON（规格 §5 S4）。
+    ///
+    /// `None` / 空字符串 = 未配置 = 没有候选证书 = **不发 proof**（与官方
+    /// iOS/Android 的零配置同档，不是错误）。存在时 connector 启动即打开只读
+    /// 句柄；坏文件/缺私钥/公私钥不配的候选被单独丢弃，不影响连接（S2 只
+    /// 打开，不签名不上送——那是 S3）。
+    pub cert_store_dir: Option<String>,
 }
 
 impl ConnectorConfig {
@@ -990,7 +1003,8 @@ impl ConnectorConfig {
     ///     "selected_routes": [], "deselected_routes": ["HostInternal"],
     ///     "deselect_all": false
     ///   },
-    ///   "peer_auth_key": "-----BEGIN PRIVATE KEY-----\n... (optional)"
+    ///   "peer_auth_key": "-----BEGIN PRIVATE KEY-----\n... (optional)",
+    ///   "cert_store_dir": "filesDir/netbird-cert-store (optional)"
     /// }
     /// ```
     ///
@@ -1043,6 +1057,14 @@ impl ConnectorConfig {
     /// (`crate::peer_auth::PeerAuthKey::from_pkcs8`); the peer-auth ENABLE
     /// switch and every login/Signal/Relay use are later increments (L2-L5),
     /// so this field alone changes no behavior.
+    ///
+    /// `cert_store_dir` (S2, optional): the certificate store directory (the
+    /// PEM chain + PKCS#8 key layout of upstream
+    /// `client/internal/certproof/store.go`). Absent/empty = no candidate
+    /// certificates = no certificate proof, exactly the official mobile apps'
+    /// zero-configuration behavior. Duplicate keys are refused; a non-string
+    /// value fails the whole config. The directory is opened (read-only) when
+    /// the connector starts; S2 never signs or sends anything from it (S3).
     pub fn from_json(text: &str) -> Result<ConnectorConfig, ConfigError> {
         let doc = config::parse_document(text)?;
         let entries = match doc {
@@ -1076,6 +1098,8 @@ impl ConnectorConfig {
         // L1: optional peer-auth identity key (absent = not configured; the
         // enable switch is L5 and no protocol path reads it yet).
         let mut peer_auth_key: Option<crate::peer_auth::PeerAuthKey> = None;
+        // S2: optional certificate store directory (absent = no proofs at all).
+        let mut cert_store_dir: Option<String> = None;
 
         for (key, val) in &entries {
             match key.as_str() {
@@ -1201,6 +1225,21 @@ impl ConnectorConfig {
                     )?;
                     peer_auth_key = Some(key);
                 }
+                // S2: optional certificate store directory. Duplicate keys are
+                // refused (config::parse_document keeps both); an empty value
+                // means "not configured" (the shell may pass "" when unset).
+                "cert_store_dir" => {
+                    if cert_store_dir.is_some() {
+                        return Err(ConfigError::Field {
+                            field: "cert_store_dir",
+                            reason: "duplicate field".into(),
+                        });
+                    }
+                    let dir = field_str(val, "cert_store_dir")?.trim();
+                    if !dir.is_empty() {
+                        cert_store_dir = Some(dir.to_string());
+                    }
+                }
                 _ => {} // unknown fields ignored
             }
         }
@@ -1247,7 +1286,34 @@ impl ConnectorConfig {
             relay_enabled,
             route_selection: route_selection.unwrap_or_default(),
             peer_auth_key,
+            cert_store_dir,
         })
+    }
+}
+
+/// 证书姿态 S2：按 `cert_store_dir` 打开只读证书存储。
+///
+/// `None`（未配置）⇒ 不打开；目录不存在 ⇒ 空 store（`Ok(empty)`，不是
+/// 错误）；打不开 / 不是目录 ⇒ `None` 并只记一行**脱敏**状态。无论哪种分支
+/// 都不影响连接——上游把「没有候选证书」同样当成「不发 proof」
+/// （`collect.go:50-59`）。启动路径与单测共用这一个入口。
+fn open_cert_proof_store(
+    dir: Option<&str>,
+) -> Option<Arc<crate::certproof::CertProofStore>> {
+    let dir = dir?;
+    match crate::certproof::CertProofStore::open(std::path::Path::new(dir)) {
+        Ok(store) => {
+            // 只有条数/算法名（`CertProofStore::summary_line`），没有 PEM。
+            hilog::emit_evidence(&store.summary_line());
+            Some(Arc::new(store))
+        }
+        Err(err) => {
+            hilog::emit_evidence(&format!(
+                "certproof: store unavailable ({}) — no proof will be sent",
+                err.token()
+            ));
+            None
+        }
     }
 }
 
@@ -1475,7 +1541,7 @@ fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
     desired != applied
 }
 
-/// 证书姿态 S1（certificate posture）：management 下发的 certificate-posture
+/// 证书姿态 S1/S2（certificate posture）：management 下发的 certificate-posture
 /// challenge 的**存储**。
 ///
 /// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 随 Login 响应、首个 Sync
@@ -1483,7 +1549,9 @@ fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
 /// `peer_update_handler.go:131`），客户端接受当前/前/后一窗
 /// （`challenge.go:137-140`）——所以这里同时保留 current 与 previous 两个。
 ///
-/// 本类型只保存：S1 不签名、不发 proof（S2 用 `challenge` 签，S3 上送）。
+/// 本类型只保存：S1 收 nonce；S2 选链还需要 `ca_certificates`（上游挑战里的
+/// CA PEM，`management.proto:777-782`），所以连同 nonce 一起留着；S3 才用它
+/// 们在 `crate::certproof` 里签名并上送。
 /// `received_at_ms` 由调用方注入（unix 毫秒），本类型自己绝不读时钟。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CertPostureState {
@@ -1491,6 +1559,14 @@ pub struct CertPostureState {
     pub challenge: Option<Vec<u8>>,
     /// 上一个收到过的 challenge（上游接受的「前一窗」）。
     pub previous_challenge: Option<Vec<u8>>,
+    /// 当前 challenge 的 CA PEM 列表（原样保存；S2 用它挑能链到这些 CA 的
+    /// 证书，`shared/management/certposture/chain.go:15-22`）。空 = 该
+    /// challenge 没有 CA，按上游规则不发 proof。
+    pub ca_certificates: Vec<String>,
+    /// 上一个 challenge 的 CA PEM 列表（与 [`Self::previous_challenge`] 配对；
+    /// 前一窗 nonce 仍被 management 接受，S3 要复用它签名时缺了这份 CA 就选
+    /// 不出链）。
+    pub previous_ca_certificates: Vec<String>,
     /// 最近一次 challenge 变化时的注入时钟（unix 毫秒）；0 = 尚未收到。
     pub received_at_ms: u64,
     /// challenge 变化次数：每收到一个**不同**的非空 nonce 才 +1，同一窗口内
@@ -1500,23 +1576,35 @@ pub struct CertPostureState {
 
 impl CertPostureState {
     /// 喂入一次观察到的 challenge（`None` / 空 nonce = 本次响应没带，保持
-    /// 原状；重复的同一 nonce 也不算变化）。
+    /// 原状；重复的同一 nonce + 同一 CA 集合也不算变化）。
     ///
     /// 变化时：previous ← current、current ← new、generation + 1，并返回要写入
-    /// hilog 的观测行。观测行只含 generation 与长度——challenge 内容绝不进
-    /// 日志（仓内红线，`docs/evidence-schema.md:137`）。
-    fn observe(&mut self, challenge: Option<Vec<u8>>, now_ms: u64) -> Option<String> {
-        let new = challenge.filter(|nonce| !nonce.is_empty())?;
-        if self.challenge.as_deref() == Some(new.as_slice()) {
+    /// hilog 的观测行。观测行只含 generation、nonce 长度与 CA 条数——challenge
+    /// 内容（nonce 字节 / CA PEM 正文）绝不进日志（仓内红线，
+    /// `docs/evidence-schema.md:137`）。
+    fn observe(
+        &mut self,
+        challenge: Option<crate::grpc::proto::CertificateChallenge>,
+        now_ms: u64,
+    ) -> Option<String> {
+        let challenge = challenge.filter(|challenge| !challenge.nonce.is_empty())?;
+        let new_nonce = challenge.nonce;
+        let new_ca_certificates = challenge.ca_certificates;
+        if self.challenge.as_deref() == Some(new_nonce.as_slice())
+            && self.ca_certificates == new_ca_certificates
+        {
             return None;
         }
-        self.previous_challenge = self.challenge.replace(new);
+        self.previous_challenge = self.challenge.replace(new_nonce);
+        self.previous_ca_certificates =
+            core::mem::replace(&mut self.ca_certificates, new_ca_certificates);
         self.received_at_ms = now_ms;
         self.generation = self.generation.saturating_add(1);
         Some(format!(
-            "connector: cert-posture challenge generation={} len={} (contents redacted)",
+            "connector: cert-posture challenge generation={} len={} cas={} (contents redacted)",
             self.generation,
             self.challenge.as_ref().map_or(0, Vec::len),
+            self.ca_certificates.len(),
         ))
     }
 }
@@ -1621,6 +1709,12 @@ struct ConnectorShared {
     /// `apply_update` / Login 成功后短暂持有，emit 观测行在锁外完成，绝不与
     /// `inner` 或数据面锁嵌套。
     cert_posture: Mutex<CertPostureState>,
+    /// 证书姿态 S2：本次会话的只读证书存储（`ConnectorConfig.cert_store_dir`
+    /// 存在时在 [`ConnectorHandle::spawn_with_relay_selected`] 里打开并放入；
+    /// `None` = 没配置或打不开）。`OnceLock` 与 `ice` / `signal` 同形态：spawn
+    /// 只写一次，S3 只读。**不含材料可打印**：`CertProofStore` 的 `Debug`
+    /// 只有条数与算法名。
+    cert_proof_store: std::sync::OnceLock<Arc<crate::certproof::CertProofStore>>,
     running: AtomicBool,
     /// N5c: per-peer ICE orchestrator (set once at spawn; unit tests that
     /// build `ConnectorShared::new` directly simply run without ICE).
@@ -1936,6 +2030,7 @@ impl ConnectorShared {
                 recreate: RecreateStatus::default(),
             }),
             cert_posture: Mutex::new(CertPostureState::default()),
+            cert_proof_store: std::sync::OnceLock::new(),
             running: AtomicBool::new(false),
             ice: std::sync::OnceLock::new(),
             ice_sockets: std::sync::OnceLock::new(),
@@ -2877,23 +2972,30 @@ impl ConnectorShared {
         }
     }
 
-    /// 证书姿态 S1：写入一次 management 下发的 certificate-posture challenge。
+    /// 证书姿态 S1/S2：写入一次 management 下发的 certificate-posture challenge
+    /// （nonce + CA PEM）。
     ///
     /// Login 与 Sync 两处共用（Sync 的推送 update 也走
     /// [`ConnectorShared::apply_update`]）。时钟注入：`now_ms` 由调用方给出
     /// （测试传固定值，生产传 [`unix_now_ms`]）。challenge 变化时回一条 hilog
-    /// 观测行——只含 generation 与长度，绝不记内容（`docs/evidence-schema.md:137`）。
-    fn observe_cert_posture(&self, challenge: Option<Vec<u8>>, now_ms: u64) {
+    /// 观测行——只含 generation、nonce 长度与 CA 条数，绝不记内容
+    /// （`docs/evidence-schema.md:137`）。
+    fn observe_cert_posture(
+        &self,
+        challenge: Option<crate::grpc::proto::CertificateChallenge>,
+        now_ms: u64,
+    ) {
         let line = self.cert_posture.lock_poison().observe(challenge, now_ms);
         if let Some(line) = line {
             hilog::emit_evidence(&line);
         }
     }
 
-    /// 证书姿态 S1：把 Login 响应携带的 challenge 写入同一状态。
+    /// 证书姿态 S1/S2：把 Login 响应携带的 challenge 写入同一状态。
     ///
-    /// nonce 由 `grpc.rs` 的 [`crate::grpc::certificate_challenge_nonce`] 在
-    /// Login 解码时提取（上游 Login 下发点 `server.go:795` @v0.84.0）。
+    /// challenge（nonce + CA PEM）由 `grpc.rs` 的
+    /// [`crate::grpc::certificate_challenge`] 在 Login 解码时提取（上游 Login
+    /// 下发点 `server.go:795` @v0.84.0）。
     fn observe_login_cert_posture(&self, outcome: &LoginOutcome, now_ms: u64) {
         self.observe_cert_posture(outcome.certificate_challenge.clone(), now_ms);
     }
@@ -2903,6 +3005,15 @@ impl ConnectorShared {
     #[allow(dead_code)] // S3 接入点；S1 只有单测调用。
     fn cert_posture(&self) -> CertPostureState {
         self.cert_posture.lock_poison().clone()
+    }
+
+    /// 证书姿态 S2 只读句柄：S3 用它（配合 [`Self::cert_posture`] 的
+    /// challenge）签名并组装 proof。`None` = 本次会话没有配置
+    /// `cert_store_dir`（或 store 打不开），即「没有可签的证书」——与上游
+    /// 零配置移动端同档，不是错误。
+    #[allow(dead_code)] // S3 接入点；S2 只有单测调用。
+    fn cert_proof_store(&self) -> Option<Arc<crate::certproof::CertProofStore>> {
+        self.cert_proof_store.get().cloned()
     }
 
     /// R2: start the relay client from the LOGIN response's `netbird_config`
@@ -6630,6 +6741,8 @@ impl ConnectorHandle {
             ice_tuning,
             relay_enabled,
             relay_attach,
+            // 无证书存储（S2 的默认：没配置就是不签，等价上游零配置移动端）。
+            None,
             RouteSelector::new(),
         )
     }
@@ -6660,6 +6773,7 @@ impl ConnectorHandle {
         ice_tuning: HostIceTuning,
         relay_enabled: bool,
         relay_attach: Option<RelayAttach>,
+        cert_store_dir: Option<String>,
         route_selection: RouteSelector,
     ) -> Arc<ConnectorHandle> {
         // The flag is authoritative: materials without the opt-in are
@@ -6674,6 +6788,11 @@ impl ConnectorHandle {
         let generation = STARTS_TOTAL.fetch_add(1, Ordering::AcqRel) + 1;
         let shared =
             Arc::new(ConnectorShared::new_selected(force_default_route, relay_attach, route_selection));
+        // 证书姿态 S2：配置了 `cert_store_dir` 就打开只读证书存储，挂到共享
+        // 状态上供 S3 取用。这里**只读**，不调 `proofs`、不发任何东西（S3）。
+        if let Some(store) = open_cert_proof_store(cert_store_dir.as_deref()) {
+            let _ = shared.cert_proof_store.set(store);
+        }
         // N13-D2: with the opt-in, the carrier orchestrator needs the WG
         // seam + the runtime (used from the sync path when the first relay
         // client starts). Without the opt-in nothing is stored.
@@ -7900,6 +8019,8 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
             wg_pubkey_b64: config.keys.public_key_base64(),
             materials: Arc::new(RelayMaterials::from_connector_transport(&config.transport, None)),
         }),
+        // 证书姿态 S2：可选的应用沙箱证书目录（absent = 不签、不发 proof）。
+        config.cert_store_dir.clone(),
         // decision B: the validated startup route selection (absent = default
         // all-selected) — stored on the connector before its first Sync.
         config.route_selection.clone(),
@@ -8060,6 +8181,8 @@ pub fn connector_start_with_socket_json(
                 &config.transport, Some(supply),
             )),
         }),
+        // 证书姿态 S2（同上）：可选的应用沙箱证书目录。
+        config.cert_store_dir.clone(),
         // decision B: see `connector_start_json` — same validated state.
         config.route_selection.clone(),
     );
@@ -10437,6 +10560,50 @@ mod tests {
         );
         let err = ConnectorConfig::from_json(&bad_flag).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "force_default_route", .. }), "{err}");
+    }
+
+    // S2: 证书存储目录的配置接线（缺失/空串 = None；重复键/非字符串拒绝）。
+    #[test]
+    fn config_cert_store_dir_is_optional_and_strict() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(cfg.cert_store_dir.is_none(), "缺失 cert_store_dir = 未配置");
+
+        let with_dir = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"files/netbird-cert-store\"}}",
+            test_private_key_b64(3)
+        );
+        let cfg = ConnectorConfig::from_json(&with_dir).expect("cert_store_dir config");
+        assert_eq!(cfg.cert_store_dir.as_deref(), Some("files/netbird-cert-store"));
+
+        // 空串 = 未配置（壳层未启用时会传 ""）。
+        let empty = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"\"}}",
+            test_private_key_b64(4)
+        );
+        assert!(ConnectorConfig::from_json(&empty)
+            .expect("empty cert_store_dir")
+            .cert_store_dir
+            .is_none());
+
+        // 重复键拒绝（`config::parse_document` 保留重复项，配置层自己拒）。
+        let duplicate = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":\"/a\",\"cert_store_dir\":\"/b\"}}",
+            test_private_key_b64(5)
+        );
+        let err = ConnectorConfig::from_json(&duplicate).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "cert_store_dir", .. }), "{err}");
+
+        // 非字符串拒绝。
+        let not_string = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"cert_store_dir\":42}}",
+            test_private_key_b64(6)
+        );
+        let err = ConnectorConfig::from_json(&not_string).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "cert_store_dir", .. }), "{err}");
     }
 
     // L1: peer-auth 身份密钥的配置接线（缺失 = 未配置；坏 PEM 拒绝；Debug 不泄漏私钥）
@@ -13605,6 +13772,11 @@ mod tests {
         apply_cert_checks(&shared, cert_challenge_checks(&nonce));
         let state = shared.cert_posture();
         assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(
+            state.ca_certificates,
+            vec!["-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".to_string()],
+            "S2 needs the challenge's CA PEM to pick a chain"
+        );
         assert_eq!(state.previous_challenge, None);
         assert_eq!(state.generation, 1);
     }
@@ -13654,11 +13826,17 @@ mod tests {
             },
             session_deadline_unix: None,
             peer_address: None,
-            certificate_challenge: Some(nonce.clone()),
+            certificate_challenge: Some(crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.clone(),
+                ca_certificates: vec![
+                    "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".into(),
+                ],
+            }),
         };
         shared.observe_login_cert_posture(&outcome, 1_234);
         let state = shared.cert_posture();
         assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.ca_certificates.len(), 1);
         assert_eq!(state.previous_challenge, None);
         assert_eq!(state.generation, 1);
         assert_eq!(state.received_at_ms, 1_234);
@@ -13672,20 +13850,74 @@ mod tests {
     fn cert_posture_observation_line_never_carries_the_nonce() {
         let mut state = CertPostureState::default();
         let nonce = vec![0xde, 0xad, 0xbe, 0xef];
-        let line = state.observe(Some(nonce.clone()), 5_000).expect("a new challenge is observed");
+        let challenge = crate::grpc::proto::CertificateChallenge {
+            nonce: nonce.clone(),
+            ca_certificates: Vec::new(),
+        };
+        let line = state.observe(Some(challenge), 5_000).expect("a new challenge is observed");
         assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
         assert_eq!(state.received_at_ms, 5_000, "the clock is injected, not read");
         assert!(line.contains("generation=1"), "{line}");
         assert!(line.contains("len=4"), "{line}");
+        assert!(line.contains("cas=0"), "{line}");
         let lower = line.to_ascii_lowercase();
         assert!(
             !lower.contains("deadbeef") && !lower.contains("de ad be ef"),
             "nonce bytes leaked into the observation line: {line}"
         );
         assert!(
-            state.observe(Some(nonce), 5_001).is_none(),
+            state
+                .observe(
+                    Some(crate::grpc::proto::CertificateChallenge {
+                        nonce: nonce.clone(),
+                        ca_certificates: Vec::new(),
+                    }),
+                    5_001,
+                )
+                .is_none(),
             "the same nonce re-announced must not produce another observation line"
         );
+    }
+
+    /// S2: `cert_store_dir` → 只读 store 句柄挂到 shared（S3 从这里取）。
+    /// 未配置 ⇒ `None`；空目录 ⇒ 打开成功但 0 候选；**普通文件** ⇒ None
+    /// （只记脱敏状态，不影响连接）。
+    #[test]
+    fn cert_posture_store_handle_is_wired_read_only() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let shared = ConnectorShared::new(false, None);
+        assert!(
+            shared.cert_proof_store().is_none(),
+            "no cert_store_dir means no store handle"
+        );
+        assert!(open_cert_proof_store(None).is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "nb-cert-store-wiring-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).expect("temp store dir");
+        let dir_text = dir.to_str().expect("utf8 temp path").to_string();
+
+        let store = open_cert_proof_store(Some(&dir_text)).expect("an empty store opens");
+        assert_eq!(store.candidates(), 0);
+        assert!(
+            shared.cert_proof_store.set(store).is_ok(),
+            "spawn stores the handle once"
+        );
+        let handle = shared
+            .cert_proof_store()
+            .expect("S3 reads the store through this getter");
+        assert_eq!(handle.candidates(), 0);
+
+        // 存在但不是目录 ⇒ None（S2 只记一行脱敏状态）。
+        let file = dir.join("not-a-directory");
+        std::fs::write(&file, b"x").expect("write file");
+        assert!(open_cert_proof_store(Some(file.to_str().expect("utf8 path"))).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn native_dns_frame(ip: &str, id: u16, name: &str) -> Vec<u8> {
