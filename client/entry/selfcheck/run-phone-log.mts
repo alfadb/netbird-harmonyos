@@ -745,6 +745,31 @@ try {
     recordA.indexOf(' seq=1 stage=connector') >= 0 &&
     recordB.indexOf(' seq=2 stage=transport') >= 0 &&
     recordC.indexOf(' seq=3 stage=peer_auth') >= 0);
+  // The four peer-auth leaves are NAMED after credentials but carry booleans +
+  // one enum token by construction (client/core/src/connector.rs
+  // `peer_auth_json`). This is the end-to-end guard the device report asked
+  // for: core document -> projection -> flat sample -> normalizeValue must keep
+  // the real leaf values instead of the redaction heuristic hiding them.
+  check('the peer_auth part reaches the record with its real leaf values, never redacted',
+    recordC === 'ts=' + ts + ' pid=42 role=vpn event=native_resource_sample ' +
+      'peer_auth_bound_token=true peer_auth_enabled=true peer_auth_has_key=true ' +
+      'peer_auth_relay_protocol=v2 seq=3 stage=peer_auth\n', recordC);
+  fake.resource = (): string => resourceDoc({
+    peer_auth: { enabled: false, has_key: false, bound_token_present: false,
+      relay_protocol: 'v1' }
+  });
+  const offTick = m.nativeResourceSample(m.connectorResourceStatus());
+  fake.resource = (): string => resourceDoc({});
+  const recordOff = core.buildRecord(ts, 42, 'vpn', 'native_resource_sample',
+    { 'stage': 'peer_auth', 'seq': 3,
+      'peer_auth_enabled': offTick.peer_auth_enabled,
+      'peer_auth_has_key': offTick.peer_auth_has_key,
+      'peer_auth_bound_token': offTick.peer_auth_bound_token,
+      'peer_auth_relay_protocol': offTick.peer_auth_relay_protocol }, false);
+  check('an all-off peer_auth part keeps false/false/false/v1 end to end',
+    recordOff === 'ts=' + ts + ' pid=42 role=vpn event=native_resource_sample ' +
+      'peer_auth_bound_token=false peer_auth_enabled=false peer_auth_has_key=false ' +
+      'peer_auth_relay_protocol=v1 seq=3 stage=peer_auth\n', recordOff);
 
   // =========================================================================
   // (4) the extension wiring (source pins — the extension is not importable)
