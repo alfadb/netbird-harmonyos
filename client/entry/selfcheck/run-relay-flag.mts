@@ -252,8 +252,9 @@ try {
     selection: { selected_routes: [], deselected_routes: ['HostInternal'], deselect_all: false },
     networks: [
       { net_id: 'HostInternal', networks: ['192.168.50.0/24'], candidate_count: 2,
-        enabled: false, is_exit: false },
-      { net_id: '', networks: [], candidate_count: 1, enabled: true, is_exit: true }
+        enabled: false, is_exit: false, auto_apply: true },
+      { net_id: '', networks: [], candidate_count: 1, enabled: true, is_exit: true,
+        auto_apply: true }
     ]
   };
   setRoutes({ payload: JSON.stringify(validDoc) });
@@ -262,6 +263,15 @@ try {
     JSON.stringify(decoded) === JSON.stringify(expectedCatalog), JSON.stringify(decoded));
   check('connectorRoutes: valid document -> not a throw and not null',
     decoded !== null && decoded !== undefined);
+  // Additive `auto_apply`: an OLD core document (field absent) reads as `true`.
+  check('connectorRoutes: absent auto_apply defaults to true (old core document)',
+    decoded.networks[0].auto_apply === true && decoded.networks[1].auto_apply === true);
+  setRoutes({ payload: JSON.stringify({ ...validDoc, networks: [
+    { net_id: 'exit-manual', networks: ['0.0.0.0/0'], candidate_count: 1,
+      enabled: false, is_exit: true, auto_apply: false }] }) });
+  const manualExit = mod.connectorRoutes();
+  check('connectorRoutes: auto_apply:false crosses the projection verbatim',
+    manualExit !== null && manualExit.networks[0].auto_apply === false);
 
   const emptyDoc = { available: false, serial: 0, selection: emptySel, networks: [] };
   setRoutes({ payload: JSON.stringify(emptyDoc) });
@@ -306,7 +316,10 @@ try {
     ['enabled not boolean', JSON.stringify({ ...emptyDoc, networks: [
       { net_id: 'a', networks: [], candidate_count: 1, enabled: 1, is_exit: false }] })],
     ['is_exit missing', JSON.stringify({ ...emptyDoc, networks: [
-      { net_id: 'a', networks: [], candidate_count: 1, enabled: true }] })]
+      { net_id: 'a', networks: [], candidate_count: 1, enabled: true }] })],
+    ['auto_apply not boolean', JSON.stringify({ ...emptyDoc, networks: [
+      { net_id: 'a', networks: [], candidate_count: 1, enabled: true, is_exit: false,
+        auto_apply: 'yes' }] })]
   ];
   for (const [name, payload] of malformedCases) {
     setRoutes({ payload });
