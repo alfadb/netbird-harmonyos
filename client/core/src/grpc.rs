@@ -266,6 +266,28 @@ pub struct LoginParams {
     pub meta: PeerMeta,
 }
 
+/// S1/S2（证书姿态）：从下发的 `repeated Checks` 里取出 certificate-posture
+/// 的 **challenge**（nonce + CA PEM）。
+///
+/// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 挂在
+/// `Checks.certificateChallenge` 上（management.proto L771-791），下发点是
+/// Login 响应（`server.go:795`）、首个 Sync 响应（`:1035`）与每次推送的
+/// update（`peer_update_handler.go:131`），全部 @v0.84.0。S1 只存 nonce；
+/// S2 需要 `caCertificates` 才能选链（`shared/management/certposture/chain.go:15-22`），
+/// 所以这里连同 CA 一起交出去（S3 才签名/上送）。
+///
+/// 一次响应可带多个 `Checks`（proto 是 repeated）：取第一个带非空 nonce 的
+/// challenge；空 nonce 视同未下发，不覆盖已有的有效 challenge。
+pub(crate) fn certificate_challenge(
+    checks: &[proto::Checks],
+) -> Option<proto::CertificateChallenge> {
+    checks
+        .iter()
+        .filter_map(|check| check.certificate_challenge.as_ref())
+        .find(|challenge| !challenge.nonce.is_empty())
+        .cloned()
+}
+
 /// How the `EncryptedMessage.body` is produced/consumed on `login`.
 ///
 /// Upstream ALWAYS encrypts (`grpc.go:595` `EncryptMessage`); the plaintext
@@ -293,6 +315,13 @@ pub struct LoginOutcome {
     pub session_deadline_unix: Option<i64>,
     /// The peer's assigned VPN IP (`PeerConfig.address`, L404-406), if set.
     pub peer_address: Option<String>,
+    /// S1/S2（证书姿态）: the management certificate-posture challenge
+    /// (`LoginResponse.Checks.certificateChallenge`, management.proto
+    /// L771-791; upstream stamps it on the login reply at `server.go:795`
+    /// @v0.84.0). `None` = no challenge in this reply. S1 only stores it;
+    /// S2 uses `ca_certificates` to pick chains and `nonce` to sign — the
+    /// proof itself is sent by S3, nothing here signs.
+    pub certificate_challenge: Option<proto::CertificateChallenge>,
 }
 
 // ---------------------------------------------------------------------------
@@ -656,7 +685,17 @@ impl ManagementGrpcClient {
             .as_ref()
             .map(|cfg| cfg.address.clone())
             .filter(|addr| !addr.is_empty());
-        Ok(LoginOutcome { response, session_deadline_unix, peer_address })
+        // S1/S2（证书姿态）: the same challenge the Sync stream carries rides
+        // the login reply's `Checks` (upstream `stampCertificateChallenges` on
+        // the login response, server.go:795 @v0.84.0). The whole challenge
+        // (nonce + CA PEM) is kept: S2 needs the CAs to pick a chain.
+        let certificate_challenge = certificate_challenge(&response.checks);
+        Ok(LoginOutcome {
+            response,
+            session_deadline_unix,
+            peer_address,
+            certificate_challenge,
+        })
     }
 
     /// `ManagementService/Register` — upstream `GrpcClient.Register`
@@ -710,12 +749,24 @@ impl ManagementGrpcClient {
     /// This only opens the stream (headers + first frame sent); frame
     /// consumption, decoding and reconnect policy live in
     /// [`crate::sync::SyncSession`].
+    ///
+    /// S3（证书姿态）: `certificate_proofs` is the proof cache of the current
+    /// challenge generation (`crate::connector::CertProofCache`). It rides the
+    /// first frame of EVERY (re)connect (upstream `attachCertificateProofs` in
+    /// the sync info callback, `engine.go:1352-1375`, `:1577` @v0.84.0). An
+    /// empty slice keeps the frame byte-identical to before S3.
     pub async fn open_sync_stream(
         &mut self,
         meta: &PeerMeta,
+        certificate_proofs: &[proto::CertificateProof],
         server_key: &EnvelopePublicKey,
     ) -> Result<tonic::Streaming<proto::EncryptedMessage>, ManagementError> {
-        let request = proto::SyncRequest { meta: Some(build_peer_system_meta(meta)) };
+        let request = proto::SyncRequest {
+            meta: Some(build_peer_system_meta_with_proofs(
+                meta,
+                certificate_proofs.to_vec(),
+            )),
+        };
         let body = crate::envelope::seal(server_key, &self.envelope_keys, &request.encode_to_vec())?;
         let envelope = proto::EncryptedMessage {
             wg_pub_key: self.envelope_keys.public_key_base64(),
@@ -733,6 +784,40 @@ impl ManagementGrpcClient {
         .await
         .map_err(|_| ManagementError::Timeout)??;
         Ok(response.into_inner())
+    }
+
+    /// `ManagementService/SyncMeta` — upstream `GrpcClient.SyncMeta`
+    /// (`shared/management/client/grpc.go:803-828` @v0.84.0): fetch the server
+    /// key, seal `SyncMetaRequest{meta}` (management.proto L170-173), send it,
+    /// and discard the PLAIN `Empty` reply (this RPC returns `Empty`, not an
+    /// envelope — `server.go:1250-1276`).
+    ///
+    /// S3（证书姿态）: `meta.certificate_proofs` carries the cache; management
+    /// verifies each proof and stores the PEM chains (`grpc/certposture.go:64-90`).
+    /// A failure is the caller's to swallow — the connector only logs it, the
+    /// Sync stream is a different RPC.
+    pub async fn sync_meta(&mut self, meta: proto::PeerSystemMeta) -> Result<(), ManagementError> {
+        let server_key = self.get_server_key().await?;
+        let request = proto::SyncMetaRequest { meta: Some(meta) };
+        let body = crate::envelope::seal(
+            &server_key,
+            &self.envelope_keys,
+            &request.encode_to_vec(),
+        )?;
+        let envelope = proto::EncryptedMessage {
+            wg_pub_key: self.envelope_keys.public_key_base64(),
+            body,
+            version: 0,
+        };
+        let _reply = tokio::time::timeout(self.request_timeout, async {
+            self.stub
+                .sync_meta(tonic::Request::new(envelope))
+                .await
+                .map_err(map_grpc_status)
+        })
+        .await
+        .map_err(|_| ManagementError::Timeout)??;
+        Ok(())
     }
 
     /// `ManagementService/Logout` — upstream `GrpcClient.Logout`
@@ -874,6 +959,23 @@ pub fn build_peer_system_meta(meta: &PeerMeta) -> proto::PeerSystemMeta {
     }
 }
 
+/// [`build_peer_system_meta`] plus the certificate-posture proofs (S3).
+///
+/// Attached ONLY where upstream attaches them: the Sync first frame
+/// (`engine.go:1352-1375`, `:1577` @v0.84.0) and the `SyncMeta` request
+/// (`engine_certposture.go:375-390`). Login and ExtendAuthSession keep the
+/// proof-free [`build_peer_system_meta`] (upstream Login uses the un-attached
+/// `system.GetInfo`, `connect.go:826`). An empty `certificate_proofs` makes the
+/// wire bytes identical to a pre-S3 meta.
+pub fn build_peer_system_meta_with_proofs(
+    meta: &PeerMeta,
+    certificate_proofs: Vec<proto::CertificateProof>,
+) -> proto::PeerSystemMeta {
+    let mut wire = build_peer_system_meta(meta);
+    wire.certificate_proofs = certificate_proofs;
+    wire
+}
+
 // ---------------------------------------------------------------------------
 // unit tests: status mapping + LoginRequest field mapping (no I/O)
 // ---------------------------------------------------------------------------
@@ -976,6 +1078,10 @@ mod tests {
         assert_eq!(meta.os, "HarmonyOS");
         assert_eq!(meta.os_version, "26.0.0");
         assert_eq!(meta.netbird_version, "0.1.0");
+        assert!(
+            meta.certificate_proofs.is_empty(),
+            "Login never attaches certificate proofs (upstream connect.go:826 uses the un-attached GetInfo)"
+        );
         assert!(req.dns_labels.is_empty());
 
         // round-trip through the wire encoding used for EncryptedMessage.body
@@ -1007,6 +1113,38 @@ mod tests {
         // switch OFF path: no key set on the request
         let off = ManagementGrpcClient::build_login_request(&LoginParams::default());
         assert!(off.peer_keys.expect("peer keys set").auth_pub_key.is_empty());
+    }
+
+    /// S3（证书姿态）: the Sync first frame and the `SyncMeta` request carry the
+    /// cached proofs; the plain identity builder (Login / ExtendAuthSession)
+    /// stays proof-free, so those requests are byte-identical to before S3.
+    #[test]
+    fn peer_system_meta_proof_variant_attaches_only_when_asked() {
+        let meta = PeerMeta {
+            hostname: "ohos-dev".into(),
+            os_name: "harmonyos".into(),
+            os_version: "26.0.0".into(),
+            netbird_version: "0.1.0".into(),
+        };
+        let proofs = vec![proto::CertificateProof {
+            nonce: vec![0x5a; 40],
+            chain: vec![b"leaf-der".to_vec()],
+            sig_alg: "ed25519".into(),
+            signature: vec![1, 2, 3],
+        }];
+
+        let with = build_peer_system_meta_with_proofs(&meta, proofs.clone());
+        assert_eq!(with.hostname, "ohos-dev");
+        assert_eq!(with.certificate_proofs, proofs);
+
+        let plain = build_peer_system_meta(&meta);
+        assert!(
+            plain.certificate_proofs.is_empty(),
+            "the identity builder never attaches proofs"
+        );
+        // Protobuf encoding of an empty repeated field is byte-identical to a
+        // meta built before S3 — the no-cache path stays unchanged on the wire.
+        assert_eq!(plain.encode_to_vec(), build_peer_system_meta(&meta).encode_to_vec());
     }
 
     #[test]

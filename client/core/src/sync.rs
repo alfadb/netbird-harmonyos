@@ -71,10 +71,13 @@
 
 use crate::backoff::{Clock, ExponentialBackoff, MonotonicClock, OsRandom, Rng};
 use crate::envelope::EnvelopeKeyPair;
-use crate::grpc::{map_grpc_status, proto, ManagementGrpcClient, PeerMeta};
+use crate::grpc::{
+    certificate_challenge, map_grpc_status, proto, ManagementGrpcClient, PeerMeta,
+};
 use crate::management::ManagementError;
 use crate::network_map::{NetbirdServers, NetworkMap};
 use prost::Message as _;
+use std::sync::Arc;
 use tonic::Streaming;
 
 /// Component-based wire-format version tag
@@ -133,10 +136,19 @@ pub struct SyncUpdate {
     /// The network map (`SyncResponse.NetworkMap`, field 5); `None` =
     /// absent from this snapshot.
     pub network_map: Option<NetworkMap>,
+    /// S1/S2（证书姿态）: the certificate-posture challenge
+    /// (`SyncResponse.Checks.certificateChallenge`, management.proto
+    /// L771-791; `None` = this snapshot carried no non-empty nonce). It rides
+    /// the FIRST Sync response (upstream `sendInitialSync`, `server.go:1035`)
+    /// and every pushed update (`peer_update_handler.go:131`), all @v0.84.0.
+    /// S1 stores the nonce; S2 also needs `ca_certificates` to pick a chain.
+    /// The `Checks` fields other than this challenge stay ignored, and
+    /// nothing is signed or sent back here (S2/S3).
+    pub certificate_challenge: Option<proto::CertificateChallenge>,
 }
 
 impl SyncUpdate {
-    fn from_response(resp: proto::SyncResponse) -> Result<Self, ManagementError> {
+    pub(crate) fn from_response(resp: proto::SyncResponse) -> Result<Self, ManagementError> {
         // Components wire format is explicitly unsupported: we never
         // advertise the capability (see module docs), so receiving it means
         // the peer identity/key on this account IS configured for
@@ -155,10 +167,15 @@ impl SyncUpdate {
             None => None,
         };
         let netbird_config = resp.netbird_config.as_ref().map(NetbirdServers::from_proto);
+        // S1/S2（证书姿态）: `Checks` is no longer dropped wholesale — the
+        // certificate-posture challenge (nonce + CA PEM) is kept, every other
+        // field stays ignored.
+        let certificate_challenge = certificate_challenge(&resp.checks);
         Ok(SyncUpdate {
             session_deadline_unix: resp.session_expires_at.map(|ts| ts.seconds),
             netbird_config,
             network_map,
+            certificate_challenge,
         })
     }
 }
@@ -170,6 +187,19 @@ struct ActiveStream {
     frames: Streaming<proto::EncryptedMessage>,
 }
 
+/// S3（证书姿态）: the read side of the certificate-proof cache.
+///
+/// Upstream's sync path never collects proofs — it attaches the ones the
+/// posture watcher last cached (`attachCertificateProofs`,
+/// `client/internal/engine_certposture.go:204-214` @v0.84.0) and re-reads them
+/// on every (re)connect. The connector implements this over its
+/// `CertProofCache` (one leaf lock); tests use a fixed vector.
+pub trait CertificateProofSource: Send + Sync {
+    /// The proofs to attach to the next Sync first frame (`SyncMeta` uses the
+    /// same cache). Empty = no cache / no challenge / no store.
+    fn certificate_proofs(&self) -> Vec<proto::CertificateProof>;
+}
+
 /// Long-lived management `Sync` session with upstream-shaped reconnect.
 ///
 /// Drive it with [`SyncSession::run`] (loop + callback, owns reconnection),
@@ -178,6 +208,9 @@ struct ActiveStream {
 pub struct SyncSession {
     client: ManagementGrpcClient,
     meta: PeerMeta,
+    /// S3: the certificate-proof cache read at every `connect()`; `None` keeps
+    /// the first frame proof-free (byte-identical to pre-S3).
+    certificate_proofs: Option<Arc<dyn CertificateProofSource>>,
     /// Client identity keys (cloned out of the client at construction) used
     /// to open pushed frames — the same key pair that sealed the requests.
     envelope_keys: EnvelopeKeyPair,
@@ -207,6 +240,7 @@ impl SyncSession {
         SyncSession {
             client,
             meta,
+            certificate_proofs: None,
             envelope_keys,
             active: None,
             backoff: ExponentialBackoff::upstream_stream_default(),
@@ -216,6 +250,19 @@ impl SyncSession {
             observed_delays: std::sync::Mutex::new(Vec::new()),
             last_stream_error: None,
         }
+    }
+
+    /// S3: attach the certificate-posture proof cache read at every
+    /// `connect()` — the first frame of the initial stream AND of each
+    /// reconnect (upstream `attachCertificateProofs` on the sync info callback,
+    /// `engine.go:1352-1375`, `:1577`). Without it the first frame carries no
+    /// proofs, exactly as before S3.
+    pub fn with_certificate_proofs(
+        mut self,
+        source: Arc<dyn CertificateProofSource>,
+    ) -> Self {
+        self.certificate_proofs = Some(source);
+        self
     }
 
     /// Test/owner overrides: exact backoff policy, deterministic RNG and
@@ -257,7 +304,15 @@ impl SyncSession {
     /// reset (grpc.go:457, retry.go:22).
     pub async fn connect(&mut self) -> Result<(), ManagementError> {
         let server_key = self.client.get_server_key().await?;
-        let frames = self.client.open_sync_stream(&self.meta, &server_key).await?;
+        let certificate_proofs = self
+            .certificate_proofs
+            .as_ref()
+            .map(|source| source.certificate_proofs())
+            .unwrap_or_default();
+        let frames = self
+            .client
+            .open_sync_stream(&self.meta, &certificate_proofs, &server_key)
+            .await?;
         self.active = Some(ActiveStream { server_key, frames });
         self.last_stream_error = None;
         self.backoff.reset(self.clock.as_ref());

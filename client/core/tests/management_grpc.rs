@@ -42,11 +42,12 @@
 use netbird_core::envelope::{EnvelopeKeyPair, EnvelopePublicKey};
 use netbird_core::grpc::proto::management_service_server::{ManagementService, ManagementServiceServer};
 use netbird_core::grpc::proto::{
-    EncryptedMessage, LoginRequest, LoginResponse, PeerConfig, ServerKeyResponse,
+    CertificateChallenge, CertificateProof, Checks, Empty, EncryptedMessage, LoginRequest,
+    LoginResponse, PeerConfig, PeerSystemMeta, ServerKeyResponse, SyncMetaRequest,
 };
 use netbird_core::grpc::{
-    map_grpc_status, GrpcTlsConfig, GrpcTransport, LoginBodyMode, LoginParams, ManagementGrpcClient,
-    PeerKeySet, PeerMeta,
+    build_peer_system_meta_with_proofs, map_grpc_status, GrpcTlsConfig, GrpcTransport, LoginBodyMode,
+    LoginParams, ManagementGrpcClient, PeerKeySet, PeerMeta,
 };
 use netbird_core::management::{
     decode_pem_certificates, Credential, ManagementClient, ManagementError,
@@ -226,6 +227,13 @@ struct CapturedLogin {
     meta_hostname: String,
 }
 
+/// What the server saw on the wire for one SyncMeta call (S3 证书姿态).
+#[derive(Debug, Clone, PartialEq)]
+struct CapturedSyncMeta {
+    envelope_wg_pub_key: String,
+    meta: Option<PeerSystemMeta>,
+}
+
 /// The server side of the envelope (N3-3): a NaCl key pair whose public key
 /// `GetServerKey` advertises, plus misbehavior knobs for the negative tests.
 #[derive(Clone)]
@@ -275,6 +283,10 @@ struct MockManagement {
     get_server_key_delay: Option<Duration>,
     /// Identity advertised by the plaintext-contract server.
     plaintext_contract_keys: EnvelopeKeyPair,
+    /// Decoded `SyncMetaRequest.meta` per SyncMeta call (S3 证书姿态).
+    captured_sync_meta: Arc<Mutex<Vec<CapturedSyncMeta>>>,
+    /// When set, SyncMeta replies with this status before any body handling.
+    sync_meta_fail: Option<Status>,
 }
 
 impl Default for MockManagement {
@@ -288,6 +300,8 @@ impl Default for MockManagement {
             get_server_key_fail: None,
             get_server_key_delay: None,
             plaintext_contract_keys: EnvelopeKeyPair::generate().expect("mock server key pair"),
+            captured_sync_meta: Arc::new(Mutex::new(Vec::new())),
+            sync_meta_fail: None,
         }
     }
 }
@@ -397,6 +411,39 @@ impl ManagementService for MockManagement {
             .map(|s| (s.advertise_key.clone().unwrap_or_else(|| s.keys.public_key_base64())))
             .unwrap_or_else(|| self.plaintext_contract_keys.public_key_base64());
         Ok(Response::new(ServerKeyResponse { key: server, expires_at: None, version: 0 }))
+    }
+
+    /// S3 证书姿态: upstream `Server.SyncMeta` decodes `SyncMetaRequest{meta}`
+    /// from the sealed envelope (`server.go:1250-1276` @v0.84.0) and replies a
+    /// PLAIN `Empty` (not an envelope).
+    async fn sync_meta(
+        &self,
+        request: Request<EncryptedMessage>,
+    ) -> Result<Response<Empty>, Status> {
+        if let Some(status) = &self.sync_meta_fail {
+            return Err(status.clone());
+        }
+        let envelope = request.into_inner();
+        let req = match &self.server {
+            None => SyncMetaRequest::decode(envelope.body.as_slice())
+                .map_err(|e| Status::invalid_argument(format!("body: {e}")))?,
+            Some(server) => {
+                let client_pk = EnvelopePublicKey::from_base64(&envelope.wg_pub_key)
+                    .map_err(|_| Status::invalid_argument("envelope wgPubKey is not a NaCl key"))?;
+                let plaintext = netbird_core::envelope::open(&client_pk, &server.keys, &envelope.body)
+                    .map_err(|_| Status::internal("cannot decrypt sync-meta request body"))?;
+                SyncMetaRequest::decode(plaintext.as_slice())
+                    .map_err(|e| Status::invalid_argument(format!("decrypted body: {e}")))?
+            }
+        };
+        self.captured_sync_meta
+            .lock()
+            .expect("captured sync meta lock")
+            .push(CapturedSyncMeta {
+                envelope_wg_pub_key: envelope.wg_pub_key,
+                meta: req.meta,
+            });
+        Ok(Response::new(Empty {}))
     }
 }
 
@@ -549,6 +596,83 @@ async fn login_reports_raw_auth_pub_key_on_the_wire() {
         "authPubKey = raw Ed25519 public key bytes"
     );
     assert_eq!(seen.peer_keys_auth_pub_key.len(), 32);
+}
+
+/// S1 (证书姿态): the certificate-posture nonce rides
+/// `LoginResponse.Checks.certificateChallenge`（management.proto L771-791；
+/// 上游 Login 下发点 server.go:795 @v0.84.0）。Login must surface the WHOLE
+/// challenge (nonce + CA PEM) on the outcome so S1 can store the nonce and S2
+/// can pick a chain — neither signs nor sends anything (S3 does that).
+#[tokio::test(flavor = "multi_thread")]
+async fn login_surfaces_certificate_posture_challenge() {
+    let ca = make_test_ca("S1 cert-posture CA");
+    let nonce = vec![0x5au8; 40];
+    let svc = MockManagement::encrypted(LoginResponse {
+        checks: vec![Checks {
+            files: Vec::new(),
+            certificate_challenge: Some(CertificateChallenge {
+                nonce: nonce.clone(),
+                ca_certificates: vec!["CA-PEM".into()],
+            }),
+        }],
+        ..Default::default()
+    });
+    let addr = spawn_tls_management(&ca, svc).await;
+    let mut client = connect_tls(&ca, addr).await;
+    let outcome = client.login(login_params("")).await.expect("login ok");
+    let challenge = outcome
+        .certificate_challenge
+        .expect("login reply carries the certificate challenge");
+    assert_eq!(challenge.nonce, nonce);
+    assert_eq!(challenge.ca_certificates, vec!["CA-PEM".to_string()]);
+}
+
+/// S3 证书姿态: `SyncMeta` seals `SyncMetaRequest{meta}` in the SAME envelope
+/// as Login (`grpc.go:803-828` @v0.84.0); the server REALLY decrypts it and
+/// sees the certificate proofs, nonce included.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_meta_encrypted_envelope_carries_certificate_proofs() {
+    let ca = make_test_ca("S3 sync-meta CA");
+    let svc = MockManagement::encrypted(LoginResponse::default());
+    let captured = svc.clone();
+    let addr = spawn_tls_management(&ca, svc).await;
+    let keys = client_keys();
+    let client_pk_b64 = keys.public_key_base64();
+    let mut client = connect_tls_with(&ca, addr, keys).await;
+
+    let nonce = vec![0x77u8; 40];
+    let proof = CertificateProof {
+        nonce: nonce.clone(),
+        chain: vec![b"leaf-der".to_vec()],
+        sig_alg: "ed25519".into(),
+        signature: b"signature".to_vec(),
+    };
+    let params = login_params("");
+    let meta = build_peer_system_meta_with_proofs(&params.meta, vec![proof.clone()]);
+    client.sync_meta(meta).await.expect("sync meta ok");
+
+    let calls = captured.captured_sync_meta.lock().expect("captured sync meta lock");
+    assert_eq!(calls.len(), 1, "one SyncMeta call");
+    assert_eq!(calls[0].envelope_wg_pub_key, client_pk_b64);
+    let seen = calls[0].meta.as_ref().expect("meta present");
+    assert_eq!(seen.hostname, "ohos-device");
+    assert_eq!(seen.certificate_proofs, vec![proof]);
+}
+
+/// S3 证书姿态: a server-side rejection of the proofs maps through the fixed
+/// error classes (the caller only logs it — the Sync stream is another RPC).
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_meta_failure_maps_to_server_class() {
+    let ca = make_test_ca("S3 sync-meta fail CA");
+    let svc = MockManagement {
+        sync_meta_fail: Some(Status::internal("bad proof")),
+        ..MockManagement::encrypted(LoginResponse::default())
+    };
+    let addr = spawn_tls_management(&ca, svc).await;
+    let mut client = connect_tls(&ca, addr).await;
+    let meta = build_peer_system_meta_with_proofs(&login_params("").meta, Vec::new());
+    let err = client.sync_meta(meta).await.expect_err("the server rejects SyncMeta");
+    assert!(matches!(err, ManagementError::Server { status: 13 }), "got {err:?}");
 }
 
 /// The default body mode must be the ENCRYPTED path: against a mock that

@@ -138,6 +138,9 @@ pub static GLOBAL_ALLOC: alloc_stats::CountingAllocator = alloc_stats::CountingA
 // injectable clock/rng).
 pub mod backoff;
 pub mod btkeep;
+// 证书姿态 S2：证书存储（上游 client/internal/certproof 布局）+ ring 签名 +
+// 组链。只产 proof，不上送（S3 才挂 meta / 发 SyncMeta）。
+pub mod certproof;
 pub mod chunk;
 pub mod config;
 // N3-5: connection lifecycle orchestration (login + Sync session + data
