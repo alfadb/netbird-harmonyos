@@ -25,7 +25,7 @@
 //!   unchanged).
 //! - **Entry URL / TLS**: the URI + protocol come from the management
 //!   LoginResponse `NetbirdConfig.signal` (`HostConfig`, management.proto
-//!   L341-355: `uri` L348, `protocol` L349 with `HTTPS = 3` L352). Upstream:
+//!   L353-365 @v0.84.0: `uri` L355, `protocol` L356 with `HTTPS = 3` L362). Upstream:
 //!   `client/internal/connect.go:715-731 connectToSignal` — TLS enabled iff
 //!   `wtConfig.Signal.Protocol == HTTPS` (L717-721), then
 //!   `signal.NewClient(ctx, wtConfig.Signal.Uri, ourPrivateKey, sigTLSEnabled)`
