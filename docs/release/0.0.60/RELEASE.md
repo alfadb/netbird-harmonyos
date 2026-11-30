@@ -63,27 +63,32 @@
 | DNS 组观测 | 新增脱敏行 `dns:group-start / group-member / group-verdict`（仅慢组 ≥250 ms 或非 clean 组）与每 10 s 一行的 `dns:group-summary` 窗口汇总；不记域名/IP/应答内容 | `5410498` |
 | 诊断契约文档 | 三条 `native_resource_sample` 的口径写入文档 | `624bf19` |
 
-### 1.8 真机暴露的修复（同日，HEAD `f87aed6`）
+### 1.8 真机暴露的修复（同日，HEAD `2c6089b`）
 | 项 | 说明 | 提交 |
 |---|---|---|
 | 缺陷 | 第一轮真机实测第三条记录四个叶子全部 `redacted`：`looksSecret()` 按 key 名含 `auth/key/token/…` 整值脱敏，而 `peer_auth_*` 四键全含 `auth`，导致叶子接上了但读不到值 | — |
 | 修法 | 精确白名单只放行四个完整 key 名，且值必须是 `true/false/na/v1/v2/null` 之一；`peer_auth_key` / `authToken` 等仍走脱敏，白名单 key 给非安全值仍脱敏 | `58eb4bf` |
 | 自检 | `run-diagnostics` 305/0、`run-phone-log` 120/0（新增整行精确断言） | `58eb4bf` |
+| 缺陷 | V5 切网实测：`vpn_net_switch` 只有一条，但恢复链跑了两遍——5s watcher tick 上的 `retryPhysicalNetworkRecovery()` 在 connected 后 1.2 s 二次进入 `recoverPhysicalNetwork()`，重新 open/protect/feed WG socket 并重 arm mux，把第 1 遍刚建好的 19 个会话全部拆掉（`ice-mux-replaced` ×19，在线数 1→0→12） | — |
+| 修法 | 恢复链在 `ice-mux ok`（破坏性半程）落章；同 netId+epoch 且 15 s 内的后续触发只做非破坏性检查（物理默认网 / 保护路径 / 状态读），通过则 `vpn_recovery_skip reason=recently-recovered`；任一 stage 失败清章；代际变化照常全跑 | `234ac91` |
+| 自检 | `run-network-recovery` O 组 9 条红→绿（89/0，红跑精确复现 1.2 s 后再开/喂 socket + 重挂 mux）；27 套 stage 了 ability 的 selfcheck 全绿 | `234ac91` |
+| 真机复测 | 见 §3 V5 第二轮：`ice-mux-replaced` 19→0，在线数不再 1→0 回跌；但本轮第 1 遍在 `signal-resolve` 失败后第 2 遍全跑，去重分支本身**未在现场触发**（按设计：失败清章） | `2c6089b` |
 
 ### 1.9 版本
 `6d4bef3` 抬版本到 `0.0.60`（`AppScope/app.json5`、`build-profile.json5` 与两处 selfcheck 版本钉）。
 
 ## 2. 构建 / 签名 / 装机
 
-两轮都按同一流程：`DEVECO_SDK_HOME=/home/worker/harmonyos/command-line-tools/current bash client/build.sh`，`client/core/target` 软链复用主仓 cargo 缓存（构建后已删除）。两轮 `libnetbird_core.so` sha256 都是 `35fbf82d0e0849034b9192681783e7677bbe5aca60451ac733594e99a577d08a`——**Rust 核心二进制逐字节相同，第二轮只改了 ArkTS 诊断投影**。
+三轮都按同一流程：`DEVECO_SDK_HOME=/home/worker/harmonyos/command-line-tools/current bash client/build.sh`，`client/core/target` 软链复用主仓 cargo 缓存（构建后已删除）。三轮 `libnetbird_core.so` sha256 都是 `35fbf82d0e0849034b9192681783e7677bbe5aca60451ac733594e99a577d08a`——**Rust 核心二进制逐字节相同，第二、三轮只改了 ArkTS**。
 
 | 轮次 | 代码 | unsigned HAP | 签名包（PC / 手机） | 装机 |
 |---|---|---|---|---|
 | 第一轮 | `822e3fa` | 7,755,974 B `0053010f…` | PC 7,861,459 B `e8590f1c…`；手机 7,861,460 B `42eccd32…` | 18:52 双端 `install -r` rc=0；PC 60、手机 59→60，均 0.0.60 |
 | 第二轮 | `f87aed6` | 7,756,398 B `919743d5…` | PC 7,861,033 B `a62c9c74…`；手机 7,861,031 B `2d2a416f…` | 19:22:49 双端 `install -r` rc=0；双端 60 / 0.0.60 |
+| **第三轮（发布包）** | `2c6089b` | 7,758,286 B `dcda3d47…` | PC `netbird-0.0.60-pc-signed-r3.hap` 7,867,336 B `957a757d…`；手机 `netbird-0.0.60-phone-signed-r3.hap` 7,867,335 B `403417bd…` | 20:53:06 双端 `install -r` rc=0；双端 60 / 0.0.60 |
 
 - 签名材料与流程同 `artifacts/diag-20261112/signed/SIGN-REPORT.md`（PC MatebookFold / 手机 ACL 两个 p7b；启动器现编译，class sha256 `da9ba770…3b`）。
-- 四个包均：`unzip -t` 通过、`verify-app success`（SHA-256 digest true）、`verify-profile` `verifiedPassed: true`、内嵌 profile 与源 p7b `cmp` 逐字节一致、UDID 分别命中 PC `88E252CC…611E` / 手机 `C863D22E…D833`。
+- 六个包均：`unzip -t` 通过、`verify-app success`（SHA-256 digest true）、`verify-profile` `verifiedPassed: true`、内嵌 profile 与源 p7b `cmp` 逐字节一致、UDID 分别命中 PC `88E252CC…611E` / 手机 `C863D22E…D833`。
 - 登录态与账号材料未变（PC `netbird-account.enc` 仍是 2026-10-11 的文件；手机 `netbird-setup-key` 未变），未重登、未卸载。
 - 升级后双端均**不自动连接**（`ui_auto_reconnect reason=kill-record-absent`），由「连接」按钮触发；与 0.0.60 首轮候选 PC 的事实一致。
 
@@ -137,6 +142,20 @@ phone connected peers=19 wg=11    sig=True relay=ready reconn=0 relay_reconn=0
 
 全程 `panicked=0`、peer-auth rejected=0、write_timeout=0、relay_dead=0、recovery_abort=0；**19/19 旧会话全部重协商**（physical-network-change 拆 19 + ice-mux-replaced 再拆 19）。两个待核的观察：① 恢复链跑了两遍，第 2 遍把第 1 遍刚建好的会话全部拆掉（在线数 1→0→12），疑为 `netCapabilitiesChange` 两次事件各触发一次；② 断流检测到切网检测滞后 14.3 s。这两项是 D7「切网引擎反应」（上游 #8288：保留引擎、只标记有证据失效的 P2P）是否跟进的决策依据。证据：`artifacts/diag-20261130-pc/netswitch/`（`RESULT.md`、`key-lines.txt`、`netbird-vpn.log`）。
 
+**第二轮（去重修复包 `2c6089b`，21:00 同一 Wi-Fi 断→连，`net 607`）**：
+
+| 阶段 | 第一轮 | 第二轮 |
+|---|---|---|
+| 检测 → `state -> connected` | 1.114 s | **0.972 s** |
+| → signal feed | 2.454 s | **0.932 s** |
+| → 首个稳定 peer 会话 / 首个 ICE direct | 2.673 / 3.581 s | **2.437 / 3.255 s** |
+| → `peers_online` 回到 12 | 11.630 s | 17.481 s（待核：取决于对端上线节奏） |
+| 恢复链遍数 | 2（第 1 遍成功后被 retry 二次进入） | 2（第 1 遍 `signal-resolve` 失败 → 第 2 遍 11 步全 ok） |
+| `ice-mux-replaced` | **19** | **0** |
+| 在线数曲线 | 1→0→12 | 0→12 单调 |
+
+第二轮 `recovery_abort=1`（第 1 遍 `signal-resolve`，网络刚回来时 DNS 未就绪，0.3 s 后 retry 成功）、`panicked/peer-auth rejected/write_timeout/relay_dead` 均 0，DATA_PLANE 看门狗未触发。去重分支（`recently-recovered`）本轮 0 次触发——第 1 遍失败清章、login 把 epoch 2→3，按设计不进去重分支；`ice-mux-replaced` 19→0 的直接原因是第 2 遍的 mux 重挂发生在会话建立之前（时序），**不是**去重拦住的。去重分支覆盖的「第 1 遍成功后 1–2 s 内 retry 再进入」形态只在宿主 selfcheck 里验证过，真机待核。证据：`artifacts/diag-20261130-pc/netswitch-2/`。
+
 ### V6 DNS 组观测 —— ✅ 双端有数据
 - PC（822e3fa，窗口内 148 条 `dns:group-`，约 9 行/分钟，不刷屏）：`group-start` 26 条（`upstreams=2|stagger_ms=2500|deadline_ms=5000`）、`group-member` 50、`group-summary` 46（`first_win` 1–9、`deadline=0`、`stagger_ms=2500`、`deadline_ms=5000`）、`group-verdict` 26（24 条 `all-failed`，total 6–10 ms、成员全 servfail 的快速失败；2 条 `first-win` 慢组 ≥250 ms）。全部行无 IP/域名/长 token。
 - 手机：2 条 `group-summary`（`first_win=3` / `first_win=2`，`stagger_ms=2500|deadline_ms=5000`），0 条 verdict/detail；两条都是惰性窗口晚收口（39.6 s / 666 s），该时段隧道 DNS 查询很少。
@@ -145,7 +164,7 @@ phone connected peers=19 wg=11    sig=True relay=ready reconn=0 relay_reconn=0
 ## 4. 已知限制与待办
 
 - **PC 窗口需人工叫出（环境事实，非缺陷）**：PC 当前处于「只显示上半屏」状态（桌面画布 2472×3296、可见 2472×1608），`aa start` 只拉起 ability 不创建窗口；把 NetBird 窗口叫出来后连接与 V2 采样均正常。以后从 shell 免手工操作重连需要先让窗口处于可见状态。
-- **V5 切网收敛已测一次**（见 §3 V5）：全量重协商下 11.6 s 回到满会话；「恢复链跑两遍拆掉刚建的会话」与「断流检测滞后 14.3 s」是比 D7 更直接的优化点，待立项。
+- **V5 切网已测两轮**（见 §3 V5）：恢复链双跑已修（`234ac91`），第二轮 `ice-mux-replaced` 19→0、在线数不再回跌；但去重分支在现场未触发（第 1 遍先失败），「第 1 遍成功后被 retry 二次进入」的形态只有宿主 selfcheck 证据。第 1 遍 `signal-resolve` 在网络刚回来时失败一次是正常的 retry 形态。D7「切网引擎反应」（上游 #8288：保留引擎、只标记有证据失效的 P2P）按第二轮数据仍值得评估：满会话 17.5 s 中客户端侧只占 ~2.4 s，其余是对端上线节奏。
 - **真 Go 互通待核**：peer-auth 的 relay v2 / signal metadata 目前对着本仓 core 与真机验证；与上游 Go 客户端/服务端的互通未做端到端对拨（开关默认关，legacy 图不受影响）。
 - **证书轮换需重启会话**：证书姿态（默认关）换证后按 generation 去重刷新，但已建立的会话不热切换证书链，需重启会话生效。
 - **手机未测休眠唤醒**：本轮窗口内未发生休眠唤醒；`host-resumed` 后 stale 恢复仍无手机样本。
