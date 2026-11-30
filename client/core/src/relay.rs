@@ -655,7 +655,12 @@ pub fn decode_proof_extension(ext: &[u8]) -> Result<Option<RelayProof>, RelayErr
 // ---------------------------------------------------------------------------
 
 /// One complete relay protocol message (spec §2.5 layouts).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written (T0 review §6, suggestion E): the v2 extension area
+/// carries the proof SIGNATURE, so it is reduced to its LENGTH. `Auth`'s
+/// [`AuthToken`] already has a redacted `Debug`; every other field is public
+/// routing material (peer ids, instance URLs) or data-plane ciphertext.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Frame {
     /// Client→server handshake frame (§3.1): first frame after WS connect.
     Auth { peer_id: PeerId, token: AuthToken },
@@ -683,6 +688,54 @@ pub enum Frame {
     PeersOnline { peer_ids: Vec<PeerId> },
     /// Server→client offline notification.
     PeersWentOffline { peer_ids: Vec<PeerId> },
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Frame::Auth { peer_id, token } => f
+                .debug_struct("Auth")
+                .field("peer_id", peer_id)
+                .field("token", token)
+                .finish(),
+            Frame::AuthV2 { peer_id, token, ext } => f
+                .debug_struct("AuthV2")
+                .field("peer_id", peer_id)
+                .field("token", token)
+                .field("ext", &format_args!("<redacted {} bytes>", ext.len()))
+                .finish(),
+            Frame::AuthResponse { instance_url } => f
+                .debug_struct("AuthResponse")
+                .field("instance_url", instance_url)
+                .finish(),
+            Frame::AuthResponseV2 { instance_url, ext } => f
+                .debug_struct("AuthResponseV2")
+                .field("instance_url", instance_url)
+                .field("ext", &format_args!("<redacted {} bytes>", ext.len()))
+                .finish(),
+            Frame::Transport { peer_id, payload } => f
+                .debug_struct("Transport")
+                .field("peer_id", peer_id)
+                .field("payload", &format_args!("<{} bytes>", payload.len()))
+                .finish(),
+            Frame::Close => f.write_str("Close"),
+            Frame::HealthCheck => f.write_str("HealthCheck"),
+            Frame::SubscribePeerState { peer_ids } => {
+                f.debug_struct("SubscribePeerState").field("peer_ids", peer_ids).finish()
+            }
+            Frame::UnsubscribePeerState { peer_ids } => f
+                .debug_struct("UnsubscribePeerState")
+                .field("peer_ids", peer_ids)
+                .finish(),
+            Frame::PeersOnline { peer_ids } => {
+                f.debug_struct("PeersOnline").field("peer_ids", peer_ids).finish()
+            }
+            Frame::PeersWentOffline { peer_ids } => f
+                .debug_struct("PeersWentOffline")
+                .field("peer_ids", peer_ids)
+                .finish(),
+        }
+    }
 }
 
 impl Frame {
@@ -1589,6 +1642,29 @@ d2d2d2d2d20100590000000069800e803c3c3c3c3c3c3c3c3c3c3c3c3c3c\
 3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\
 3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c72656c61792e6578616d\
 706c652e636f6d";
+
+    /// 建议 E（T0 评审 §6）：`Frame::AuthV2` 的 `ext` 携带 proof 签名，
+    /// 派生 Debug 会把它整个展开成字节数组。手写 Debug 只输出长度/类型。
+    #[test]
+    fn v2_auth_frame_debug_redacts_the_proof_extension() {
+        let ext = encode_proof_extension(&golden_proof()).expect("proof encodes");
+        let frame =
+            Frame::AuthV2 { peer_id: golden_peer_id(), token: golden_bound_token(), ext };
+        let debug = format!("{frame:?}");
+        // The proof signature is 64 bytes of 0x3C in the golden fixture; a
+        // derived Debug prints `[60, 60, ...]`.
+        assert!(!debug.contains("60, 60"), "Debug leaked the proof signature: {debug}");
+        assert!(!debug.contains("3c3c3c"), "Debug leaked the proof signature: {debug}");
+        // Allowed: the variant name and the extension LENGTH (no bytes).
+        assert!(debug.contains("AuthV2"), "{debug}");
+        assert!(
+            debug.contains("ext: <redacted 92 bytes>"),
+            "the extension reports its length: {debug}"
+        );
+        // The other variants keep their normal shape.
+        assert!(format!("{:?}", Frame::Close).contains("Close"));
+        assert!(format!("{:?}", Frame::HealthCheck).contains("HealthCheck"));
+    }
 
     #[test]
     fn v2_auth_golden_bytes_with_token_len_and_tlv_offsets() {

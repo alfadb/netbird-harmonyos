@@ -1721,6 +1721,19 @@ impl RelayClient {
         }
     }
 
+    /// Whether the CURRENT credential is the bound (v2) form. `None` = no
+    /// credential is installed. The connector uses it to tell a same-form
+    /// renewal (refresh only) from a credential FORM change, which must
+    /// reconnect so the new form takes effect now (blocker D).
+    pub fn credential_is_bound(&self) -> Option<bool> {
+        self.shared
+            .credential
+            .lock()
+            .expect("relay token lock")
+            .as_ref()
+            .map(|credential| credential.is_bound())
+    }
+
     /// Queue one outbound WG packet for `peer` (increment-D WG bind write
     /// path). NON-BLOCKING and bounded (upstream semantics, §4.2: a full
     /// queue drops rather than stalls the reader).
@@ -2233,23 +2246,18 @@ struct SessionCtx {
     inbound_tx: mpsc::Sender<(PeerId, Vec<u8>)>,
 }
 
-/// Canonical proof hostname from the host of the URL being dialed: trim,
-/// lower-case, drop one trailing dot (`proof.go:86-96` order; the port and
-/// IPv6 brackets are already gone by [`RelayUrl::host`]).
+/// Canonical proof hostname from the host of the URL being dialed.
 ///
-/// Upstream additionally takes an address's canonical `netip` form and an IDN's
-/// punycode A-label; this crate has no punycode implementation (spec §8 U4),
-/// so an ASCII hostname or a literal IP is signed exactly as dialed. Both
-/// sides of the proof sign the same normalized host, so a deviation can only
-/// affect an IDN deployment, never the byte layout.
+/// Blocker C: this is NOT a local implementation any more — it delegates to
+/// [`crate::peer_auth::normalize_proof_host`], the ONE rule the Signal path
+/// uses too. The port and IPv6 brackets are already gone by [`RelayUrl::host`];
+/// the shared rule then trims, lower-cases, drops one trailing dot and takes
+/// an address's canonical `netip` form, which is exactly what upstream
+/// `VerifyProof` demands of the WIRE host before the allow-list check
+/// (`proof.go:62-69`). An IDN host is refused (this crate has no punycode,
+/// spec §8 U4) instead of being signed in a spelling the server never accepts.
 pub(crate) fn normalize_proof_host(host: &str) -> Option<String> {
-    let lowered = host.trim().to_ascii_lowercase();
-    let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    crate::peer_auth::normalize_proof_host(host).ok()
 }
 
 /// Build the ONE Auth frame of a dial (§3.5; upstream `client.go:487-513`).
@@ -2283,7 +2291,15 @@ fn build_auth_frame(
             if host.len() > u8::MAX as usize {
                 return Err(RelayError::BadExtension("host-too-long"));
             }
-            let msg = build_proof_message(SERVICE_RELAY, token.as_bytes(), now_unix, &host);
+            // Blocker B: proof assembly reports impossible lengths as ERRORS
+            // (the release build is `panic = "abort"`), never as assertions.
+            let msg = build_proof_message(SERVICE_RELAY, token.as_bytes(), now_unix, &host)
+                .map_err(|e| RelayError::BadExtension(match e {
+                    crate::peer_auth::PeerAuthError::TokenTooLong(_) => "token-too-long",
+                    crate::peer_auth::PeerAuthError::HostTooLong(_) => "host-too-long",
+                    crate::peer_auth::PeerAuthError::HostNotAscii => "host-not-ascii",
+                    _ => "proof-message",
+                }))?;
             let signature = key.sign(&msg);
             let ext =
                 encode_proof_extension(&RelayProof { timestamp_secs: now_unix, signature, host })?;
@@ -4405,10 +4421,46 @@ mod tests {
         assert_eq!(normalize_proof_host("  relay.example.com  "), Some("relay.example.com".into()));
         assert_eq!(normalize_proof_host("127.0.0.1"), Some("127.0.0.1".into()));
         // IPv6 literals keep their colons (brackets/port are gone upstream of
-        // this helper: RelayUrl::host strips them).
+        // this helper: RelayUrl::host strips them) and take the canonical
+        // compressed form — blocker C: the Signal path signs the same bytes.
         assert_eq!(normalize_proof_host("::1"), Some("::1".into()));
+        assert_eq!(normalize_proof_host("2001:0DB8:0:0:0:0:0:1"), Some("2001:db8::1".into()));
+        assert_eq!(normalize_proof_host("::ffff:10.0.0.1"), Some("10.0.0.1".into()));
         assert_eq!(normalize_proof_host(" . "), None);
         assert_eq!(normalize_proof_host(""), None);
+        // A host that still carries brackets is not a proof host (the caller
+        // strips them); the shared rule refuses it instead of reinterpreting.
+        assert_eq!(normalize_proof_host("[::1]"), None);
+    }
+
+    /// Blocker C on the PRODUCTION relay path: the AuthV2 proof signs the same
+    /// canonical host the Signal path signs for an expanded IPv6 literal.
+    #[test]
+    fn bound_credential_signs_the_canonical_ipv6_host() {
+        use crate::relay::decode_proof_extension;
+
+        let key = PeerAuthKey::generate().expect("key");
+        let token = unit_bound_token(&[7u8; 32], &key.public_key());
+        let credential = RelayCredential::Bound(token, key, String::new());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+        let url = RelayUrl::parse("rels://[2001:0db8:0:0:0:0:0:1]:443").expect("url");
+        let frame = build_auth_frame(&peer_id, &credential, &url, 1_770_000_000).expect("frame");
+        let Frame::AuthV2 { ext, .. } = frame else {
+            panic!("a bound credential always builds AuthV2");
+        };
+        let proof = decode_proof_extension(&ext)
+            .expect("extension parses")
+            .expect("proof entry present");
+        assert_eq!(
+            proof.host, "2001:db8::1",
+            "the relay proof must sign the canonical host, not the dialed spelling"
+        );
+        // And the same input spells identically through the shared rule the
+        // Signal proof uses.
+        assert_eq!(
+            crate::signal::normalize_signal_hostname("2001:0db8:0:0:0:0:0:1").unwrap(),
+            proof.host
+        );
     }
 
     #[test]
@@ -4445,13 +4497,23 @@ mod tests {
         assert_eq!(proof.timestamp_secs, 1_770_000_000);
         // The signature is over the SAME message the Signal path signs, with
         // service=Relay (1) — replaying it as a Signal proof fails.
-        let msg =
-            build_proof_message(crate::peer_auth::SERVICE_RELAY, &bytes, 1_770_000_000, "relay.example.com");
+        let msg = build_proof_message(
+            crate::peer_auth::SERVICE_RELAY,
+            &bytes,
+            1_770_000_000,
+            "relay.example.com",
+        )
+        .expect("proof message");
         UnparsedPublicKey::new(&ED25519, auth_pub)
             .verify(&msg, &proof.signature)
             .expect("proof verifies against the credential key");
-        let signal_msg =
-            build_proof_message(crate::peer_auth::SERVICE_SIGNAL, &bytes, 1_770_000_000, "relay.example.com");
+        let signal_msg = build_proof_message(
+            crate::peer_auth::SERVICE_SIGNAL,
+            &bytes,
+            1_770_000_000,
+            "relay.example.com",
+        )
+        .expect("proof message");
         assert!(UnparsedPublicKey::new(&ED25519, auth_pub)
             .verify(&signal_msg, &proof.signature)
             .is_err());

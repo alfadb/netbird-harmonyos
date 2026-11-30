@@ -503,6 +503,14 @@ pub enum SignalAuthError {
     /// Empty host, a forbidden character (`/[] `), or >255 bytes
     /// (`shared/peerauth/proof.go:86-96`).
     MalformedHost(String),
+    /// The proof message cannot be assembled (token > u16 / host > u8). A
+    /// RECOVERABLE error, never a panic: the release build is
+    /// `panic = "abort"` (T0 review §2, blocker B).
+    Proof(crate::peer_auth::PeerAuthError),
+    /// The normalized host still cannot be a gRPC metadata value (it must be
+    /// ASCII visible, no control bytes) — `x-netbird-auth-host` is an ASCII
+    /// metadata key.
+    HostNotHeaderSafe(String),
 }
 
 impl core::fmt::Display for SignalAuthError {
@@ -513,6 +521,10 @@ impl core::fmt::Display for SignalAuthError {
             }
             SignalAuthError::MalformedHost(host) => {
                 write!(f, "malformed signal host {host:?}")
+            }
+            SignalAuthError::Proof(err) => write!(f, "signal peer-auth proof unavailable: {err}"),
+            SignalAuthError::HostNotHeaderSafe(host) => {
+                write!(f, "signal host {host:?} is not header-safe ASCII")
             }
         }
     }
@@ -527,32 +539,22 @@ impl std::error::Error for SignalAuthError {}
 /// (v4-mapped IPv6 → IPv4, IPv6 compressed); ASCII domains are already their
 /// own A-label. Total length ≤255 (the proof's u8 host-length field).
 ///
+/// Blocker C: this is a THIN WRAPPER around
+/// [`crate::peer_auth::normalize_proof_host`] — the Relay path calls the very
+/// same function, so the same address can never be signed in two spellings
+/// (upstream requires the wire host to be normalized, `proof.go:62-69`). The
+/// result is additionally guaranteed to be an ASCII gRPC metadata value
+/// (`x-netbird-auth-host`): control bytes are refused by the shared rule.
+///
 /// **Deliberate deviation**: upstream converts a non-ASCII (IDN) host to its
 /// punycode A-label via `netbirdio/domain`. No IDNA crate is declared here
 /// (and adding one is out of scope), so a non-ASCII host is REFUSED with
 /// [`SignalAuthError::NonAsciiHost`] instead — only IDN deployments differ.
 pub fn normalize_signal_hostname(host: &str) -> Result<String, SignalAuthError> {
-    let trimmed = host.trim();
-    if !trimmed.is_ascii() {
-        return Err(SignalAuthError::NonAsciiHost);
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    let bare = lowered.strip_suffix('.').unwrap_or(&lowered);
-    if bare.is_empty() || bare.contains(['/', '[', ']', ' ']) {
-        return Err(SignalAuthError::MalformedHost(host.to_string()));
-    }
-    let canonical = match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
-        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => v6.to_string(),
-        },
-        Err(_) => bare.to_string(),
-    };
-    if canonical.is_empty() || canonical.len() > u8::MAX as usize {
-        return Err(SignalAuthError::MalformedHost(host.to_string()));
-    }
-    Ok(canonical)
+    crate::peer_auth::normalize_proof_host(host).map_err(|err| match err {
+        crate::peer_auth::PeerAuthError::HostNotAscii => SignalAuthError::NonAsciiHost,
+        _ => SignalAuthError::MalformedHost(host.to_string()),
+    })
 }
 
 /// Mutable proof state: the current token and the cached `(ts, signature)`.
@@ -655,7 +657,18 @@ impl SignalAuth {
     /// is (re)signed when there is no cached one, the clock stepped back
     /// (`age < 0`), or the cached proof is 5 minutes old
     /// (`age >= PROOF_REFRESH_SECS`) — upstream auth.go:58-64.
-    pub fn apply_metadata(&self, metadata: &mut tonic::metadata::MetadataMap, now_unix: u64) {
+    ///
+    /// Returns a RECOVERABLE error instead of panicking (T0 review §2,
+    /// blocker B): an over-long token/host or a host that is not header-safe
+    /// ASCII leaves the request without auth material and the caller maps the
+    /// error onto its existing error class. The release build is
+    /// `panic = "abort"`, so a proof-assembly assertion would kill the whole
+    /// extension process.
+    pub fn apply_metadata(
+        &self,
+        metadata: &mut tonic::metadata::MetadataMap,
+        now_unix: u64,
+    ) -> Result<(), SignalAuthError> {
         use tonic::metadata::MetadataValue;
 
         let mut state = self
@@ -663,7 +676,7 @@ impl SignalAuth {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.token.is_empty() {
-            return;
+            return Ok(());
         }
         let refresh = match state.cached {
             None => true,
@@ -678,18 +691,18 @@ impl SignalAuth {
                 &state.token,
                 now_unix,
                 &self.hostname,
-            );
+            )
+            .map_err(SignalAuthError::Proof)?;
             state.cached = Some((now_unix, self.key.sign(&message)));
         }
         let (timestamp, signature) = state.cached.expect("cached proof set above");
         metadata.insert(METADATA_TIMESTAMP, MetadataValue::from(timestamp));
-        metadata.insert(
-            METADATA_HOSTNAME,
-            MetadataValue::try_from(self.hostname.as_str())
-                .expect("normalized signal hostname is header-safe ASCII"),
-        );
+        let hostname = MetadataValue::try_from(self.hostname.as_str())
+            .map_err(|_| SignalAuthError::HostNotHeaderSafe(self.hostname.clone()))?;
+        metadata.insert(METADATA_HOSTNAME, hostname);
         metadata.insert_bin(METADATA_TOKEN, MetadataValue::from_bytes(&state.token));
         metadata.insert_bin(METADATA_SIGNATURE, MetadataValue::from_bytes(&signature));
+        Ok(())
     }
 }
 
@@ -845,7 +858,13 @@ impl SignalClient {
             })?;
         request.metadata_mut().insert(HEADER_ID, value);
         if let Some(auth) = self.auth.as_ref() {
-            auth.apply_metadata(request.metadata_mut(), unix_now_secs());
+            // A proof that cannot be assembled is a RECOVERABLE request-level
+            // failure (blocker B), never a process abort.
+            auth.apply_metadata(request.metadata_mut(), unix_now_secs())
+                .map_err(|e| ManagementError::Request {
+                    status: 0,
+                    message: e.to_string(),
+                })?;
         }
 
         // The registration WAIT is bounded by the client-wide request
@@ -1008,7 +1027,11 @@ impl SignalClient {
         let wire = self.encrypt_message(msg)?;
         let mut request = tonic::Request::new(wire);
         if let Some(auth) = self.auth.as_ref() {
-            auth.apply_metadata(request.metadata_mut(), unix_now_secs());
+            auth.apply_metadata(request.metadata_mut(), unix_now_secs())
+                .map_err(|e| ManagementError::Request {
+                    status: 0,
+                    message: e.to_string(),
+                })?;
         }
         let _reply = tokio::time::timeout(self.request_timeout, async {
             self.stub.send(request).await.map_err(map_grpc_status)
@@ -1904,7 +1927,7 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
 
     fn map_for(auth: &SignalAuth, now: u64) -> tonic::metadata::MetadataMap {
         let mut map = tonic::metadata::MetadataMap::new();
-        auth.apply_metadata(&mut map, now);
+        auth.apply_metadata(&mut map, now).expect("proof metadata");
         map
     }
 
@@ -1956,7 +1979,8 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
             &token,
             1_700_000_000,
             "signal.example.com",
-        );
+        )
+        .expect("proof message");
         UnparsedPublicKey::new(&ED25519, key.public_key())
             .verify(&msg, &sig)
             .expect("ring must verify the signed proof message");
@@ -2089,5 +2113,40 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         let err = SignalAuth::new(&fixed_token(), fixed_key(), "сигнал.example")
             .expect_err("IDN refused at construction");
         assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+    }
+
+    /// Blocker C: a host that cannot be a gRPC ASCII metadata value (control
+    /// bytes) is refused AT CONSTRUCTION, so `apply_metadata` never has to
+    /// paper over an unrepresentable `x-netbird-auth-host`.
+    #[test]
+    fn signal_host_with_control_bytes_is_refused_at_construction() {
+        for bad in ["relay\u{7}.example", "relay\u{1f}.example", "relay\u{7f}x"] {
+            let err =
+                SignalAuth::new(&fixed_token(), fixed_key(), bad).expect_err("control bytes refused");
+            assert!(matches!(err, SignalAuthError::MalformedHost(_)), "{bad:?}: {err:?}");
+        }
+    }
+
+    /// Blocker B: `apply_metadata` REPORTS a proof-assembly failure as an
+    /// error instead of panicking (release builds are `panic = "abort"`).
+    #[test]
+    fn apply_metadata_propagates_proof_assembly_errors() {
+        // A token that cannot be length-prefixed is never accepted by the
+        // connector, but the auth handler must still fail softly if it ever
+        // carries one.
+        let auth = SignalAuth::new(&vec![0x5Au8; 65_536], fixed_key(), "signal.example.com")
+            .expect("host is valid; the token is not checked at construction");
+        let mut map = tonic::metadata::MetadataMap::new();
+        let err = auth
+            .apply_metadata(&mut map, 1_700_000_000)
+            .expect_err("an unencodable token is an error, not a panic");
+        assert!(matches!(err, SignalAuthError::Proof(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "signal peer-auth proof unavailable: proof token length 65536 exceeds the u16 length \
+             field (upstream proof.go:133-135 rejects it)"
+        );
+        // No metadata was attached: the request carries no partial credential.
+        assert!(map.is_empty(), "a failed proof attaches NOTHING");
     }
 }

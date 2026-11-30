@@ -76,7 +76,13 @@ impl Route {
 }
 
 /// Fully validated client configuration for one peer/tunnel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is **hand-written** (blocker A of the T0 peer-auth review §1): this
+/// struct stores the WireGuard private key, the optional preshared key and the
+/// whole peer-auth PKCS#8 PEM, so a derived `Debug` would print every secret
+/// into any `{:?}`/`format!` path (logs, panics, test output). The manual impl
+/// below prints field names plus "is it set" + length only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     /// Local WireGuard private key (32 raw bytes).
     pub private_key: [u8; 32],
@@ -115,6 +121,39 @@ pub struct ClientConfig {
     /// `--peer-auth-required`，关开关会同时失去 signal 与 relay（flag
     /// day），只能作为回退手段。
     pub peer_auth_enabled: bool,
+}
+
+/// Sensitive-material discipline (blocker A): field names + "set/unset" +
+/// byte counts only. The WireGuard private key, the preshared key and the
+/// peer-auth PEM body NEVER reach a formatter. `peer_public_key` is public
+/// material and stays printable in base64 (it identifies the tunnel pair).
+impl core::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("private_key", &format_args!("<redacted {} bytes>", self.private_key.len()))
+            .field("peer_public_key", &crate::util::base64(&self.peer_public_key))
+            .field(
+                "preshared_key",
+                &self
+                    .preshared_key
+                    .as_ref()
+                    .map(|key| format!("<redacted {} bytes>", key.len())),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &self.mtu)
+            .field("listen_port", &self.listen_port)
+            .field(
+                "peer_auth_key",
+                &self
+                    .peer_auth_key
+                    .as_ref()
+                    .map(|pem| format!("<redacted {} bytes>", pem.len())),
+            )
+            .field("peer_auth_enabled", &self.peer_auth_enabled)
+            .finish()
+    }
 }
 
 /// Default tunnel MTU when the document omits `mtu`: the OFFICIAL client's
@@ -1153,6 +1192,61 @@ mod tests {
         );
         let err = ClientConfig::from_json(&bad).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
+    }
+
+    // 阻断 A（T0 评审 §1）：`ClientConfig` 的 Debug 只输出字段名与「是否已
+    // 设置」，绝不输出 peer-auth PEM 正文、WireGuard 私钥或预共享密钥。
+    // 断言全部在内存里比较字符串，永不打印密钥本身。
+    #[test]
+    fn debug_output_never_leaks_secret_material() {
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = key.to_pkcs8_pem();
+        let psk = key_text(3);
+        let doc = format!(
+            "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+              \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+              \"preshared_key\":\"{}\",\
+              \"peer_auth_key\":\"{}\",\"peer_auth_enabled\":true}}",
+            key_text(1),
+            key_text(2),
+            psk,
+            crate::util::json_escape(&pem)
+        );
+        let cfg = ClientConfig::from_json(&doc).expect("config carrying secrets");
+
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.contains("BEGIN PRIVATE KEY"),
+            "Debug leaked the peer-auth PEM header: {debug}"
+        );
+        // PEM 正文（任一 base64 折行）都不得出现。
+        let pem_body_line = pem.lines().nth(1).expect("PEM body line");
+        assert!(
+            !debug.contains(pem_body_line),
+            "Debug leaked the peer-auth PEM body: {debug}"
+        );
+        assert!(
+            !debug.contains(key_text(1).as_str()),
+            "Debug leaked the WireGuard private key: {debug}"
+        );
+        assert!(!debug.contains(&psk), "Debug leaked the preshared key: {debug}");
+
+        // 允许的信息仍在：字段名 + 是否已设置 + 长度。
+        assert!(debug.contains("ClientConfig"), "{debug}");
+        assert!(debug.contains("peer_auth_key"), "{debug}");
+        assert!(debug.contains("preshared_key"), "{debug}");
+        assert!(debug.contains("redacted"), "secret fields must say redacted: {debug}");
+        assert!(debug.contains("peer_auth_enabled: true"), "{debug}");
+
+        // 未配置的可选密钥如实显示 None（不是被吞掉的字段）。
+        let bare = ClientConfig::from_json(&valid_doc()).expect("valid doc");
+        let bare_debug = format!("{bare:?}");
+        assert!(bare_debug.contains("peer_auth_key: None"), "{bare_debug}");
+        assert!(bare_debug.contains("preshared_key: None"), "{bare_debug}");
+        assert!(
+            !bare_debug.contains(key_text(1).as_str()),
+            "Debug leaked the WireGuard private key: {bare_debug}"
+        );
     }
 
     // L2: peer-auth 开关（默认 false；true 必须同时给密钥；重复键拒绝）

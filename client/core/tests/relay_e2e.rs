@@ -616,7 +616,8 @@ fn v2_auth_frame(
         token,
         ts,
         host,
-    );
+    )
+    .expect("proof message fits");
     let ext = encode_proof_extension(&RelayProof {
         timestamp_secs: ts,
         signature: signer.sign(&msg),
@@ -676,7 +677,7 @@ async fn v2_handshake_with_valid_proof_returns_v2_auth_response() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_handshake_without_proof_extension_is_closed() {
+async fn v2_handshake_without_proof_is_decided_by_the_required_policy() {
     let server = RelayTestServer::start(TestServerConfig {
         peer_auth: Some(v2_verifier(vec!["127.0.0.1"])),
         ..TestServerConfig::default()
@@ -687,8 +688,10 @@ async fn v2_handshake_without_proof_extension_is_closed() {
     let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
     let mut client = connect_client(server.addr()).await;
 
-    // Bound token, no extension area at all: on a v2 frame the credentials
-    // cannot be verified, so the handshake must be refused.
+    // Bound token, no extension area at all. Upstream parses the extension
+    // FIRST (`handshake.go:126-134`): `ErrNoProof` means "legacy client", so
+    // the LEGACY validator decides — and `--peer-auth-required` refuses it
+    // with `errPeerAuthRequired`, not with a proof-shaped reason.
     let frame = Frame::AuthV2 {
         peer_id: v2_peer_id(),
         token: BoundAuthToken::from_bytes(&token).unwrap(),
@@ -698,7 +701,144 @@ async fn v2_handshake_without_proof_extension_is_closed() {
     let err = expect_ws_error(&mut client).await;
     assert!(matches!(err, WsError::Eof), "silent close, got {err:?}");
     assert_eq!(server.stats().v2_auth_rejected, 1);
-    assert_eq!(server.stats().last_peer_auth_error, Some("no-proof"));
+    assert_eq!(
+        server.stats().last_peer_auth_error,
+        Some("peer-auth-required"),
+        "no proof ⇒ legacy validation, refused BY THE REQUIRED POLICY"
+    );
+    server.shutdown().await;
+}
+
+/// The same "no proof" frame on a relay that does NOT require peer-auth: the
+/// legacy validator runs on the BOUND token (algo=2 is not an HMAC token), so
+/// the handshake is still refused — with the LEGACY reason, which is a
+/// different branch from the required-policy one above.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_handshake_without_proof_on_a_non_required_relay_fails_the_legacy_validator() {
+    let mut verifier = v2_verifier(vec!["127.0.0.1"]);
+    verifier.required = false;
+    let server = RelayTestServer::start(TestServerConfig {
+        peer_auth: Some(verifier),
+        ..TestServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let key = netbird_core::peer_auth::PeerAuthKey::generate().expect("key");
+    let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
+    let mut client = connect_client(server.addr()).await;
+    send_frame(
+        &mut client,
+        Frame::AuthV2 {
+            peer_id: v2_peer_id(),
+            token: BoundAuthToken::from_bytes(&token).unwrap(),
+            ext: Vec::new(),
+        },
+    )
+    .await;
+    let err = expect_ws_error(&mut client).await;
+    assert!(matches!(err, WsError::Eof), "silent close, got {err:?}");
+    assert_eq!(server.stats().last_peer_auth_error, Some("legacy-token-invalid"));
+    server.shutdown().await;
+}
+
+/// Fidelity: upstream `VerifyProof` refuses a proof whose wire host is not
+/// ALREADY normalized (`proof.go:62-69`) — before the allow-list is even
+/// consulted. An EMPTY allow-list therefore cannot accept
+/// `RELAY.Example.COM.`.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_handshake_with_a_non_canonical_host_is_closed() {
+    let server = RelayTestServer::start(TestServerConfig {
+        peer_auth: Some(v2_verifier(vec![])),
+        ..TestServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let key = netbird_core::peer_auth::PeerAuthKey::generate().expect("key");
+    let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
+    let mut client = connect_client(server.addr()).await;
+    send_frame(&mut client, v2_auth_frame(&token, &key, V2_NOW, "RELAY.Example.COM.")).await;
+    let err = expect_ws_error(&mut client).await;
+    assert!(matches!(err, WsError::Eof), "silent close, got {err:?}");
+    assert_eq!(server.stats().last_peer_auth_error, Some("host-not-normalized"));
+    assert_eq!(server.stats().v2_auth_accepted, 0);
+    server.shutdown().await;
+}
+
+/// Fidelity: the allow-list entries are compared after the SAME normalization
+/// (upstream `containsHost`, `proof.go:119-129`), so a configured
+/// `Relay.Example.COM.` must accept the normalized wire host.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_handshake_normalizes_the_allow_list_entry_before_comparing() {
+    let server = RelayTestServer::start(TestServerConfig {
+        peer_auth: Some(v2_verifier(vec!["Relay.Example.COM."])),
+        ..TestServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let key = netbird_core::peer_auth::PeerAuthKey::generate().expect("key");
+    let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
+    let mut client = connect_client(server.addr()).await;
+    send_frame(&mut client, v2_auth_frame(&token, &key, V2_NOW, "relay.example.com")).await;
+    match expect_frame_v2(&mut client).await {
+        Frame::AuthResponseV2 { .. } => {}
+        other => panic!("the normalized allow-list entry must match, got {other:?}"),
+    }
+    assert_eq!(server.stats().v2_auth_accepted, 1);
+    assert_eq!(server.stats().v2_auth_rejected, 0);
+    server.shutdown().await;
+}
+
+/// Negative-case split (review §12 / item F③): "the verifier holds NO key at
+/// all" is upstream `ErrKeyConfig` (`token.go:126-129 keys.Validate()`), NOT
+/// the "this token's keyID is unknown" branch. A well-shaped token must reach
+/// that distinct reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_handshake_on_a_verifier_without_any_key_is_refused_as_key_config() {
+    let mut verifier = v2_verifier(vec!["127.0.0.1"]);
+    verifier.management_keys.clear();
+    let server = RelayTestServer::start(TestServerConfig {
+        peer_auth: Some(verifier),
+        ..TestServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let key = netbird_core::peer_auth::PeerAuthKey::generate().expect("key");
+    let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
+    let mut client = connect_client(server.addr()).await;
+    send_frame(&mut client, v2_auth_frame(&token, &key, V2_NOW, "127.0.0.1")).await;
+    let err = expect_ws_error(&mut client).await;
+    assert!(matches!(err, WsError::Eof), "silent close, got {err:?}");
+    assert_eq!(
+        server.stats().last_peer_auth_error,
+        Some("keys-not-configured"),
+        "an empty Management key set is ErrKeyConfig, not unknown-key-id"
+    );
+    server.shutdown().await;
+}
+
+/// Negative-case split: "the verifier is configured with a DIFFERENT key" is
+/// the `unknown-key-id` branch (`token.go:144-147`) — the two reasons must not
+/// mask each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_handshake_with_a_token_from_another_management_key_is_unknown_key_id() {
+    // The verifier trusts a DIFFERENT Management key than the token's signer.
+    let other = v2_management_pub(&[7u8; 32]);
+    let mut verifier = v2_verifier(vec!["127.0.0.1"]);
+    verifier.management_keys.clear();
+    verifier.management_keys.insert(peer_auth_key_id(&other), other);
+    let server = RelayTestServer::start(TestServerConfig {
+        peer_auth: Some(verifier),
+        ..TestServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let key = netbird_core::peer_auth::PeerAuthKey::generate().expect("key");
+    let token = issue_bound_token(&V2_MGMT_SEED, V2_EXPIRY, &V2_WG_PUB, &key.public_key());
+    let mut client = connect_client(server.addr()).await;
+    send_frame(&mut client, v2_auth_frame(&token, &key, V2_NOW, "127.0.0.1")).await;
+    let err = expect_ws_error(&mut client).await;
+    assert!(matches!(err, WsError::Eof), "silent close, got {err:?}");
+    assert_eq!(server.stats().last_peer_auth_error, Some("unknown-key-id"));
     server.shutdown().await;
 }
 
@@ -790,7 +930,8 @@ async fn v2_handshake_with_peer_id_mismatch_is_closed() {
         &token,
         V2_NOW,
         "127.0.0.1",
-    );
+    )
+    .expect("proof message fits");
     let ext = encode_proof_extension(&RelayProof {
         timestamp_secs: V2_NOW,
         signature: key.sign(&msg),
