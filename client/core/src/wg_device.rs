@@ -224,6 +224,7 @@ use base64::Engine as _;
 use crate::connector::{WgPeerApplier, WgPeerEntry};
 use crate::dns_runtime::{DnsHandle, DnsOutput};
 use crate::hilog::{emit, emit_evidence};
+use crate::ice_session::LatencySample;
 use crate::sys;
 use crate::tun::TunFd;
 use crate::wg::{Tunnel, OP_DONE, OP_ERROR, OP_NETWORK, OP_TUN_V4, OP_TUN_V6};
@@ -254,6 +255,42 @@ pub const DEFAULT_SESSION_MAX_MS: u64 = 540_000;
 /// knob itself is not carried into the core: the value is a compile-time
 /// constant and the timing rides the injected device clock (`now_ms`).
 pub const HA_RELAYED_SWITCH_DELAY_MS: u64 = 30_000;
+/// Absolute latency gain a candidate must show before it may replace an
+/// otherwise equivalent current peer — upstream `latencySwitchMinGain`
+/// (`client/internal/routemanager/client/client.go:32-36` @v0.84.0). An
+/// absolute margin alone would be meaningless on slow paths, hence
+/// [`HA_LATENCY_SWITCH_GAIN_PERCENT`] on top.
+pub const HA_LATENCY_SWITCH_MIN_GAIN_MS: f64 = 20.0;
+/// Relative latency gain (percent of the CURRENT latency) required in
+/// addition to [`HA_LATENCY_SWITCH_MIN_GAIN_MS`] — upstream
+/// `latencySwitchGainPercent` (`client.go:38-41` @v0.84.0). A relative
+/// margin alone would churn on fast paths, where a few milliseconds are a
+/// large fraction of the latency.
+pub const HA_LATENCY_SWITCH_GAIN_PERCENT: f64 = 20.0;
+/// How many standard deviations of the combined measurement noise a latency
+/// gain has to exceed — upstream `latencyNoiseSigmas`
+/// (`client.go:43-49` @v0.84.0). Smoothing narrows the scatter of a jittery
+/// path but does not remove it; requiring the gain to stand out from that
+/// scatter is what separates a peer that is really closer from one that only
+/// looks closer right now.
+pub const HA_LATENCY_NOISE_SIGMAS: f64 = 4.0;
+/// How long a latency-only winner has to stay significantly better before it
+/// replaces the current peer — upstream `latencySwitchMinDwell`
+/// (`client.go:51-54` @v0.84.0), 30 s. Every switch interrupts the traffic
+/// using the route, so a gain has to persist; categorical wins (connection
+/// status, metric, direct-over-relayed) ignore the dwell so failover is
+/// never delayed.
+///
+/// Deviation from upstream, deliberate: upstream measures the dwell as
+/// `time.Since(w.lastSwitch)` (`client.go:549-558`) — the age of the LAST
+/// latency-driven switch. This core measures the contender's own sustained
+/// window instead (see [`ManagedRouteEntry::latency_contender_since_ms`]),
+/// so a route can never move on a transient gain even long after the last
+/// switch, and the clock stays the injected device clock (selection never
+/// reads a wall clock). Upstream's `routeReevalInterval = 30 s`
+/// (`client.go:56-60`) has no separate timer here either: the pump's `tick`
+/// re-evaluates on every latency sample (~4 s) and on dwell expiry.
+pub const HA_LATENCY_SWITCH_MIN_DWELL_MS: u64 = 30_000;
 /// Per-pump drain cap (frames per `service_tun` / datagrams per
 /// `service_udp`), so one burst cannot starve the other half of the loop
 /// (same shape as the probe's FWD_TUN_DRAIN). Raised 8 → 64 together with the
@@ -1246,6 +1283,15 @@ struct WgPeer {
     /// N13-D2: the bearer the peer's outbound LAST left by (`true` = the
     /// carrier). Drives the takeover/restore switch counters in `dispatch`.
     on_carrier: bool,
+    /// ③a: smoothed latency of the peer's ICE-selected path (upstream
+    /// `peerState.Latency` / `LatencyNoise`, written by `UpdateLatency`,
+    /// `client/internal/peer/status.go:1137-1165` @v0.84.0). Fed by
+    /// [`WgDevice::update_peer_latency`] from the peer's
+    /// [`crate::ice_session::IceSession::latency_sample`] and read ONLY by
+    /// the HA comparator. `None` = no sample yet, which upstream ranks as
+    /// `unknownLatency` and this core treats as "the latency layer stays a
+    /// no-op" (`HaCandidate::better_than`).
+    latency: Option<LatencySample>,
     /// R1 (`analysis-20261025-upstream-compare` §4.4, pure observation): has a
     /// DIRECT ICE endpoint EVER landed for this peer since it was registered?
     /// Set (never cleared) by [`WgDevice::set_endpoint`]; it only selects the
@@ -1365,13 +1411,22 @@ struct ManagedRouteEntry {
     /// `Watcher.trackedDirect`)? A direct→relayed edge on the selected peer
     /// starts the grace clock.
     selected_was_direct: bool,
+    /// ③b latency dwell (upstream `Watcher.lastSwitch` +
+    /// `latencySwitchMinDwell`, `client.go:51-60`/`:549-558` @v0.84.0): the
+    /// candidate that currently wins ONLY on a significant latency gain, and
+    /// the instant its significance first held. The switch is applied once
+    /// the SAME candidate has stayed significantly better for
+    /// [`HA_LATENCY_SWITCH_MIN_DWELL_MS`]; a different contender, a loss of
+    /// significance or a categorical decision resets both to `None`.
+    latency_contender_key: Option<String>,
+    latency_contender_since_ms: Option<u64>,
 }
 
 /// One HA candidate as the layered comparator sees it — upstream
 /// `routeCandidate` (`client/internal/routemanager/client/client.go:124-217`
 /// @v0.84.0). Layers, in order: `connected` → `metric` → direct over relayed
-/// → latency (step ③ hook, a documented no-op here) → public key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// → latency → public key.
+#[derive(Debug, Clone, PartialEq)]
 struct HaCandidate {
     /// Peer public key (base64) — the stable final tie-break.
     key: String,
@@ -1381,6 +1436,10 @@ struct HaCandidate {
     connected: bool,
     /// Currently carried by relay (upstream `relayed`).
     relayed: bool,
+    /// Smoothed latency of the peer's ICE-selected path (upstream
+    /// `routeCandidate.latency`/`.noise`, from `peerState.Latency`); `None`
+    /// = not measured yet, and then the latency layer cannot decide.
+    latency: Option<LatencySample>,
 }
 
 impl HaCandidate {
@@ -1422,21 +1481,72 @@ impl HaCandidate {
     /// Upstream `betterThan` (`client.go:211-217`) plus the stable final
     /// layer.
     ///
-    /// **Step ③ latency hook**: upstream breaks a categorical tie here with
-    /// `c.latency < o.latency`. This core does not measure path latency yet
-    /// (`connector.rs:4813`/`:11117`: "No latency and no state-change
-    /// timestamp: neither is retained"), so the latency layer is a documented
-    /// no-op and a full tie falls through to the smaller public key (stable
-    /// and independent of candidate arrival order). The later step replaces
-    /// the `Equal` arm with the latency comparison.
+    /// **Step ③ latency layer**: upstream breaks a categorical tie with
+    /// `c.latency < o.latency` (`client.go:211-217`). A flat comparison is
+    /// not good enough on a jittery path, so this core requires the gain to
+    /// be SIGNIFICANT ([`latency_significantly_better`], the upstream
+    /// 20 ms / 20 % / 4 σ margin, `client.go:682-700`): only then does the
+    /// candidate win on latency. Otherwise the comparison falls through to
+    /// the smaller public key — stable, deterministic and independent of
+    /// candidate arrival order. Two sides WITHOUT samples are equivalent on
+    /// this layer, exactly like the pre-③ no-op.
+    ///
+    /// The key-order fallback is what a FRESH assignment (no current peer)
+    /// uses for a full tie. When a peer already carries the net,
+    /// [`WgDevice::rebuild_route_overlay`] keeps it unless a candidate wins
+    /// categorically or on a significant latency gain (upstream
+    /// `shouldSwitchRoute`): a merely equivalent peer — e.g. the old carrier
+    /// reconnecting after a handover — must not drag the net back.
     fn better_than(&self, other: &Self) -> bool {
         match self.tier_compare(other) {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Less => false,
-            // step ③: compare the smoothed path latency here
-            std::cmp::Ordering::Equal => self.key < other.key,
+            std::cmp::Ordering::Equal => match (self.latency, other.latency) {
+                (Some(candidate), Some(current))
+                    if latency_significantly_better(&candidate, &current) =>
+                {
+                    true
+                }
+                _ => self.key < other.key,
+            },
         }
     }
+}
+
+/// ③a pure significance predicate — upstream `switchMargin`
+/// (`client/internal/routemanager/client/client.go:682-700` @v0.84.0):
+/// `candidate` is significantly better when the gain over `current` is at
+/// least [`HA_LATENCY_SWITCH_MIN_GAIN_MS`], at least
+/// [`HA_LATENCY_SWITCH_GAIN_PERCENT`] of the current latency, and at least
+/// [`HA_LATENCY_NOISE_SIGMAS`] standard deviations of the COMBINED noise of
+/// the two paths (independent paths ⇒ their noise adds in quadrature).
+///
+/// A missing or malformed reading never moves a route: both latency values
+/// must be positive and finite.
+fn latency_significantly_better(candidate: &LatencySample, current: &LatencySample) -> bool {
+    if !(candidate.latency_ms > 0.0)
+        || !(current.latency_ms > 0.0)
+        || !candidate.latency_ms.is_finite()
+        || !current.latency_ms.is_finite()
+        || !candidate.noise.is_finite()
+        || !current.noise.is_finite()
+    {
+        return false;
+    }
+
+    let gain_ms = current.latency_ms - candidate.latency_ms;
+    let mut margin_ms = HA_LATENCY_SWITCH_MIN_GAIN_MS;
+    let relative_ms = current.latency_ms * HA_LATENCY_SWITCH_GAIN_PERCENT / 100.0;
+    if relative_ms > margin_ms {
+        margin_ms = relative_ms;
+    }
+    let noise_ms =
+        HA_LATENCY_NOISE_SIGMAS * candidate.noise.hypot(current.noise);
+    if noise_ms > margin_ms {
+        margin_ms = noise_ms;
+    }
+
+    gain_ms >= margin_ms
 }
 
 /// Multi-peer WireGuard device: one protected UDP socket (dup copy) + one
@@ -1851,6 +1961,7 @@ impl WgDevice {
                         last_outbound_ms: None,
                         carrier: None,
                         on_carrier: false,
+                        latency: None,
                         // R1: a fresh peer has never had a direct endpoint.
                         ever_direct: false,
                         // N13-D4: transfer counters start at zero with the
@@ -1909,6 +2020,8 @@ impl WgDevice {
                         relayed_since_ms: None,
                         relayed_never_direct: false,
                         selected_was_direct: false,
+                        latency_contender_key: None,
+                        latency_contender_since_ms: None,
                     });
                     grouped.last_mut().expect("just pushed")
                 }
@@ -1935,6 +2048,10 @@ impl WgDevice {
                 entry.relayed_since_ms = prev.relayed_since_ms;
                 entry.relayed_never_direct = prev.relayed_never_direct;
                 entry.selected_was_direct = prev.selected_was_direct;
+                // the latency dwell follows the contender, not the route-set
+                // refresh: a map re-sync mid-window must not restart it
+                entry.latency_contender_key = prev.latency_contender_key.clone();
+                entry.latency_contender_since_ms = prev.latency_contender_since_ms;
             }
         }
         self.managed_routes = grouped;
@@ -1982,11 +2099,15 @@ impl WgDevice {
     /// 2. `connected` — a peer with a LIVE session wins over one without;
     /// 3. route metric — smaller wins;
     /// 4. direct over relayed — see [`WgPeer::ha_relayed`];
-    /// 5. latency — **step ③ hook, a documented no-op today**, see
-    ///    [`HaCandidate::better_than`];
-    /// 6. the smaller public key (stable, deterministic; upstream holds the
-    ///    current peer on a full tie, the device picks the key order so the
-    ///    management arrival order never decides).
+    /// 5. latency — a SIGNIFICANT gain over the current peer wins
+    ///    ([`latency_significantly_better`]: 20 ms / 20 % / 4 σ, upstream
+    ///    `switchMargin`), and then only after
+    ///    [`HA_LATENCY_SWITCH_MIN_DWELL_MS`] of the same contender keeping
+    ///    that gain (upstream `latencySwitchMinDwell`);
+    /// 6. the smaller public key (stable, deterministic; it decides a FRESH
+    ///    assignment on a full tie. Upstream holds the current peer on a
+    ///    full tie and so does this core — a returning equivalent peer must
+    ///    never drag the net back).
     ///
     /// A candidate that wins ONLY by being direct over the current relayed
     /// peer is held for [`HA_RELAYED_SWITCH_DELAY_MS`] (upstream
@@ -1994,6 +2115,14 @@ impl WgDevice {
     /// or from the first direct contender when the peer was never direct.
     /// Every other categorical win applies immediately: connection status and
     /// metric ignore the grace, so failover is never delayed.
+    ///
+    /// A candidate that wins ONLY on latency is held for
+    /// [`HA_LATENCY_SWITCH_MIN_DWELL_MS`]: the same peer has to stay
+    /// significantly better across the whole window
+    /// (`latency_contender_key`/`latency_contender_since_ms`). A peer that
+    /// returns after a handover competes on the same terms — with an
+    /// equivalent (or merely slightly better) latency it never wins, so
+    /// session jitter cannot ping-pong the net.
     ///
     /// Recomputed on every route-set change (`set_managed_routes`), peer-set
     /// change (`set_peers`), session-state change (establish / expire),
@@ -2019,6 +2148,7 @@ impl WgDevice {
                             metric: *metric,
                             connected: peer.ha_connected(),
                             relayed: peer.ha_relayed(),
+                            latency: peer.latency,
                         })
                     })
                     .collect()
@@ -2030,6 +2160,12 @@ impl WgDevice {
             .map(|entry| {
                 let key = entry.selected.as_deref()?;
                 let peer = self.peers.iter().find(|p| p.key_b64 == key)?;
+                if peer.session_established && peer.expired {
+                    // the carrier just failed: it must not be able to keep the
+                    // net by outranking the remaining candidates (same skip
+                    // rule as pass 0) — the net fails over to the HA partner
+                    return None;
+                }
                 let metric = entry
                     .candidates
                     .iter()
@@ -2040,6 +2176,7 @@ impl WgDevice {
                     metric,
                     connected: peer.ha_connected(),
                     relayed: peer.ha_relayed(),
+                    latency: peer.latency,
                 })
             })
             .collect();
@@ -2068,7 +2205,7 @@ impl WgDevice {
                 }
             }
             // upstream betterThan: connected → metric → direct>relayed →
-            // latency (step ③, no-op) → key. Arrival order never decides.
+            // significant latency → key. Arrival order never decides.
             let best = candidates[i]
                 .iter()
                 .fold(None::<&HaCandidate>, |best, candidate| match best {
@@ -2088,11 +2225,24 @@ impl WgDevice {
                     entry.relayed_since_ms = None;
                 }
             }
-            // upstream relayedSwitchDue (client.go:609-655): a win that is
-            // ONLY direct-over-relayed waits out the grace.
+            // upstream shouldSwitchRoute (client.go:511-563): a win that is
+            // ONLY direct-over-relayed waits out the grace; a categorical win
+            // (status/metric) applies at once; a win ONLY on latency needs the
+            // CONTENDER to keep its significant gain for
+            // HA_LATENCY_SWITCH_MIN_DWELL_MS; anything less keeps the carrier
+            // (upstream holds the current peer on a full tie — the public
+            // key fold only decides a FRESH assignment).
             let mut pick = best.map(|candidate| candidate.key.clone());
             if let (Some(cur), Some(b)) = (&current, best) {
-                if cur.key != b.key && b.wins_only_on_relay(cur) {
+                if cur.key == b.key {
+                    // no candidate outranks the carrier
+                    entry.latency_contender_key = None;
+                    entry.latency_contender_since_ms = None;
+                    pick = Some(cur.key.clone());
+                } else if b.wins_only_on_relay(cur) {
+                    // upstream relayedSwitchDue (client.go:609-655)
+                    entry.latency_contender_key = None;
+                    entry.latency_contender_since_ms = None;
                     let since = match entry.relayed_since_ms {
                         Some(since) => since,
                         None => {
@@ -2108,7 +2258,66 @@ impl WgDevice {
                         // alive; moving the route resets them (env.go:24-27)
                         pick = Some(cur.key.clone());
                     }
+                } else {
+                    match b.tier_compare(cur) {
+                        // connected / metric / direct-over-relayed: immediate,
+                        // never delayed by the latency dwell
+                        std::cmp::Ordering::Greater => {
+                            entry.latency_contender_key = None;
+                            entry.latency_contender_since_ms = None;
+                        }
+                        // a categorical tie can only be broken on latency, and
+                        // only on a SIGNIFICANT gain (upstream switchMargin)
+                        std::cmp::Ordering::Equal => {
+                            let significant = match (b.latency, cur.latency) {
+                                (Some(candidate), Some(current)) => {
+                                    latency_significantly_better(&candidate, &current)
+                                }
+                                _ => false,
+                            };
+                            if !significant {
+                                // no gain worth interrupting the flows for:
+                                // keep the current carrier (also the jitter
+                                // case — the old peer returning equivalent)
+                                entry.latency_contender_key = None;
+                                entry.latency_contender_since_ms = None;
+                                pick = Some(cur.key.clone());
+                            } else {
+                                let same_contender =
+                                    entry.latency_contender_key.as_deref() == Some(b.key.as_str());
+                                match (same_contender, entry.latency_contender_since_ms) {
+                                    (true, Some(since))
+                                        if now_ms.saturating_sub(since)
+                                            >= HA_LATENCY_SWITCH_MIN_DWELL_MS =>
+                                    {
+                                        // the same contender kept the gain for
+                                        // the whole dwell: the switch is due
+                                        entry.latency_contender_key = None;
+                                        entry.latency_contender_since_ms = None;
+                                    }
+                                    (true, Some(_)) => {
+                                        // inside the window: keep the carrier
+                                        pick = Some(cur.key.clone());
+                                    }
+                                    // a NEW contender (or a window that was
+                                    // reset): its own clock starts now
+                                    _ => {
+                                        entry.latency_contender_key = Some(b.key.clone());
+                                        entry.latency_contender_since_ms = Some(now_ms);
+                                        pick = Some(cur.key.clone());
+                                    }
+                                }
+                            }
+                        }
+                        // cannot happen for the fold winner; never move on it
+                        std::cmp::Ordering::Less => pick = Some(cur.key.clone()),
+                    }
                 }
+            } else {
+                // fresh assignment (no current peer) or no candidate at all:
+                // no latency window to carry
+                entry.latency_contender_key = None;
+                entry.latency_contender_since_ms = None;
             }
             // apply + log the transition (one line per change)
             if entry.selected != pick {
@@ -2170,6 +2379,23 @@ impl WgDevice {
         })
     }
 
+    /// ③b: is a latency-only contender's dwell window due on this tick? The
+    /// counterpart of upstream's periodic re-evaluation
+    /// (`routeReevalInterval = latencySwitchMinDwell`, `client.go:56-60`) and
+    /// of its `relayedHold` timer: latency samples arrive every ~4 s, but a
+    /// window that runs out between two samples must still be applied on the
+    /// injected clock, not on the next unrelated event.
+    fn latency_switch_due(&self, now_ms: u64) -> bool {
+        self.managed_routes.iter().any(|entry| {
+            let (Some(_key), Some(since)) =
+                (&entry.latency_contender_key, entry.latency_contender_since_ms)
+            else {
+                return false;
+            };
+            now_ms.saturating_sub(since) >= HA_LATENCY_SWITCH_MIN_DWELL_MS
+        })
+    }
+
     /// Drop the whole peer set (connector stop semantics); sockets/tunnels
     /// owned by the device stay until the device is dropped. The managed
     /// route overlay goes with it (stop semantics — a later map re-applies).
@@ -2205,6 +2431,11 @@ impl WgDevice {
         // `direct->carrier` edge is a real fallback, not the startup transient.
         self.peers[idx].ever_direct = true;
         if changed {
+            // a new path invalidates the old reading: the latency was measured
+            // over the previous connection (upstream `State.clearLatency` on
+            // every connection-status change, `status.go:123-128`/`:464`
+            // @v0.84.0). The next session's keepalive answer re-measures it.
+            self.peers[idx].latency = None;
             // new path → new campaign (fresh ephemeral; an existing session
             // keeps carrying traffic while the rekey runs — WG semantics)
             self.initiate_handshake(idx, now_ms);
@@ -2215,6 +2446,28 @@ impl WgDevice {
             self.rebuild_route_overlay(now_ms, "endpoint-updated");
         }
         Ok(())
+    }
+
+    /// ③a — store one smoothed latency reading for `pub_key_b64` (upstream
+    /// `Status.UpdateLatency`, `client/internal/peer/status.go:1137-1165`
+    /// @v0.84.0). The reading comes from the peer's ICE session
+    /// ([`crate::ice_session::IceSession::latency_sample`]) and is consumed
+    /// ONLY by the HA comparator.
+    ///
+    /// The overlay is not rebuilt here: this call carries no device clock (the
+    /// pump owns it), so it marks the overlay dirty and the next `tick(now_ms)`
+    /// re-derives the selection — the same discipline as `recycle_endpoint`
+    /// and carrier attach/detach. An unchanged reading leaves the overlay
+    /// clean, so the pump can hand the same sample in on every pass.
+    pub fn update_peer_latency(&mut self, pub_key_b64: &str, sample: LatencySample) {
+        let Some(peer) = self.peers.iter_mut().find(|p| p.key_b64 == pub_key_b64) else {
+            // the ICE session outlived its peer registration by a tick
+            return;
+        };
+        if peer.latency != Some(sample) {
+            peer.latency = Some(sample);
+            self.overlay_dirty = true;
+        }
     }
 
     /// N11 — attach the peer's egress socket: a DUP of the ICE-selected
@@ -2284,6 +2537,10 @@ impl WgDevice {
         p.egress_local = None;
         p.first_init_ms = None;
         p.last_init_ms = None;
+        // the reading described the path that is gone (upstream
+        // `State.clearLatency` on every connection-status change,
+        // `status.go:123-128`/`:699` @v0.84.0)
+        p.latency = None;
         if had_path {
             emit("N11_WG|endpoint-recycled");
             // the peer's HA tier may have flipped direct→relayed (the carrier
@@ -2822,16 +3079,18 @@ impl WgDevice {
     /// keepalives, plus one boringtun `update_timers` per peer (rekey/cookie
     /// housekeeping on boringtun's own real clock). Returns datagrams sent.
     pub fn tick(&mut self, now_ms: u64) -> usize {
-        // HA overlay: bearer changes (endpoint recycle / carrier attach-detach)
-        // are mark-only, and a relayed-switch grace runs out on the device
-        // clock. Both re-evaluate here — the counterpart of upstream's
-        // `relayedHold` timer and periodic re-evaluation
-        // (`routemanager/client/client.go:657-676`). No wall-clock read:
-        // `now_ms` is the injected device clock.
+        // HA overlay: bearer changes (endpoint recycle / carrier attach-detach
+        // / a latency sample) are mark-only, and a relayed-switch grace or a
+        // latency dwell runs out on the device clock. All re-evaluate here —
+        // the counterpart of upstream's `relayedHold` timer and periodic
+        // re-evaluation (`routemanager/client/client.go:657-676`). No
+        // wall-clock read: `now_ms` is the injected device clock.
         if self.overlay_dirty {
             self.rebuild_route_overlay(now_ms, "path-updated");
         } else if self.relayed_switch_due(now_ms) {
             self.rebuild_route_overlay(now_ms, "relayed-switch");
+        } else if self.latency_switch_due(now_ms) {
+            self.rebuild_route_overlay(now_ms, "latency-switch");
         }
         // N2 P2 (E3): the session-period per-fd send report, on the same
         // rhythm as the N2_TUN_DEST block below (armed-only, so an unarmed
@@ -3719,6 +3978,13 @@ impl WgPeerApplier for WgDeviceApplier {    fn apply_peers(&self, peers: &[WgPee
         self.device.lock_poison().reset_peer_paths()
     }
 
+    /// ③a: store the peer's smoothed ICE-path latency on the live device; the
+    /// overlay re-runs on the next `tick(now_ms)` (see
+    /// [`WgDevice::update_peer_latency`]).
+    fn update_peer_latency(&self, pub_key_b64: &str, sample: LatencySample) {
+        self.device.lock_poison().update_peer_latency(pub_key_b64, sample)
+    }
+
     /// N13-D2: inject the peer's relay carrier into the live device.
     fn attach_carrier(
         &self,
@@ -4564,6 +4830,16 @@ impl WgPeerApplier for WgDeviceFeed {
         match g.device.as_mut() {
             Some(d) => d.reset_peer_paths(),
             None => buffered,
+        }
+    }
+
+    /// ③a: a sample is live state, not a buffered feed — before device
+    /// adoption there is no ICE session and nothing to rank, so it is dropped
+    /// and the next keepalive answer (~4 s) re-delivers it after adoption.
+    fn update_peer_latency(&self, pub_key_b64: &str, sample: LatencySample) {
+        let g = self.inner.lock_poison();
+        if let Some(d) = g.device.as_ref() {
+            d.update_peer_latency(pub_key_b64, sample);
         }
     }
 
@@ -5958,6 +6234,353 @@ mod route_overlay_tests {
                 d.managed_route_selections(),
                 vec![(LAN_NET, Some(key_a.clone()))],
                 "a better-metric direct candidate is not delayed by the relay grace"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ③a latency feed: push one smoothed sample through the production seam
+    /// the ICE orchestrator uses ([`WgPeerApplier::update_peer_latency`]); the
+    /// overlay is re-derived on the next injected-clock `tick`.
+    fn mark_latency(slot: &WgDeviceFeed, key: &str, latency_ms: f64, noise_ms: f64) {
+        crate::connector::WgPeerApplier::update_peer_latency(
+            slot,
+            key,
+            crate::ice_session::LatencySample { latency_ms, noise: noise_ms },
+        );
+    }
+
+    /// ③a baseline: with NO sample on either side the latency layer stays a
+    /// no-op — the stable public-key order still decides, and repeated
+    /// re-evaluations (a tick far beyond any dwell) never move the net.
+    #[test]
+    fn ha_latency_key_order_decides_without_samples() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        assert!(key_a < key_b, "fixture: A sorts first");
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "unmeasured: key order decides");
+        slot.with_device(|d| {
+            d.tick(1_000 + 60_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "no samples: no dwell, no switch — key order is the whole tie-break"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ③b dwell: a candidate that wins ONLY on a significant latency gain
+    /// (10 ms vs 100 ms) does not take the net at once — it has to stay
+    /// significantly better for [`HA_LATENCY_SWITCH_MIN_DWELL_MS`] (upstream
+    /// `latencySwitchMinDwell`, 30 s).
+    #[test]
+    fn ha_latency_switch_waits_for_the_dwell_window() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 100.0, 0.0);
+        slot.with_device(|d| d.tick(1_000)).expect("device");
+        // B is 90 ms faster — significant — but the dwell has not elapsed
+        mark_latency(&slot, &key_b, 10.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(2_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "a latency-only win must wait out the dwell"
+            );
+        })
+        .expect("device");
+        // a fresh sample arrives INSIDE the window (production: every ~4 s)
+        // and re-triggers the overlay: the same contender still may not switch
+        // early — the window is the contender's, not a single sample's
+        mark_latency(&slot, &key_b, 11.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(15_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "a mid-window sample refresh must not shorten the dwell"
+            );
+            d.tick(2_000 + HA_LATENCY_SWITCH_MIN_DWELL_MS - 1);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "one millisecond inside the window: still held"
+            );
+            d.tick(2_000 + HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "the same candidate kept winning for the whole dwell: switch"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ③b a DIFFERENT candidate taking over the latency win restarts the
+    /// clock: B's window does not carry over to C.
+    #[test]
+    fn ha_latency_contender_change_restarts_the_dwell() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        let key_c = key32(0x40);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str(), key_c.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        mark_live(&slot, &key_c, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(
+                &[lan_route(&key_a, 10), lan_route(&key_b, 10), lan_route(&key_c, 10)],
+                1_000,
+            )
+            .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 100.0, 0.0);
+        mark_latency(&slot, &key_b, 10.0, 0.0);
+        slot.with_device(|d| d.tick(2_000)).expect("device");
+        // 10 s in: B loses the significant win to C — the contender changes
+        mark_latency(&slot, &key_b, 95.0, 0.0);
+        mark_latency(&slot, &key_c, 5.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(12_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "the new contender starts its own window"
+            );
+            // 30 s after B's first win (but only 20 s into C's window): held
+            d.tick(32_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "B's clock must not carry over to C"
+            );
+            // 30 s of C winning: now the switch is due
+            d.tick(12_000 + HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_c.clone()))],
+                "C's own dwell elapsed"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ④ marginal gain: 98 ms vs 100 ms is below every upstream margin term
+    /// (`latencySwitchMinGain` 20 ms, 20 % of the current, 4 σ of the noise),
+    /// so it never moves the net — no matter how many dwells pass.
+    #[test]
+    fn ha_latency_marginal_gain_never_switches() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 100.0, 0.0);
+        mark_latency(&slot, &key_b, 98.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(2_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "2 ms is not a significant gain"
+            );
+            d.tick(2_000 + 2 * HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "no dwell can turn a marginal gain into a switch"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ⑤ the significance has to HOLD through the window: a gain that drops
+    /// below the margin mid-way restarts the clock, and the candidate needs a
+    /// full new dwell after becoming significant again.
+    #[test]
+    fn ha_latency_gain_must_stay_significant_through_the_dwell() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 100.0, 0.0);
+        mark_latency(&slot, &key_b, 10.0, 0.0);
+        slot.with_device(|d| d.tick(2_000)).expect("device");
+        // 15 s in the gain evaporates (95 vs 100 is marginal): clock restarts
+        mark_latency(&slot, &key_b, 95.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(17_000);
+            d.tick(2_000 + 2 * HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "a gain that stopped being significant never switches"
+            );
+        })
+        .expect("device");
+        // significant again at 65 s: a FULL new window is required
+        mark_latency(&slot, &key_b, 10.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(65_000);
+            d.tick(65_000 + HA_LATENCY_SWITCH_MIN_DWELL_MS - 1);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "the old window must not count for the renewed gain"
+            );
+            d.tick(65_000 + HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "sustained again for the full dwell: switch"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ⑥ session jitter must not switch back: the carrier drops, the net
+    /// fails over to the HA partner, and when the old peer reconnects with an
+    /// equivalent (or marginally better) latency it does NOT win the net back
+    /// — no significant gain, so the current peer is kept.
+    #[test]
+    fn ha_session_jitter_does_not_switch_back_on_equal_latency() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 50.0, 0.0);
+        mark_latency(&slot, &key_b, 52.0, 0.0);
+        slot.with_device(|d| d.tick(1_500)).expect("device");
+        // A's session jitters away: the net fails over at once (connected tier)
+        slot.with_device(|d| {
+            let a = d.peers.iter().position(|p| p.key_b64 == key_a).expect("peer a");
+            d.peers[a].session_established = false;
+            d.rebuild_route_overlay(2_000, "session-changed");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "a disconnected current peer must fail over immediately"
+            );
+        })
+        .expect("device");
+        // A reconnects with a marginally better latency (2 ms): no switch back
+        slot.with_device(|d| {
+            let a = d.peers.iter().position(|p| p.key_b64 == key_a).expect("peer a");
+            d.peers[a].session_established = true;
+            d.peers[a].session_established_ms = 3_000;
+            d.rebuild_route_overlay(3_000, "session-established");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "an equivalent latency must not drag the net back to the old peer"
+            );
+            d.tick(3_000 + 3 * HA_LATENCY_SWITCH_MIN_DWELL_MS);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "and it stays put — the jitter pair does not ping-pong"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ⑦ a categorical win is never delayed: a candidate that is significantly
+    /// faster AND has the better metric switches immediately, inside any dwell.
+    #[test]
+    fn ha_latency_plus_metric_switches_immediately() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+            d.tick(2_000);
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A carries the net");
+        mark_latency(&slot, &key_a, 100.0, 0.0);
+        mark_latency(&slot, &key_b, 10.0, 0.0);
+        slot.with_device(|d| {
+            d.tick(3_000); // latency-only win: dwell starts, A stays
+            assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key_a.clone()))]);
+            // B's route entry also gets the better metric: categorical ⇒ now
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 5)], 4_000)
+                .expect("managed routes");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "a metric win must not wait for the latency dwell"
             );
         })
         .expect("device");

@@ -118,6 +118,7 @@ use std::sync::{Arc, Mutex};
 use netbird_core::config;
 use netbird_core::connector::{ShellNetworkConfig, WgPeerApplier, WgPeerEntry};
 use netbird_core::ice::{Candidate, InterfaceAddr, ProtectedUdpFdSource, StaticInterfaces};
+use netbird_core::ice_session::LatencySample;
 use netbird_core::peer_conn::{
     ice_ready_for_default_route, parse_ufrag_pwd, InlineGatherExec, PeerIceDeps,
     PeerIceOrchestrator, PeerIceState, PeerSignalKind, SignalExchange,
@@ -221,6 +222,9 @@ impl netbird_core::backoff::Rng for FixedHalfRng {
 struct RecordingWg {
     endpoints: Mutex<Vec<(String, [u8; 4], u16)>>,
     egress: Mutex<Vec<String>>,
+    /// ③a: latency samples the orchestrator handed over (peer, sample) — the
+    /// ICE session's smoothed RTT reaching the HA data-plane seam.
+    latency: Mutex<Vec<(String, LatencySample)>>,
     /// The "WG outer socket" this seam offers the shared mux (`None` = the
     /// pre-stage-3 seam with no socket of its own).
     sock: Mutex<Option<i32>>,
@@ -257,6 +261,10 @@ impl RecordingWg {
         self.sink_calls.lock().expect("sink").clone()
     }
 
+    fn latency_samples(&self) -> Vec<(String, LatencySample)> {
+        self.latency.lock().expect("latency").clone()
+    }
+
     fn shared_reader(&self) -> bool {
         *self.shared_reader.lock().expect("reader flag")
     }
@@ -285,6 +293,13 @@ impl WgPeerApplier for RecordingWg {
     fn attach_egress_socket(&self, pub_key_b64: &str, _raw_fd: i32) -> Result<(), String> {
         self.egress.lock().expect("egress").push(pub_key_b64.to_string());
         Ok(())
+    }
+
+    /// ③a: the smoothed latency of the peer's selected ICE path (upstream
+    /// `Status.UpdateLatency`). Recorded, never applied — HA selection itself
+    /// is pinned by the `wg_device` tests.
+    fn update_peer_latency(&self, pub_key_b64: &str, sample: LatencySample) {
+        self.latency.lock().expect("latency").push((pub_key_b64.to_string(), sample));
     }
 
     /// STAGE 3: the fd the shared mux is built over — the device's own socket.
@@ -589,6 +604,25 @@ fn dual_peer_signal_exchange_reaches_connected_and_lands_wg_endpoints() {
     // the handshake, which must leave via the selected path.
     assert_eq!(*a.wg.egress.lock().expect("egress"), vec![KEY_B.to_string()]);
     assert_eq!(*b.wg.egress.lock().expect("egress"), vec![KEY_A.to_string()]);
+
+    // ③a: the selected path's keepalive answer (4 s cadence) feeds the latency
+    // sampler, and the orchestrator hands the sample to the data-plane seam —
+    // the HA comparator's input. Pump past one keepalive interval on the
+    // injected clock; upstream reads the same statistic every
+    // `latencySampleInterval` (`worker_ice.go:22-25`).
+    let keepalive_deadline = now + 10_000;
+    let sampled = pump_until(&bus, &mut a, &mut b, &mut now, keepalive_deadline, |a, _| {
+        !a.wg.latency_samples().is_empty()
+    });
+    assert!(sampled, "a keepalive answer on the selected path must produce a sample");
+    let mut samples = a.wg.latency_samples();
+    let (sampled_peer, sample) = samples.remove(0);
+    assert_eq!(sampled_peer, KEY_B, "the sample belongs to the selected peer");
+    assert!(
+        sample.latency_ms > 0.0 && sample.noise > 0.0,
+        "a loopback RTT is positive and carries seeded noise: {sample:?}"
+    );
+    assert!(sample.latency_ms < 1_000.0, "a loopback RTT is small: {sample:?}");
 
     // Role decision: the offerer is controlling, the answerer controlled.
     assert_eq!(sa.controlling, Some(true), "A offered → controlling");
@@ -1660,4 +1694,3 @@ fn many_peers_ride_the_wg_socket_and_non_stun_goes_straight_to_the_wg_seam() {
     // ONLY non-STUN route the mux has (`dispatch` hands it straight over).
     assert!(mux.sink_armed(), "the mux carries the WG sink");
 }
-

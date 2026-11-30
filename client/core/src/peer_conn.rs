@@ -2914,6 +2914,16 @@ impl PeerIceOrchestrator {
                         }
                     }
                 }
+                // ③a：选中路径的平滑延迟 → HA 选路数据面。一跳：会话侧算完
+                // EWMA（`IceSession::latency_sample`，上游 `worker_ice.go`
+                // `sampleLatency`），seam 只存样本并标脏，泵的 `tick(now_ms)`
+                // 再重算叠加层——与 `apply_endpoint` 同一注入时钟纪律。
+                // 上游对应 `Status.UpdateLatency`（`status.go:1137-1165`）；
+                // `None`（还没有 keepalive 应答）什么都不送。
+                let sample = peer.session.as_ref().and_then(|session| session.latency_sample());
+                if let Some(sample) = sample {
+                    self.wg.update_peer_latency(&peer.key, sample);
+                }
             }
             self.drain_events(idx, now_ms);
             // 周期性健康摘要（§5 item 5）：每个有已 start 会话的 peer 每
