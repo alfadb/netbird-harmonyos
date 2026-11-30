@@ -67,6 +67,12 @@ tower-service = "0.3"
 futures-core = "0.3"
 smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-tcp-reno"] }
 hickory-proto = { version = "=0.25.2", default-features = false, features = ["std", "text-parsing"] }
+# L1 peer-auth: Ed25519 identity key (upstream `shared/peerauth`, PR #8493;
+# `Ed25519KeyPair` sign / `SystemRandom` generate). ring 0.17.14 is ALREADY in
+# Cargo.lock (transitive via rustls, whose OHOS aarch64 cross build ships with
+# the HAP); this only promotes it to a direct dependency — no new package, no
+# version change (Cargo.lock: netbird_core gains one `ring` line).
+ring = "0.17"
 
 [profile.release]
 panic = "abort"

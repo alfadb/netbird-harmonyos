@@ -252,6 +252,10 @@ pub mod route_audit;
 pub mod route_selector;
 pub mod napi;
 pub mod net;
+// L1 peer-auth: Ed25519 身份密钥（生成 / PKCS#8 加载 / 签名）与 proof 签名
+// 消息的逐字节组装（上游 shared/peerauth/proof.go:132-146）。登录上报、
+// Signal metadata、Relay v2 信封与开关是 L2-L5，不在此模块。
+pub mod peer_auth;
 // N5c: per-peer ICE orchestration — signal OFFER/ANSWER/候选 exchange,
 // selected pair → WG endpoint landing, per-peer states (injected clock).
 pub mod peer_conn;

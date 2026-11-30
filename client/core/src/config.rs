@@ -22,7 +22,9 @@
 //!   "allowed_ips":    ["10.0.0.0/24", "0.0.0.0/0"] (required, may be empty),
 //!   "dns_servers":    ["1.1.1.1"] (optional, IPv4 literals),
 //!   "mtu":            1280 (optional, 576..=1500, default 1280),
-//!   "listen_port":    51820 | null (optional, 0 = ephemeral)
+//!   "listen_port":    51820 | null (optional, 0 = ephemeral),
+//!   "peer_auth_key":  "-----BEGIN PRIVATE KEY-----\n... (optional,
+//!                      PKCS#8 Ed25519 PEM, L1 peer-auth identity key)"
 //! }
 //! ```
 //!
@@ -87,6 +89,11 @@ pub struct ClientConfig {
     pub mtu: u16,
     /// None = do not bind a fixed port; Some(0) = ephemeral.
     pub listen_port: Option<u16>,
+    /// L1 peer-auth 身份私钥（可选）：PKCS#8 Ed25519 PEM **原文**（与
+    /// `private_key` 同一 JSON 文档，由 ArkTS 持久化）。`None` = 未配置。
+    /// 解析期就用 [`crate::peer_auth::PeerAuthKey::from_pkcs8`] 校验形状；
+    /// 是否真的启用对端认证是 L5 的开关，本字段不决定任何行为。
+    pub peer_auth_key: Option<String>,
 }
 
 /// Default tunnel MTU when the document omits `mtu`: the OFFICIAL client's
@@ -187,6 +194,7 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
     let mut dns_servers: Option<Vec<[u8; 4]>> = None;
     let mut mtu: Option<u16> = None;
     let mut listen_port: Option<Option<u16>> = None;
+    let mut peer_auth_key: Option<String> = None;
 
     for (key, val) in entries {
         macro_rules! dup {
@@ -280,6 +288,21 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
                     }
                 }
             }
+            "peer_auth_key" => {
+                if peer_auth_key.is_some() {
+                    dup!("peer_auth_key")
+                }
+                let s = field_str(val, "peer_auth_key")?;
+                // L1：只在解析期校验「能解析成 Ed25519 PKCS#8」；密钥原文原样
+                // 保留（壳层回写用），开关与上报/消费属于 L5。
+                crate::peer_auth::PeerAuthKey::from_pkcs8(s.as_bytes()).map_err(|e| {
+                    ConfigError::Field {
+                        field: "peer_auth_key",
+                        reason: format!("not a PKCS#8 Ed25519 private key: {e}"),
+                    }
+                })?;
+                peer_auth_key = Some(s.to_string());
+            }
             other => {
                 return Err(ConfigError::Field {
                     field: "(root)",
@@ -302,6 +325,7 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
         dns_servers: dns_servers.unwrap_or_default(),
         mtu: mtu.unwrap_or(DEFAULT_MTU),
         listen_port: listen_port.unwrap_or(None),
+        peer_auth_key,
     })
 }
 
@@ -1042,6 +1066,39 @@ mod tests {
         );
         let err = ClientConfig::from_json(&doc).unwrap_err();
         assert!(err.to_string().contains("'endpoint'"), "{err}");
+    }
+
+    // L1: peer-auth 身份密钥的配置携带：缺失 = 未配置；给了就校验形状
+    #[test]
+    fn peer_auth_key_is_optional_and_shape_checked() {
+        let cfg = ClientConfig::from_json(&valid_doc()).expect("valid doc");
+        assert!(cfg.peer_auth_key.is_none(), "缺失 peer_auth_key = 未配置");
+
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = key.to_pkcs8_pem();
+        let doc = format!(
+            "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+              \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+              \"peer_auth_key\":\"{}\"}}",
+            key_text(1),
+            key_text(2),
+            crate::util::json_escape(&pem)
+        );
+        let cfg = ClientConfig::from_json(&doc).expect("doc with peer_auth_key");
+        assert_eq!(cfg.peer_auth_key.as_deref(), Some(pem.as_str()));
+
+        // 坏 PEM（非 Ed25519）在解析期拒绝，不静默接受
+        let bad_pem = "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n";
+        let bad = format!(
+            "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+              \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+              \"peer_auth_key\":\"{}\"}}",
+            key_text(1),
+            key_text(2),
+            crate::util::json_escape(bad_pem)
+        );
+        let err = ClientConfig::from_json(&bad).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
     }
 
     #[test]
