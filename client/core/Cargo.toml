@@ -82,9 +82,10 @@ tonic-prost-build = "0.14"
 prost = "0.14"
 prost-types = "0.14"
 rcgen = "0.14.10"
-# `test-util` (feature-only, no new crate/lock entry) gives the relay
-# write-deadline unit test tokio's PAUSED clock: a 10s socket write that must
-# time out is driven with zero real waiting.
+# `test-util` (feature-only, no new crate/lock entry) gives the paused-clock
+# unit tests tokio's PAUSED clock: the relay write-deadline test (a 10s socket
+# write that must time out) and the DNS group-deadline tests (5s staggered
+# race) are both driven with zero real waiting.
 tokio = { version = "1", features = ["macros", "test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
