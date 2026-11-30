@@ -47,6 +47,15 @@
 //       `ok:false` + error token is preserved (not null), and only a missing
 //       export, a native throw or a malformed document answers a STABLE null.
 //
+// Plus the S4 certificate-posture increment (same byte-identical fixture):
+//   (8) buildConnectorConfigJson `cert_store_dir` (the DeviceConfigFile
+//       optional field the shell injects as <filesDir>/netbird-cert-store):
+//       ABSENT or EMPTY -> no key at all, output BYTE-IDENTICAL to the frozen
+//       document; SET -> appended LAST as a plain absolute-path JSON string,
+//       every other key's order untouched (with and without route_selection);
+//       parseDeviceConfig passes the path through verbatim — the shell names
+//       the directory only, it never creates or reads it.
+//
 // Run: node client/entry/selfcheck/run-relay-flag.mts
 // Exit 0 = all assertions pass; exit 1 = fixture unreadable or any failure.
 
@@ -501,6 +510,45 @@ try {
   }
   setSelectionSet(undefined);
   setAck(undefined);
+
+  // -------------------------------------------------------------------------
+  // (8) S4 certificate posture: `cert_store_dir` — the optional device field
+  // the shell injects as <filesDir>/netbird-cert-store. Like route_selection
+  // it is appended LAST and only for a NON-EMPTY value: absent/empty keeps
+  // the frozen document byte-for-byte, set appends one plain path string.
+  // -------------------------------------------------------------------------
+  const CERT_DIR: string = '/data/storage/el2/base/haps/entry/files/netbird-cert-store';
+  const CERT_TAIL: string = `,"cert_store_dir":"${CERT_DIR}"}`;
+
+  const noCert: string = mod.buildConnectorConfigJson(device({}) as never, false);
+  check('cert_store_dir absent: bytes frozen, no key written',
+    noCert === DEFAULT_BYTES && noCert.indexOf('cert_store_dir') < 0, noCert);
+  check('cert_store_dir explicit undefined: byte-identical to the frozen document',
+    mod.buildConnectorConfigJson(device({ cert_store_dir: undefined }) as never, false) ===
+      DEFAULT_BYTES);
+  check('cert_store_dir EMPTY string: treated as unset, byte-identical',
+    mod.buildConnectorConfigJson(device({ cert_store_dir: '' }) as never, false) ===
+      DEFAULT_BYTES);
+
+  const withCert: string = mod.buildConnectorConfigJson(
+    device({ cert_store_dir: CERT_DIR }) as never, false);
+  check('cert_store_dir set: appended LAST, exact bytes, no other key moved',
+    withCert === DEFAULT_BYTES.slice(0, -1) + CERT_TAIL, withCert);
+  check('cert_store_dir set: a plain JSON path string (never a string-encoded document)',
+    withCert.indexOf('"cert_store_dir":"/') > withCert.indexOf('"relay_enabled"') &&
+      withCert.indexOf('\\"') < 0 &&
+      (JSON.parse(withCert) as Record<string, unknown>)['cert_store_dir'] === CERT_DIR,
+    withCert);
+
+  const certWithSel: string = mod.buildConnectorConfigJson(
+    device({ cert_store_dir: CERT_DIR }) as never, false, oneNet as never);
+  check('cert_store_dir + route_selection: selection keeps its slot, cert dir LAST',
+    certWithSel === WITH_ONE_BYTES.slice(0, -1) + CERT_TAIL, certWithSel);
+
+  const parsedCert = mod.parseDeviceConfig(
+    JSON.stringify(device({ cert_store_dir: CERT_DIR }))) as Record<string, unknown>;
+  check('parseDeviceConfig: cert_store_dir passes through verbatim (path only, no I/O)',
+    parsedCert['cert_store_dir'] === CERT_DIR, JSON.stringify(parsedCert));
 } catch (error) {
   failedCount++;
   console.log(`FAIL harness — ${(error as Error).message}`);

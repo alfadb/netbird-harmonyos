@@ -4048,7 +4048,12 @@ struct Index {
         ca_pem: caPem,
         relay_enabled: this.deviceRelayEnabled(),
         netbird_version: this.peerVersionName(),
-        os_version: this.peerOsVersion()
+        os_version: this.peerOsVersion(),
+        // S4 certificate posture: the app-private directory the enterprise
+        // delivers the posture PEM chain + PKCS#8 key to (shared filesDir, so
+        // the VPE start leg names the SAME directory). The shell never creates
+        // it; a missing/empty directory is the core's "no candidate" case.
+        cert_store_dir: `${getContext(this).filesDir}/netbird-cert-store`
       };
       const connectorConfig: string = buildConnectorConfigJson(device, false, null);
       this.accountLoginCommitting = true;
@@ -4260,7 +4265,10 @@ struct Index {
       ca_pem: caPem,
       relay_enabled: this.deviceRelayEnabled(),
       netbird_version: this.peerVersionName(),
-      os_version: this.peerOsVersion()
+      os_version: this.peerOsVersion(),
+      // S4 certificate posture: the SAME app-private directory the extension's
+      // start leg names (filesDir is shared by both processes).
+      cert_store_dir: `${getContext(this).filesDir}/netbird-cert-store`
     };
     return buildConnectorConfigJson(device, false, null);
   }

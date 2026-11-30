@@ -2916,6 +2916,14 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // 'unknown'), injected into the SAME config document the page builds.
     device.netbird_version = appVersionName();
     device.os_version = osVersionName();
+    // S4 certificate posture: hand the core the app-private cert store
+    // directory the enterprise delivers the posture PEM chain + PKCS#8 key to
+    // (the page's login config names the SAME filesDir path — the UIAbility
+    // and this extension share filesDir). The shell ONLY names it: it neither
+    // creates nor reads that directory, and a missing/empty one is the core's
+    // own "no certificate candidate" case (never a start failure). The frozen
+    // start document keeps the value across the in-process connector restart.
+    device.cert_store_dir = `${filesDir}/netbird-cert-store`;
     // 0.0.59: the ONE config + credential document pair this start hands the
     // core. Kept verbatim on the instance: the in-process connector restart
     // (restartConnectorForDataPlane) must re-run THIS start — the per-server
