@@ -28,6 +28,18 @@
 //!   subscribe / graceful close) and clock deadlines (35s keepalive, token
 //!   expiry, `OpenConn` 30s timeouts).
 //!
+//! ## Protocol v2 (peer-auth L4) — credential form is connection state
+//!
+//! A [`RelayCredential::Legacy`] HMAC token advertises protocol v1 and sends
+//! the pre-v2 `Auth` frame byte for byte. A [`RelayCredential::Bound`]
+//! Management token advertises v2 and sends the length-prefixed envelope with
+//! a proof signed on EVERY dial over `(service=Relay, token, ts, dialed
+//! host)`; it never dials v1 (spec §3.5, upstream `client.go:487-513`). The
+//! server's AuthResponse version must not exceed the advertised one, and the
+//! version it selects stamps every later frame of the session. A credential
+//! refresh only replaces the stored value — the live session is NOT
+//! reconnected (the protocol has no in-band re-auth).
+//!
 //! ## Fail-closed decisions (each is deliberate and documented)
 //!
 //! - **URL**: only `rel://`→ws and `rels://`→wss, path pinned `/relay`.
@@ -42,7 +54,7 @@
 //! - **Token**: expiry is judged against the injected clock. An expired (or
 //!   malformed) token NEVER reaches the wire: the worker holds in
 //!   `Reconnecting` with class `TokenExpired` and dials nothing until
-//!   [`RelayClient::update_token`] supplies a fresh one (wakes instantly via
+//!   [`RelayClient::update_credential`] supplies a fresh one (wakes instantly via
 //!   a watch channel, otherwise re-checks on a bounded 60s cadence). While
 //!   Ready, an expiring token CLOSES the session (fail-closed). This is
 //!   STRICTER than upstream — NetBird keeps established sessions (the server
@@ -159,9 +171,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::hilog::emit;
+use crate::peer_auth::{build_proof_message, PeerAuthKey, SERVICE_RELAY};
 use crate::relay::{
-    AuthToken, Frame, PeerId, RelayError, MAX_MESSAGE_SIZE, MSG_AUTH, MSG_AUTH_RESPONSE,
-    HEADER_LEN, PEER_ID_SIZE,
+    encode_proof_extension, AuthToken, BoundAuthToken, Frame, PeerId, ProtocolVersion, RelayError,
+    RelayProof, HEADER_LEN, MAX_MESSAGE_SIZE, MSG_AUTH, MSG_AUTH_RESPONSE, PEER_ID_SIZE,
 };
 use crate::ws::{client_handshake, random_sec_websocket_key, WsClient, WsError, WsMessage};
 
@@ -819,6 +832,25 @@ pub fn token_validity(token: &AuthToken, unix_now: u64) -> TokenValidity {
     }
 }
 
+/// Token validity of EITHER credential form: the legacy ASCII payload parse
+/// or the bound token's `expiry u64be` (`token.go:25-29`). The gate itself is
+/// form-independent — an expired credential never reaches the wire.
+pub fn credential_validity(credential: &RelayCredential, unix_now: u64) -> TokenValidity {
+    match credential.expiry_unix() {
+        None => TokenValidity::Malformed,
+        Some(expires_at) => {
+            if unix_now >= expires_at {
+                TokenValidity::Expired { expired_for: Duration::from_secs(unix_now - expires_at) }
+            } else {
+                TokenValidity::Valid {
+                    expires_at_unix: expires_at,
+                    remaining: Duration::from_secs(expires_at - unix_now),
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // stream / dial / TLS seams
 // ---------------------------------------------------------------------------
@@ -1353,7 +1385,10 @@ struct SessionSlot {
 struct Shared {
     cfg: RelayClientConfig,
     stats: Mutex<RelayStats>,
-    token: Mutex<Option<AuthToken>>,
+    /// The current credential form. A refresh REPLACES it in place; a live
+    /// session is not reconnected (the protocol has no in-band re-auth), and
+    /// the next dial reads whatever is current.
+    credential: Mutex<Option<RelayCredential>>,
     token_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<bool>,
     network_tx: watch::Sender<u64>,
@@ -1441,6 +1476,70 @@ impl Shared {
     }
 }
 
+/// The credential a relay client presents, in exactly ONE form (upstream
+/// `auth/hmac/store.go:17-60`: one store holds either the legacy HMAC token
+/// or the Management bound token, never both).
+///
+/// The form decides the ADVERTISED protocol version and the handshake shape:
+/// a client holding a bound token advertises v2 and never dials v1
+/// (spec §3.5; upstream `client.go:487-513`).
+#[derive(Clone)]
+pub enum RelayCredential {
+    /// Legacy HMAC relay token (`[algo=1][sig 32B][ASCII expiry]`) → v1 Auth.
+    Legacy(AuthToken),
+    /// Management-issued bound token + our Ed25519 peer-auth key + the
+    /// canonical relay host the credential was built for → v2 Auth envelope
+    /// with a proof signed fresh on EVERY dial.
+    ///
+    /// The proof signs the host ACTUALLY dialed (`proof.go:42-56`), so a
+    /// multi-URL relay list produces one proof per host; the stored host is
+    /// the connector-observed one (config identity / diagnostics).
+    Bound(BoundAuthToken, PeerAuthKey, String),
+}
+
+impl RelayCredential {
+    /// Version this credential advertises on the wire: legacy ⇒ 1, bound ⇒ 2
+    /// (`client.go:489-513` returns exactly this as the advertised version).
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        match self {
+            RelayCredential::Legacy(_) => ProtocolVersion::V1,
+            RelayCredential::Bound(..) => ProtocolVersion::V2,
+        }
+    }
+
+    /// Expiry second for the fail-closed "never dial an expired credential"
+    /// gate. `None` = malformed legacy payload (fail-closed like expired).
+    pub fn expiry_unix(&self) -> Option<u64> {
+        match self {
+            RelayCredential::Legacy(token) => token_expiry_unix(token),
+            // The bound token carries `expiry u64be` (token.go:25-29); the
+            // client reads it without verifying the signature.
+            RelayCredential::Bound(token, _, _) => Some(token.expiry_unix()),
+        }
+    }
+
+    /// True when this credential must be presented in a v2 envelope. The
+    /// session path uses it to refuse a v1 dial outright.
+    pub fn is_bound(&self) -> bool {
+        matches!(self, RelayCredential::Bound(..))
+    }
+}
+
+/// Sensitive discipline: shape only — never token or key bytes.
+impl fmt::Debug for RelayCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RelayCredential::Legacy(_) => f.write_str("RelayCredential::Legacy(<redacted>)"),
+            RelayCredential::Bound(_, _, host) => f
+                .debug_struct("RelayCredential::Bound")
+                .field("token", &"<redacted>")
+                .field("key", &"<redacted>")
+                .field("host", host)
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for [`RelayClient::start`]. Defaults: [`SystemClock`] +
 /// [`ProtectedRelayDialer`] without a broker (fail closed until injected), no
 /// TLS connector — so `rels://` fails closed until one is injected.
@@ -1448,7 +1547,10 @@ pub struct RelayClientConfig {
     pub urls: Vec<RelayUrl>,
     /// Local peer id, derived from OUR WireGuard public key (§3.2).
     pub peer_id: PeerId,
-    pub token: AuthToken,
+    /// The ONE credential form this client presents (legacy v1 token or the
+    /// bound v2 token + proof key). Replaced on token refresh WITHOUT
+    /// reconnecting (`RelayClient::update_credential`).
+    pub credential: RelayCredential,
     pub clock: Arc<dyn RelayClock>,
     pub dialer: Arc<dyn RelayDialer>,
     pub tls: Option<Arc<dyn RelayTlsConnector>>,
@@ -1457,11 +1559,23 @@ pub struct RelayClientConfig {
 impl RelayClientConfig {
     /// Build from the management-synced `RelayServers` shape: `urls` as
     /// delivered, the local WG public key (base64 string form) and the
-    /// assembled token.
+    /// assembled LEGACY token (protocol v1). Bound-token clients use
+    /// [`RelayClientConfig::new_with_credential`].
     pub fn new(
         urls: &[String],
         wg_pubkey_b64: &str,
         token: AuthToken,
+    ) -> Result<Self, RelayClientError> {
+        Self::new_with_credential(urls, wg_pubkey_b64, RelayCredential::Legacy(token))
+    }
+
+    /// [`RelayClientConfig::new`] with an explicit credential form: a
+    /// [`RelayCredential::Bound`] client advertises protocol v2 and signs a
+    /// proof per dial; a [`RelayCredential::Legacy`] client stays v1.
+    pub fn new_with_credential(
+        urls: &[String],
+        wg_pubkey_b64: &str,
+        credential: RelayCredential,
     ) -> Result<Self, RelayClientError> {
         let mut parsed = Vec::with_capacity(urls.len());
         for url in urls {
@@ -1470,7 +1584,7 @@ impl RelayClientConfig {
         Ok(RelayClientConfig {
             urls: parsed,
             peer_id: PeerId::from_wg_pubkey_string(wg_pubkey_b64),
-            token,
+            credential,
             clock: Arc::new(SystemClock),
             dialer: Arc::new(ProtectedRelayDialer::default()),
             tls: None,
@@ -1500,7 +1614,7 @@ impl fmt::Debug for RelayClientConfig {
         f.debug_struct("RelayClientConfig")
             .field("urls", &self.urls.iter().map(|u| u.config_string()).collect::<Vec<_>>())
             .field("peer_id", &self.peer_id)
-            .field("token", &"<redacted>")
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -1525,7 +1639,7 @@ impl RelayClient {
         let (stop_tx, _stop_rx) = watch::channel(false);
         let (network_tx, _network_rx) = watch::channel(0u64);
         let shared = Arc::new(Shared {
-            token: Mutex::new(Some(cfg.token.clone())),
+            credential: Mutex::new(Some(cfg.credential.clone())),
             token_epoch_tx,
             stop_tx,
             network_tx,
@@ -1585,16 +1699,25 @@ impl RelayClient {
     /// expired-token hold instantly. Per spec §6.1 a fresh token does NOT
     /// force a reconnect of a live session.
     pub fn update_token(&self, token: AuthToken) {
-        *self.shared.token.lock().expect("relay token lock") = Some(token);
+        self.update_credential(RelayCredential::Legacy(token));
+    }
+
+    /// Accept a freshly-synced credential of EITHER form (protocol v2 entry
+    /// point). Wakes the fail-closed expired-token hold instantly; per spec
+    /// §6.1 a fresh token does NOT force a reconnect of a live session.
+    pub fn update_credential(&self, credential: RelayCredential) {
+        *self.shared.credential.lock().expect("relay token lock") = Some(credential);
         let _ = self.shared.token_epoch_tx.send(1); // any change wakes holders
     }
 
     /// Judgement of the current token against the injected clock.
     pub fn token_validity(&self) -> TokenValidity {
-        let guard = self.shared.token.lock().expect("relay token lock");
+        let guard = self.shared.credential.lock().expect("relay token lock");
         match guard.as_ref() {
             None => TokenValidity::Missing,
-            Some(t) => token_validity(t, self.shared.clock().unix_now()),
+            Some(credential) => {
+                credential_validity(credential, self.shared.clock().unix_now())
+            }
         }
     }
 
@@ -1859,9 +1982,9 @@ async fn worker_main(shared: Arc<Shared>, inbound_tx: mpsc::Sender<(PeerId, Vec<
         }
         // ---- token gate: fail-closed BEFORE any wire byte ----
         'gate: loop {
-            let current = shared.token.lock().expect("relay token lock").clone();
+            let current = shared.credential.lock().expect("relay token lock").clone();
             let verdict =
-                current.as_ref().map(|t| token_validity(t, shared.clock().unix_now()));
+                current.as_ref().map(|c| credential_validity(c, shared.clock().unix_now()));
             match verdict {
                 Some(TokenValidity::Valid { .. }) => break 'gate,
                 _ => {
@@ -2110,6 +2233,65 @@ struct SessionCtx {
     inbound_tx: mpsc::Sender<(PeerId, Vec<u8>)>,
 }
 
+/// Canonical proof hostname from the host of the URL being dialed: trim,
+/// lower-case, drop one trailing dot (`proof.go:86-96` order; the port and
+/// IPv6 brackets are already gone by [`RelayUrl::host`]).
+///
+/// Upstream additionally takes an address's canonical `netip` form and an IDN's
+/// punycode A-label; this crate has no punycode implementation (spec §8 U4),
+/// so an ASCII hostname or a literal IP is signed exactly as dialed. Both
+/// sides of the proof sign the same normalized host, so a deviation can only
+/// affect an IDN deployment, never the byte layout.
+pub(crate) fn normalize_proof_host(host: &str) -> Option<String> {
+    let lowered = host.trim().to_ascii_lowercase();
+    let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Build the ONE Auth frame of a dial (§3.5; upstream `client.go:487-513`).
+///
+/// - Legacy credential ⇒ v1 `Auth` with the assembled HMAC token.
+/// - Bound credential ⇒ v2 `AuthV2`: the bound token is length-prefixed and
+///   the extension area carries a proof signed NOW over
+///   `(SERVICE_RELAY = 1, token, ts, canonical host)` — the same message the
+///   Signal path signs, with `service = 1` separating the two so one cannot
+///   be replayed as the other (`proof.go:17-20`).
+///
+/// The proof is re-signed on EVERY dial (upstream `client.go:503`); a cached
+/// proof would carry a stale timestamp. The host signed is the host dialed,
+/// not the config's first URL: a multi-relay advertisement yields one proof
+/// per relay host.
+fn build_auth_frame(
+    peer_id: &PeerId,
+    credential: &RelayCredential,
+    url: &RelayUrl,
+    now_unix: u64,
+) -> Result<Frame, RelayError> {
+    match credential {
+        RelayCredential::Legacy(token) => {
+            Ok(Frame::Auth { peer_id: peer_id.clone(), token: token.clone() })
+        }
+        RelayCredential::Bound(token, key, _) => {
+            let host =
+                normalize_proof_host(url.host()).ok_or(RelayError::BadExtension("host-empty"))?;
+            // `build_proof_message` carries the host length in ONE byte
+            // (upstream `NormalizeHostname` rejects >255 before signing).
+            if host.len() > u8::MAX as usize {
+                return Err(RelayError::BadExtension("host-too-long"));
+            }
+            let msg = build_proof_message(SERVICE_RELAY, token.as_bytes(), now_unix, &host);
+            let signature = key.sign(&msg);
+            let ext =
+                encode_proof_extension(&RelayProof { timestamp_secs: now_unix, signature, host })?;
+            Ok(Frame::AuthV2 { peer_id: peer_id.clone(), token: token.clone(), ext })
+        }
+    }
+}
+
 /// Owns the reader task for the lifetime of one session.
 ///
 /// The reader is the ONLY task touching the socket after the handshake, so a
@@ -2180,13 +2362,13 @@ async fn run_session(
     // ---- Authenticating (§3) ----
     let auth_anchor = clock.now();
     shared.set_state(RelayState::Authenticating);
-    let token = match shared.token.lock().expect("relay token lock").clone() {
-        Some(t) => t,
+    let credential = match shared.credential.lock().expect("relay token lock").clone() {
+        Some(c) => c,
         None => return (RelayErrorClass::TokenExpired, false),
     };
-    let expires_at_unix = match token_validity(&token, clock.unix_now()) {
+    let expires_at_unix = match credential_validity(&credential, clock.unix_now()) {
         TokenValidity::Valid { expires_at_unix, .. } => expires_at_unix,
-        // Re-checked here so a token that expired between the worker gate
+        // Re-checked here so a credential that expired between the worker gate
         // and this point still never touches the wire.
         _ => {
             shared.observe_error(RelayErrorClass::TokenExpired);
@@ -2194,10 +2376,30 @@ async fn run_session(
             return (RelayErrorClass::TokenExpired, false);
         }
     };
-    let ws = {
+    // Spec §3.5: the advertised version is a property of the CREDENTIAL FORM.
+    // A bound token advertises 2 and its Auth is the v2 envelope; it can
+    // never be presented in a v1 frame.
+    let advertised = credential.protocol_version();
+    // §3.6: a failed handshake is a SILENT close. On the peer-auth path that
+    // silence is unhelpful, so name the mechanism in the log (no token or
+    // signature bytes — the class alone is the diagnostic).
+    let auth_rejected = || {
+        if credential.is_bound() {
+            emit(
+                "relay: peer-auth rejected — server closed on the v2 bound-token handshake \
+                 (token signature, proof, hostname or peerID binding); check the relay's \
+                 --peer-auth-public-keys / --peer-auth-hostnames",
+            );
+        }
+        RelayErrorClass::AuthRejected
+    };
+    let (ws, selected) = {
         let mut ws = ws;
-        let auth = Frame::Auth { peer_id, token };
-        let bytes = match auth.encode() {
+        let auth = match build_auth_frame(&peer_id, &credential, &url, clock.unix_now()) {
+            Ok(frame) => frame,
+            Err(_) => return (RelayErrorClass::Codec, false),
+        };
+        let bytes = match auth.encode_with_version(advertised) {
             Ok(bytes) => bytes,
             Err(_) => return (RelayErrorClass::Codec, false),
         };
@@ -2220,7 +2422,7 @@ async fn run_session(
                 // the server says no); other transports errors keep their
                 // own classes.
                 let class = match &e {
-                    WsError::Eof => RelayErrorClass::AuthRejected,
+                    WsError::Eof => auth_rejected(),
                     other => ws_error_class(other),
                 };
                 return (class, false);
@@ -2232,8 +2434,24 @@ async fn run_session(
             // only read cancellation in this module). A WS ping arriving in
             // that exact window would poison the session — fail-closed
             // redial, by construction.
-            WsMessage::Binary(bytes) => match Frame::decode(&bytes) {
-                Ok(Frame::AuthResponse { instance_url }) => {
+            WsMessage::Binary(bytes) => {
+                // Verify the server selected no version above the one we
+                // advertised, then let the response's OWN version pick the
+                // layout (`ValidateSelectedVersion`, message.go:251-262).
+                let (frame, selected) = match Frame::decode_auth_response(&bytes, advertised) {
+                    Ok(pair) => pair,
+                    Err(RelayError::UnexpectedType(_)) | Err(RelayError::BadVersion(_)) => {
+                        return (RelayErrorClass::AuthProtocol, false);
+                    }
+                    Err(_) => return (RelayErrorClass::Codec, false),
+                };
+                let instance_url = match frame {
+                    Frame::AuthResponse { instance_url }
+                    | Frame::AuthResponseV2 { instance_url, .. } => instance_url,
+                    // Unreachable: decode_auth_response type-checks the frame.
+                    _ => return (RelayErrorClass::AuthProtocol, false),
+                };
+                {
                     // 0.0.34 (peer-status lag REPORT §5 F1): `relay.current_url`
                     // is rendered (详情页中继地址) — a REAL change of the
                     // effective session URL is an edge. The flag is set inside
@@ -2252,12 +2470,10 @@ async fn run_session(
                     if url_changed {
                         crate::status_events::edge("relay-url");
                     }
-                    ws
+                    (ws, selected)
                 }
-                Ok(_) => return (RelayErrorClass::AuthProtocol, false),
-                Err(_) => return (RelayErrorClass::Codec, false),
-            },
-            WsMessage::Closed(_) => return (RelayErrorClass::AuthRejected, false),
+            }
+            WsMessage::Closed(_) => return (auth_rejected(), false),
             WsMessage::Text(_) | WsMessage::Pong(_) => {
                 return (RelayErrorClass::AuthProtocol, false)
             }
@@ -2278,7 +2494,8 @@ async fn run_session(
     // session (and through it every caller) only sends I/O requests.
     // `reader` OWNS the join handle: dropping it aborts the reader, so the
     // reader can never outlive this session (see [`ReaderTask`]).
-    let reader = ReaderTask(tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone())));
+    let reader =
+        ReaderTask(tokio::spawn(reader_loop(ws, msg_tx, io_rx, shared.clone(), selected)));
     let mut last_inbound = anchor;
     // Token expiry mapped onto the monotonic domain for the wake trigger,
     // anchored to the same instant (the authoritative check re-reads the
@@ -2497,6 +2714,7 @@ async fn reader_loop(
     msg_tx: mpsc::Sender<SessionMsg>,
     mut io_rx: mpsc::Receiver<IoReq>,
     shared: Arc<Shared>,
+    version: ProtocolVersion,
 ) {
     // Test-only drop-guard probe: the write-deadline test asserts this reader
     // TASK disappeared, not merely that the reported state moved.
@@ -2506,7 +2724,8 @@ async fn reader_loop(
         tokio::select! {
             msg = ws.read_message() => {
                 let out = match msg {
-                    Ok(WsMessage::Binary(bytes)) => match Frame::decode(&bytes) {
+                    Ok(WsMessage::Binary(bytes)) => match Frame::decode_with_version(&bytes, version)
+                    {
                         Ok(frame) => SessionMsg::Frame(frame),
                         Err(RelayError::UnknownType(_)) => SessionMsg::UnknownFrame,
                         // §2.6: one relay frame per binary WS message;
@@ -2527,7 +2746,7 @@ async fn reader_loop(
                 None => break, // session over: stop owning the socket
                 Some(IoReq::Write(frame)) => {
                     if matches!(
-                        write_owned(&mut ws, &shared, frame).await,
+                        write_owned(&mut ws, &shared, frame, version).await,
                         WriteOutcome::TimedOut
                     ) {
                         // Upstream #8675: a write that cannot complete in 10s
@@ -2548,7 +2767,7 @@ async fn reader_loop(
                     // deadlock against its ack await if the msg queue were
                     // full.
                     if matches!(
-                        write_owned(&mut ws, &shared, frame).await,
+                        write_owned(&mut ws, &shared, frame, version).await,
                         WriteOutcome::TimedOut
                     ) {
                         shared.bump(|s| s.write_timeouts += 1);
@@ -2599,13 +2818,18 @@ impl Drop for ReaderProbe {
 /// socket never pins the reader forever. A timed-out write leaves the frame
 /// partially on the wire and the WS state undefined — the caller ends the
 /// session instead of reusing the socket.
-async fn write_owned(ws: &mut WsClient<BoxStream>, shared: &Shared, frame: Frame) -> WriteOutcome {
+async fn write_owned(
+    ws: &mut WsClient<BoxStream>,
+    shared: &Shared,
+    frame: Frame,
+    version: ProtocolVersion,
+) -> WriteOutcome {
     let frame_type = frame.msg_type();
     let payload_len = match &frame {
         Frame::Transport { payload, .. } => payload.len() as u64,
         _ => 0,
     };
-    let bytes = match frame.encode() {
+    let bytes = match frame.encode_with_version(version) {
         Ok(bytes) => bytes,
         Err(_) => {
             shared.bump(|s| s.outbound_dropped += 1);
@@ -2670,7 +2894,9 @@ fn classify_inbound(frame: Frame) -> InboundAction {
         Frame::PeersWentOffline { peer_ids } => InboundAction::PeersWentOffline { peer_ids },
         Frame::Close => InboundAction::EndSession,
         Frame::Auth { .. }
+        | Frame::AuthV2 { .. }
         | Frame::AuthResponse { .. }
+        | Frame::AuthResponseV2 { .. }
         | Frame::SubscribePeerState { .. }
         | Frame::UnsubscribePeerState { .. } => InboundAction::Ignore,
     }
@@ -3377,7 +3603,7 @@ mod tests {
         let shared = Arc::new(Shared {
             cfg,
             stats: Mutex::new(RelayStats { state, ..RelayStats::default() }),
-            token: Mutex::new(None),
+            credential: Mutex::new(None),
             token_epoch_tx: epoch_tx,
             network_tx,
             stop_tx,
@@ -4087,7 +4313,7 @@ mod tests {
             shared: Arc::new(Shared {
                 cfg,
                 stats: Mutex::new(RelayStats::default()),
-                token: Mutex::new(Some(token)),
+                credential: Mutex::new(Some(RelayCredential::Legacy(token))),
                 token_epoch_tx: epoch_tx,
                 network_tx,
                 stop_tx,
@@ -4131,4 +4357,146 @@ mod tests {
         }
     }
     impl<T> Pipe for T {}
+
+    // ---- L4b: credential form → advertised version → proof per dial ------
+
+    /// Fabricated 141-byte bound token binding `wg_pub` and `auth_pub`
+    /// (algo 2, keyID 42, expiry 1_780_000_000). NOT signed — the codec never
+    /// verifies it; the e2e tests mint a real Management-signed one.
+    fn unit_bound_token(wg_pub: &[u8; 32], auth_pub: &[u8; 32]) -> BoundAuthToken {
+        let mut bytes = vec![0u8; 141];
+        bytes[0] = crate::peer_auth::ALGO_ED25519;
+        bytes[1..65].copy_from_slice(&[0x5A; 64]);
+        bytes[65..69].copy_from_slice(&42u32.to_be_bytes());
+        bytes[69..77].copy_from_slice(&1_780_000_000u64.to_be_bytes());
+        bytes[77..109].copy_from_slice(wg_pub);
+        bytes[109..141].copy_from_slice(auth_pub);
+        BoundAuthToken::from_bytes(&bytes).expect("fabricated bound token")
+    }
+
+    #[test]
+    fn credential_form_decides_the_advertised_version() {
+        let key = PeerAuthKey::generate().expect("key");
+        let legacy = RelayCredential::Legacy(unit_token(1_770_003_600));
+        let bound =
+            RelayCredential::Bound(unit_bound_token(&[7u8; 32], &key.public_key()), key, "r".into());
+        assert_eq!(legacy.protocol_version(), ProtocolVersion::V1);
+        assert_eq!(bound.protocol_version(), ProtocolVersion::V2);
+        assert!(!legacy.is_bound());
+        assert!(bound.is_bound());
+
+        // Bound expiry comes from the payload u64be, legacy from the ASCII
+        // payload: both feed the SAME fail-closed gate.
+        assert_eq!(bound.expiry_unix(), Some(1_780_000_000));
+        assert_eq!(legacy.expiry_unix(), Some(1_770_003_600));
+        assert!(matches!(
+            credential_validity(&bound, 1_780_000_000),
+            TokenValidity::Expired { .. }
+        ));
+        assert!(matches!(
+            credential_validity(&bound, 1_779_999_999),
+            TokenValidity::Valid { .. }
+        ));
+    }
+
+    #[test]
+    fn proof_host_is_lower_cased_and_stripped_of_the_trailing_dot() {
+        assert_eq!(normalize_proof_host("Relay.Example.COM."), Some("relay.example.com".into()));
+        assert_eq!(normalize_proof_host("  relay.example.com  "), Some("relay.example.com".into()));
+        assert_eq!(normalize_proof_host("127.0.0.1"), Some("127.0.0.1".into()));
+        // IPv6 literals keep their colons (brackets/port are gone upstream of
+        // this helper: RelayUrl::host strips them).
+        assert_eq!(normalize_proof_host("::1"), Some("::1".into()));
+        assert_eq!(normalize_proof_host(" . "), None);
+        assert_eq!(normalize_proof_host(""), None);
+    }
+
+    #[test]
+    fn bound_credential_builds_the_v2_envelope_with_a_fresh_verifiable_proof() {
+        use crate::peer_auth::build_proof_message;
+        use crate::relay::decode_proof_extension;
+        use ring::signature::{UnparsedPublicKey, ED25519};
+
+        let key = PeerAuthKey::generate().expect("key");
+        let auth_pub = key.public_key();
+        let wg_pub = [7u8; 32];
+        let token = unit_bound_token(&wg_pub, &auth_pub);
+        let credential =
+            RelayCredential::Bound(token.clone(), key, "first.example".to_string());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+
+        // Dialed host in UPPER CASE with a trailing dot and a non-default
+        // port: the proof must carry the canonical host only.
+        let url = RelayUrl::parse("rels://Relay.Example.COM.:28443").expect("url");
+        let frame = build_auth_frame(&peer_id, &credential, &url, 1_770_000_000).expect("frame");
+        assert_eq!(frame.version(), ProtocolVersion::V2, "bound ⇒ v2, never v1");
+        let (ext, bytes) = match &frame {
+            Frame::AuthV2 { peer_id: id, token: tok, ext } => {
+                assert_eq!(id, &peer_id);
+                assert_eq!(tok.as_bytes(), token.as_bytes());
+                (ext.clone(), tok.to_bytes())
+            }
+            other => panic!("bound credential must build AuthV2, got {other:?}"),
+        };
+        let proof = decode_proof_extension(&ext)
+            .expect("extension parses")
+            .expect("proof entry present");
+        assert_eq!(proof.host, "relay.example.com");
+        assert_eq!(proof.timestamp_secs, 1_770_000_000);
+        // The signature is over the SAME message the Signal path signs, with
+        // service=Relay (1) — replaying it as a Signal proof fails.
+        let msg =
+            build_proof_message(crate::peer_auth::SERVICE_RELAY, &bytes, 1_770_000_000, "relay.example.com");
+        UnparsedPublicKey::new(&ED25519, auth_pub)
+            .verify(&msg, &proof.signature)
+            .expect("proof verifies against the credential key");
+        let signal_msg =
+            build_proof_message(crate::peer_auth::SERVICE_SIGNAL, &bytes, 1_770_000_000, "relay.example.com");
+        assert!(UnparsedPublicKey::new(&ED25519, auth_pub)
+            .verify(&signal_msg, &proof.signature)
+            .is_err());
+
+        // A v2 envelope can never be stamped v1 and vice versa.
+        assert_eq!(frame.encode_with_version(ProtocolVersion::V1), Err(RelayError::BadVersion(1)));
+        let legacy_frame = build_auth_frame(
+            &peer_id,
+            &RelayCredential::Legacy(unit_token(1_770_003_600)),
+            &url,
+            1_770_000_000,
+        )
+        .expect("legacy frame");
+        assert_eq!(legacy_frame.version(), ProtocolVersion::V1);
+        assert_eq!(
+            legacy_frame.encode_with_version(ProtocolVersion::V2),
+            Err(RelayError::BadVersion(2))
+        );
+    }
+
+    #[test]
+    fn each_dial_signs_its_own_timestamp_and_dialed_host() {
+        use crate::relay::decode_proof_extension;
+
+        let key = PeerAuthKey::generate().expect("key");
+        let token = unit_bound_token(&[7u8; 32], &key.public_key());
+        let credential = RelayCredential::Bound(token, key, "first.example".into());
+        let peer_id = PeerId::from_wg_pubkey_string(WG_PUBKEY);
+        let one = RelayUrl::parse("rel://relay-one.example:80").unwrap();
+        let two = RelayUrl::parse("rel://relay-two.example:80").unwrap();
+
+        let first =
+            build_auth_frame(&peer_id, &credential, &one, 1_770_000_000).expect("first dial");
+        let second =
+            build_auth_frame(&peer_id, &credential, &two, 1_770_000_005).expect("second dial");
+        let (Frame::AuthV2 { ext: ext1, .. }, Frame::AuthV2 { ext: ext2, .. }) = (&first, &second)
+        else {
+            panic!("both dials must be v2 Auth frames");
+        };
+        let p1 = decode_proof_extension(ext1).unwrap().unwrap();
+        let p2 = decode_proof_extension(ext2).unwrap().unwrap();
+        assert_eq!(p1.host, "relay-one.example");
+        assert_eq!(p2.host, "relay-two.example");
+        assert_eq!(p1.timestamp_secs, 1_770_000_000);
+        assert_eq!(p2.timestamp_secs, 1_770_000_005);
+        assert_ne!(p1.signature, p2.signature, "a host/ts change must re-sign");
+    }
 }
