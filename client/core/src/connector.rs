@@ -6136,6 +6136,50 @@ fn derive_signal_endpoint(
     }
 }
 
+/// The HOST part of a [`derive_signal_endpoint`] result, with the scheme,
+/// port and a single trailing dot stripped — upstream `signalHostname`
+/// (`shared/signal/client/auth.go:68-79`, which parses the URI in the same
+/// way). The value is then normalized (lower-case, IP canonical form) once by
+/// [`crate::signal::SignalAuth::new`].
+fn signal_host_from_endpoint(endpoint: &str) -> &str {
+    let authority = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    // a path/query never participates in the dialed hostname
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // bracketed IPv6 literal: the address is INSIDE the brackets
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        // host:port → host (an unbracketed value has at most one colon that
+        // separates the port; a bare IPv6 must be bracketed in a URI)
+        match authority.rsplit_once(':') {
+            Some((host, _port)) => host,
+            None => authority,
+        }
+    };
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+/// L3: build the Signal peer-auth handler for this link. `None` = the
+/// peer-auth switch is off (no identity key in the start config), so legacy
+/// RPCs are untouched. An EMPTY token still builds the handler: Management
+/// pushes the token later, and the handler must exist first so that push can
+/// re-register the stream (upstream `UpdateAuthToken`, grpc.go:195-211).
+fn signal_auth_for_link(
+    key: Option<&crate::peer_auth::PeerAuthKey>,
+    token: &[u8],
+    endpoint: &str,
+) -> Result<Option<Arc<crate::signal::SignalAuth>>, crate::signal::SignalAuthError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let auth =
+        crate::signal::SignalAuth::new(token, key.clone(), signal_host_from_endpoint(endpoint))?;
+    Ok(Some(Arc::new(auth)))
+}
+
 /// signal link 的静态启动材料（spawn 时一次性注入 [`SignalRuntime`]）。
 struct SignalLinkMaterials {
     runtime: tokio::runtime::Handle,
@@ -6146,6 +6190,10 @@ struct SignalLinkMaterials {
     /// 受保护 signal socket 源——壳侧经 `connector_signal_socket_feed`
     /// 补给；空源 → 每次拨号 fail-closed（绝无未保护回退）。
     sockets: Arc<ProtectedSocketFdSource>,
+    /// L3: peer-auth identity key. `Some` exactly when the peer-auth switch is
+    /// on (the start seams copy it from the config only then), so this field
+    /// is also the "enabled" predicate for the Signal proof.
+    auth_key: Option<crate::peer_auth::PeerAuthKey>,
 }
 
 /// 连接器持有的真实 signal 链路（N5d）：惰性启动（`netbird_config.signal`
@@ -6162,6 +6210,11 @@ struct SignalRuntime {
     /// 携带、不消费——L3 从这里读出 token 注入 Signal 的 4 个 metadata 并签
     /// proof。开关关闭时本字段恒为空（connector 不转发）。
     auth_token: Mutex<Vec<u8>>,
+    /// L3: the Signal proof handler, built once URI + key are known (the token
+    /// may still be empty and arrive later). Shared with the signal session so
+    /// a token appearance/withdrawal can re-register the stream; `None` = the
+    /// switch is off or the link was never started.
+    auth: Mutex<Option<Arc<crate::signal::SignalAuth>>>,
     /// 壳侧首次 feed 的已解析地址（先到先得，与 management 的固定
     /// connect_addr 同约定；后续 feed 只补给 fd）。
     connect_addr: Mutex<Option<SocketAddr>>,
@@ -6203,6 +6256,7 @@ impl SignalRuntime {
             orch: std::sync::OnceLock::new(),
             uri: Mutex::new(None),
             auth_token: Mutex::new(Vec::new()),
+            auth: Mutex::new(None),
             connect_addr: Mutex::new(None),
             link: Mutex::new(None),
             exchange,
@@ -6235,9 +6289,20 @@ impl SignalRuntime {
     /// L2: 记录/撤回绑定 token（空切片 = 撤回）。L3 读
     /// [`SignalRuntime::auth_token`] 使用。
     fn set_auth_token(&self, token: &[u8]) {
-        let mut g = self.auth_token.lock_poison();
-        g.clear();
-        g.extend_from_slice(token);
+        {
+            let mut g = self.auth_token.lock_poison();
+            if g.as_slice() == token {
+                return;
+            }
+            g.clear();
+            g.extend_from_slice(token);
+        }
+        // L3: an already-running link sees the token transition through the
+        // shared handler, whose watch generation makes the session re-register
+        // (appearance/withdrawal only — a same-shape refresh does not churn).
+        if let Some(auth) = self.auth.lock_poison().as_ref() {
+            let _ = auth.set_token(token);
+        }
     }
 
     /// 壳侧 feed 的已解析地址（首次生效）。
@@ -6274,6 +6339,30 @@ impl SignalRuntime {
                     e
                 ));
                 return false;
+            }
+        };
+        // L3: the Signal proof handler is built once the dialed HOST is known
+        // (the token may still be empty — Management pushes it later, and the
+        // handler must already exist so that push can re-register the stream).
+        // A non-ASCII (IDN) host is an explicit parse-class failure: this
+        // build has no IDNA/punycode crate, and silently registering as legacy
+        // would be fatal against a peer-auth-required Signal.
+        let auth = {
+            let token = self.auth_token.lock_poison();
+            match signal_auth_for_link(materials.auth_key.as_ref(), &token, &endpoint) {
+                Ok(auth) => {
+                    *self.auth.lock_poison() = auth.clone();
+                    auth
+                }
+                Err(e) => {
+                    self.record(|s| {
+                        s.last_error = Some(ErrorClass::Parse);
+                    });
+                    hilog::emit(&format!(
+                        "connector: signal link NOT started (parse class: {e})"
+                    ));
+                    return false;
+                }
             }
         };
         let state = self.state.clone();
@@ -6323,6 +6412,7 @@ impl SignalRuntime {
                 keys: materials.keys.clone(),
                 sockets: materials.sockets.clone(),
                 connect_addr: addr,
+                auth,
             },
             self.exchange.clone(),
             rx,
@@ -6787,6 +6877,9 @@ impl ConnectorHandle {
                                     request_timeout: mat.request_timeout,
                                     keys: mat.keys.clone(),
                                     sockets: src,
+                                    // L3: the switch-OFF generation has no key,
+                                    // so the signal link stays legacy.
+                                    auth_key: secrets.peer_auth_key.clone(),
                                 },
                                 exchange.clone(),
                                 rx,
@@ -14249,6 +14342,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[7u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty source")),
+                auth_key: None,
             },
             exchange,
             rx,
@@ -14633,6 +14727,69 @@ mod tests {
         );
     }
 
+    /// L3: the proof hostname is the endpoint HOST (scheme/port/trailing dot
+    /// stripped), exactly like upstream `signalHostname`
+    /// (`shared/signal/client/auth.go:68-79`). Normalization (case, IP form)
+    /// then happens once in [`crate::signal::SignalAuth::new`].
+    #[test]
+    fn signal_endpoint_host_strips_scheme_port_and_trailing_dot() {
+        for (endpoint, host) in [
+            ("https://signal.example.com:10000", "signal.example.com"),
+            ("http://signal.example.com:10000", "signal.example.com"),
+            ("https://Signal.Example.COM.:443", "Signal.Example.COM"),
+            ("http://127.0.0.1:10000", "127.0.0.1"),
+            ("http://[::1]:10000", "::1"),
+            ("http://[2001:db8::1]:10000", "2001:db8::1"),
+            ("signal.example.com:10000", "signal.example.com"),
+            ("signal.example.com", "signal.example.com"),
+        ] {
+            assert_eq!(signal_host_from_endpoint(endpoint), host, "{endpoint}");
+        }
+        assert_eq!(
+            signal_host_from_endpoint("https://signal.example.com"),
+            "signal.example.com",
+            "no explicit port"
+        );
+    }
+
+    /// L3: the Signal auth material is built from the START-CONFIG identity
+    /// key plus the runtime's latest token; the switch-OFF generation carries
+    /// no key, hence no auth (legacy RPCs byte-for-byte unchanged). The token
+    /// is still empty on most starts — Management pushes it later — so the
+    /// handler must exist before the first token so the later appearance can
+    /// re-register (upstream `UpdateAuthToken`, grpc.go:195-211).
+    #[test]
+    fn signal_auth_is_built_when_the_identity_key_exists() {
+        const PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
+-----END PRIVATE KEY-----\n";
+        let key = crate::peer_auth::PeerAuthKey::from_pkcs8(PEM.as_bytes()).expect("key");
+        let token = vec![7u8; 141];
+        let auth = signal_auth_for_link(Some(&key), &token, "https://Signal.Example.COM.:10000")
+            .expect("valid host")
+            .expect("auth material");
+        assert_eq!(auth.hostname(), "signal.example.com");
+
+        // Empty token still builds the handler (no metadata is emitted until
+        // a token arrives; `SignalAuth::apply_metadata` is a no-op).
+        let empty = signal_auth_for_link(Some(&key), &[], "https://signal.example.com:10000")
+            .expect("valid host")
+            .expect("auth material exists before the first token");
+        assert_eq!(empty.hostname(), "signal.example.com");
+
+        // switch OFF (no key) ⇒ no auth at all.
+        assert!(
+            signal_auth_for_link(None, &token, "https://signal.example.com:10000")
+                .expect("no key is not an error")
+                .is_none()
+        );
+
+        // non-ASCII host is an explicit error (no IDNA crate in this build).
+        let err = signal_auth_for_link(Some(&key), &token, "https://bücher.example:10000")
+            .expect_err("IDN host refused");
+        assert_eq!(err.to_string(), "non-ASCII signal host unsupported");
+    }
+
     #[test]
     fn signal_feed_requires_connector_source_and_addr() {
         // no connector at all (the CONNECTOR slot is untouched by unit tests)
@@ -14659,6 +14816,7 @@ mod tests {
                     sockets: Arc::new(
                         ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source"),
                     ),
+                    auth_key: None,
                 },
                 exchange,
                 rx,
@@ -14726,6 +14884,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[9u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source")),
+                auth_key: None,
             },
             exchange.clone(),
             rx,
@@ -15454,6 +15613,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 keys: EnvelopeKeyPair::from_secret_bytes(&[7u8; 32]),
                 sockets: Arc::new(ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source")),
+                auth_key: None,
             },
             exchange.clone(),
             rx,

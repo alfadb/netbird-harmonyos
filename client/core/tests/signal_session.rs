@@ -27,8 +27,11 @@ use netbird_core::backoff::ExponentialBackoff;
 use netbird_core::envelope::EnvelopeKeyPair;
 use netbird_core::grpc::GrpcTransport;
 use netbird_core::management::ManagementError;
+use netbird_core::peer_auth::PeerAuthKey;
 use netbird_core::signal::proto::body;
-use netbird_core::signal::{SignalClient, SignalLoopEvent, SignalSession};
+use netbird_core::signal::{
+    SignalAuth, SignalClient, SignalLoopEvent, SignalOutgoing, SignalSession,
+};
 
 use signal_mock::{
     connect_client, socket_source, spawn_signal_mock, SignalMock, TestTransport,
@@ -727,3 +730,214 @@ async fn watchdog_reconnects_when_the_probe_is_never_echoed() {
 // `tests/signal_watchdog.rs`: the probe handle is a process-global singleton
 // (one live signal stream), so that assertion needs a test binary of its own.
 // The watchdog's own silence/probe/echo/dead behaviour is covered above.
+
+// ---------------------------------------------------------------------------
+// L3 peer-auth: metadata on the wire + token appear/withdraw re-registration
+// ---------------------------------------------------------------------------
+
+/// Fixed PKCS#8 Ed25519 key (the same vector as the `signal.rs` unit test).
+const FIXED_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
+-----END PRIVATE KEY-----\n";
+
+fn fixed_key() -> PeerAuthKey {
+    PeerAuthKey::from_pkcs8(FIXED_PEM.as_bytes()).expect("fixed key PEM")
+}
+
+fn fixed_token() -> Vec<u8> {
+    (0u8..=140).collect()
+}
+
+/// A `--peer-auth-required` Signal server: the complete 4-metadata
+/// credential (with a proof the mock REALLY verifies against the peer's auth
+/// public key) registers; a legacy client is refused `Unauthenticated`, the
+/// same code the log hint keys on. Unary `Send` carries the metadata too.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_auth_registration_and_send_carry_the_four_metadata() {
+    let mock = SignalMock::default();
+    let key = fixed_key();
+    mock.require_peer_auth.store(true, Ordering::SeqCst);
+    *mock.peer_auth_pubkey.lock().expect("peer auth pubkey") = Some(key.public_key());
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let keys = EnvelopeKeyPair::generate().expect("keys");
+    let client = connect_client(TestTransport::Plain, addr, keys.clone(), socket_source(2)).await;
+
+    let token = fixed_token();
+    let host = addr.ip().to_string();
+    let auth = Arc::new(SignalAuth::new(&token, key, &host).expect("host"));
+    let mut session = SignalSession::new(client.with_signal_auth(auth));
+    session.connect().await.expect("verified registration");
+
+    let seen = mock.peer_auth_seen();
+    assert_eq!(seen.len(), 1, "one registration attempt");
+    assert_eq!(
+        seen[0].token.as_deref(),
+        Some(&token[..]),
+        "raw token bytes"
+    );
+    assert_eq!(seen[0].hostname.as_deref(), Some(host.as_str()));
+    assert!(
+        seen[0]
+            .timestamp
+            .as_deref()
+            .is_some_and(|ts| ts.bytes().all(|b| b.is_ascii_digit())),
+        "decimal unix seconds"
+    );
+    assert_eq!(
+        seen[0].signature.as_ref().map(Vec::len),
+        Some(64),
+        "64-byte Ed25519 proof"
+    );
+
+    // The unary Send path carries the SAME credential (upstream attaches
+    // metadataPairs to every RPC, auth.go:58-64).
+    session
+        .send_outgoing(&SignalOutgoing {
+            remote_key: keys.public_key_base64(),
+            kind: body::Type::Heartbeat,
+            payload: String::new(),
+            wg_listen_port: 0,
+            relay_server_address: None,
+            session_id: None,
+        })
+        .await
+        .expect("self-addressed unary send");
+    let sent = mock.send_peer_auth_seen();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].token.as_deref(), Some(&token[..]));
+    assert_eq!(sent[0].signature.as_ref().map(Vec::len), Some(64));
+}
+
+/// Without `SignalAuth` the client emits NOT ONE `x-netbird-auth-*` entry
+/// (legacy is byte-for-byte unchanged), and a required server refuses it
+/// with `Unauthenticated` (16) — the code the diagnostic log names.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_auth_absent_sends_no_metadata_and_required_server_rejects() {
+    let mock = SignalMock::default();
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let client = connect_client(
+        TestTransport::Plain,
+        addr,
+        EnvelopeKeyPair::generate().expect("keys"),
+        socket_source(2),
+    )
+    .await;
+    let mut session = SignalSession::new(client);
+    session.connect().await.expect("legacy registration");
+    let seen = mock.peer_auth_seen();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].token.is_none(), "no token metadata");
+    assert!(seen[0].timestamp.is_none(), "no timestamp metadata");
+    assert!(seen[0].hostname.is_none(), "no hostname metadata");
+    assert!(seen[0].signature.is_none(), "no signature metadata");
+
+    // the same legacy client against a required server
+    mock.require_peer_auth.store(true, Ordering::SeqCst);
+    let err = session
+        .connect()
+        .await
+        .expect_err("required server refuses legacy");
+    assert!(
+        matches!(err, ManagementError::Auth { status: 16, .. }),
+        "required refusal is Unauthenticated(16), got {err:?}"
+    );
+}
+
+/// A PARTIAL credential (one of the four keys only) is malformed and must be
+/// refused, never mistaken for legacy (`verifier.go:44-57`). Exercised on the
+/// unary `Send` path, which the required server checks identically.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_auth_partial_metadata_is_refused() {
+    use netbird_core::signal::proto::signal_exchange_server::SignalExchange as _;
+    use netbird_core::signal::proto::EncryptedMessage;
+    use netbird_core::signal::METADATA_TOKEN;
+    use tonic::metadata::MetadataValue;
+
+    let mock = SignalMock::default();
+    mock.require_peer_auth.store(true, Ordering::SeqCst);
+    let mut request = tonic::Request::new(EncryptedMessage::default());
+    request
+        .metadata_mut()
+        .insert_bin(METADATA_TOKEN, MetadataValue::from_bytes(b"only-the-token"));
+    let err = mock
+        .send(request)
+        .await
+        .expect_err("partial credential must be refused");
+    assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err:?}");
+}
+
+/// L3 state transition (`grpc.go:195-211`): a token APPEARING and then being
+/// WITHDRAWN re-registers the stream exactly once each — Management re-sends
+/// the same token on every config update, which must NOT churn the stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_auth_token_appear_and_withdraw_reregisters_once_each() {
+    let mock = SignalMock::default();
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let auth = Arc::new(SignalAuth::new(&[], fixed_key(), &addr.ip().to_string()).expect("host"));
+    let client = connect_client(
+        TestTransport::Plain,
+        addr,
+        EnvelopeKeyPair::generate().expect("keys"),
+        socket_source(4),
+    )
+    .await
+    .with_signal_auth(auth.clone());
+    let mut session = SignalSession::new(client).with_policy(
+        quick_policy(None),
+        FixedRng::filled(64, 0.5),
+        Box::new(netbird_core::backoff::MonotonicClock),
+    );
+
+    let recs = Arc::new(std::sync::Mutex::new(Vec::<Rec>::new()));
+    let loop_recs = recs.clone();
+    let handle = tokio::spawn(async move {
+        let _ = session
+            .run_events(move |ev| loop_recs.lock().expect("recs").push(record(ev)))
+            .await;
+    });
+
+    wait_for("initial legacy registration", || {
+        mock.registered_ids().len() == 1
+    })
+    .await;
+
+    // token APPEARS → one re-registration carrying metadata
+    let token = fixed_token();
+    assert!(auth.set_token(&token), "appearance must be reported");
+    wait_for("re-registration after the token appeared", || {
+        mock.registered_ids().len() == 2
+    })
+    .await;
+    assert_eq!(
+        mock.peer_auth_seen()[1].token.as_deref(),
+        Some(&token[..]),
+        "the re-registration presents the token"
+    );
+
+    // token WITHDRAWN → one re-registration back to legacy
+    assert!(auth.set_token(&[]), "withdrawal must be reported");
+    wait_for("re-registration after the withdrawal", || {
+        mock.registered_ids().len() == 3
+    })
+    .await;
+    assert!(
+        mock.peer_auth_seen()[2].token.is_none(),
+        "the withdrawal re-registers as legacy"
+    );
+
+    // exactly one re-registration per transition (identical re-sends are
+    // not a change and are proven by `signal_auth_token_update_*`).
+    assert_eq!(mock.registered_ids().len(), 3);
+    wait_for("two Broken events for the two transitions", || {
+        recs.lock()
+            .expect("recs")
+            .iter()
+            .filter(|r| matches!(r, Rec::Broken(_)))
+            .count()
+            >= 2
+    })
+    .await;
+
+    handle.abort();
+    let _ = handle.await;
+}

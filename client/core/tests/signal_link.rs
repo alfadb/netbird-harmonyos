@@ -275,6 +275,7 @@ fn spawn_node(
             keys: keys.clone(),
             sockets: signal_source.clone(),
             connect_addr: addr,
+            auth: None,
         },
         exchange.clone(),
         rx,
