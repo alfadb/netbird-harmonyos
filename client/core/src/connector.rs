@@ -517,6 +517,20 @@ pub trait WgPeerApplier: Send + Sync + 'static {
         0
     }
 
+    /// ③a: hand the peer's smoothed ICE-path latency to the data-plane seam
+    /// (upstream `Status.UpdateLatency`, `client/internal/peer/status.go:1137`
+    /// @v0.84.0; the sample itself is folded in the ICE session, see
+    /// `crate::ice_session::IceSession::latency_sample`). The seam stores it
+    /// and re-runs HA selection on its next injected-clock tick — this call
+    /// carries no clock. Default: no-op — a seam that does not rank HA
+    /// routing peers has nothing to compare.
+    fn update_peer_latency(
+        &self,
+        _pub_key_b64: &str,
+        _sample: crate::ice_session::LatencySample,
+    ) {
+    }
+
     /// N13-D2: attach the peer's NON-UDP egress carrier — the relay bearer
     /// (upstream wgProxy equivalent). The carrier is a pure Rust handle
     /// (`crate::relay_client::RelayWgCarrier` → `send_to_peer`); no fd

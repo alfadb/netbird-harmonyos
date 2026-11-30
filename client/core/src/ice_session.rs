@@ -57,6 +57,12 @@
 //! - **Retransmit**: RTO 500ms (RFC 5389 §7.2.1 default), 7 attempts per
 //!   transaction (RFC 5245 §16 `Rc` default), then the pair is Failed
 //!   (RFC 8445 §7.2.5.2.3).
+//! - **Latency sampling** (HA step ③a): the RTT of the selected pair's
+//!   keepalive answers feeds an EWMA with a mean-absolute-deviation noise
+//!   estimate — upstream `latencySampler` (`worker_ice.go:692-735` @v0.84.0,
+//!   constants `:22-42`), exposed read-only via
+//!   [`IceSession::latency_sample`]. Route selection ranks HA peers by it;
+//!   the sampler never decides anything here.
 //! - **Pair state machine** (RFC 8445 §6.1.2.6/§8.1.2): Frozen → Waiting →
 //!   InProgress → Succeeded | Failed. Frozen here = pair formed while the
 //!   check list is NOT Running, i.e. before `start()` (single component,
@@ -204,6 +210,101 @@ pub const MAX_CHECK_ATTEMPTS: u8 = 7;
 /// per-negotiation deadline upstream has; the 9 s negotiation teardown and the
 /// all-pairs-failed teardown this core used to have had no upstream analogue.
 pub const CHECKING_TIMEOUT_MS: u64 = DISCONNECTED_TIMEOUT_MS + FAILED_TIMEOUT_MS;
+
+// ---------------------------------------------------------------------------
+// latency sampling (upstream worker_ice.go `latencySampler`)
+// ---------------------------------------------------------------------------
+
+/// Weight of a new RTT sample in the latency EWMA — upstream
+/// `latencyEWMAAlpha` (`client/internal/peer/worker_ice.go:30-36` @v0.84.0):
+/// at the keepalive cadence that is a time constant of roughly 27 s, so a
+/// sustained path change shows up within tens of seconds while the residual
+/// movement on a jittery path stays below the HA switch margin. Raising it
+/// widens that residual movement.
+pub const LATENCY_EWMA_ALPHA: f64 = 0.15;
+
+/// Converts the spread of the RAW samples into the spread of the smoothed
+/// value: for an EWMA with weight `a` the output variance is `a / (2 - a)` of
+/// the input variance — upstream `latencySmoothedNoiseFactor`
+/// (`worker_ice.go:39-42` @v0.84.0), same formula.
+pub fn latency_smoothed_noise_factor() -> f64 {
+    (LATENCY_EWMA_ALPHA / (2.0 - LATENCY_EWMA_ALPHA)).sqrt()
+}
+
+/// One smoothed latency reading of a path — upstream `peer.LatencySample`
+/// (`client/internal/peer/status.go`, consumed by
+/// `routemanager/client/client.go:682-700` @v0.84.0). `noise` is the
+/// uncertainty of `latency_ms` (one standard deviation of the smoothed
+/// value), not of a single raw sample.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LatencySample {
+    pub latency_ms: f64,
+    pub noise: f64,
+}
+
+/// EWMA of the selected path's RTT plus the mean absolute deviation around
+/// it — upstream `latencySampler` (`worker_ice.go:692-735` @v0.84.0),
+/// algorithm copied 1:1 (alpha, noise factor, deviation seed and the
+/// path-change reset). The samples come from the same place upstream reads
+/// them: the RTT of the STUN binding responses (consent/keepalive) on the
+/// SELECTED pair — here the keepalive answer in
+/// [`IceSession::on_check_response`], measured on the injected clock.
+#[derive(Debug, Default)]
+struct LatencySampler {
+    smoothed_ms: f64,
+    /// Mean absolute deviation of the raw samples around the average — the
+    /// same estimator TCP keeps next to its smoothed round trip time.
+    deviation_ms: f64,
+    /// The path the current average describes: `(local sock index, remote
+    /// address, remote port)`. A different path starts over.
+    pair: Option<(usize, [u8; 4], u16)>,
+    last: Option<LatencySample>,
+}
+
+impl LatencySampler {
+    /// Fold one raw RTT into the average and return the smoothed reading with
+    /// its noise. A zero/absent measurement is ignored (upstream returns an
+    /// empty `LatencySample` and the caller drops it).
+    fn observe(&mut self, pair: (usize, [u8; 4], u16), rtt_ms: u64) -> LatencySample {
+        if rtt_ms == 0 {
+            return self.last.unwrap_or_default();
+        }
+        let rtt = rtt_ms as f64;
+        if self.smoothed_ms <= 0.0 || self.pair != Some(pair) {
+            self.pair = Some(pair);
+            self.smoothed_ms = rtt;
+            // a fresh path is described by a single raw sample, exactly when
+            // the estimate deserves the least trust: seed the deviation at
+            // half the observed value so the reported noise stays
+            // conservative; keep a LARGER deviation carried over from the
+            // previous path (a link's jitter usually outlives a pair change)
+            let seed = rtt / 2.0;
+            if self.deviation_ms < seed {
+                self.deviation_ms = seed;
+            }
+            return self.publish();
+        }
+
+        // mean absolute deviation around the average, then the average itself
+        // (both against the PREVIOUS average, as upstream computes them)
+        let delta = (rtt - self.smoothed_ms).abs();
+        self.deviation_ms =
+            LATENCY_EWMA_ALPHA * delta + (1.0 - LATENCY_EWMA_ALPHA) * self.deviation_ms;
+        self.smoothed_ms =
+            LATENCY_EWMA_ALPHA * rtt + (1.0 - LATENCY_EWMA_ALPHA) * self.smoothed_ms;
+
+        self.publish()
+    }
+
+    fn publish(&mut self) -> LatencySample {
+        let sample = LatencySample {
+            latency_ms: self.smoothed_ms,
+            noise: latency_smoothed_noise_factor() * self.deviation_ms,
+        };
+        self.last = Some(sample);
+        sample
+    }
+}
 
 // ---------------------------------------------------------------------------
 // STUN attributes used by connectivity checks (RFC 5389 §18.2, RFC 8445 §16.3)
@@ -894,6 +995,11 @@ pub struct IceSession {
     last_inbound_ms: Option<u64>,
     last_keepalive_ms: u64,
     keepalives: Vec<(TransactionId, u64)>,
+    /// ③a: smoothed RTT of the SELECTED path, folded from the keepalive
+    /// answers (upstream `WorkerICE.sampleLatency`, `worker_ice.go:576-612`
+    /// @v0.84.0). Read-only for consumers via
+    /// [`IceSession::latency_sample`]; HA route selection ranks peers by it.
+    latency: LatencySampler,
     emitted_disconnected: bool,
     emitted_failed: bool,
     /// Injected-clock instant this session entered Checking (the first pump
@@ -974,6 +1080,7 @@ impl IceSession {
             last_inbound_ms: None,
             last_keepalive_ms: 0,
             keepalives: Vec::new(),
+            latency: LatencySampler::default(),
             emitted_disconnected: false,
             emitted_failed: false,
             checking_since_ms: None,
@@ -1877,10 +1984,18 @@ impl IceSession {
         if !verify_message_integrity(datagram, parsed, &self.remote.as_ref().map(|r| r.pwd.as_str()).unwrap_or("")) {
             return;
         }
-        // keepalive answer?
+        // keepalive answer? It is the 4 s RTT probe of the SELECTED pair —
+        // the same statistic upstream samples every `latencySampleInterval`
+        // (`worker_ice.go:22-25`, `sampleLatency` `:576-612`) — so it feeds
+        // the latency EWMA. `now` is the injected clock, `sent_ms` the
+        // instant this transaction left.
         if let Some(pos) = self.keepalives.iter().position(|(t, _)| t == &parsed.txn) {
-            self.keepalives.remove(pos);
+            let (_, sent_ms) = self.keepalives.remove(pos);
             self.last_inbound_ms = Some(now);
+            if let Some(pair) = self.selected {
+                let rtt_ms = now.saturating_sub(sent_ms);
+                self.latency.observe(pair, rtt_ms);
+            }
             return;
         }
         let Some(pi) = self
@@ -2086,6 +2201,16 @@ impl IceSession {
             .iter()
             .position(|p| p.key(&self.local_socks, &self.remote_cands) == key)?;
         Some(self.pair_candidates(pi))
+    }
+
+    /// ③a: the smoothed latency of the SELECTED path plus its noise, or
+    /// `None` until the first keepalive answer arrived (never a fabricated
+    /// zero). This is the value HA route selection compares — upstream
+    /// `Status.UpdateLatency` (`client/internal/peer/status.go:1137-1165`
+    /// @v0.84.0) fed from `WorkerICE.updateLatency`
+    /// (`worker_ice.go:594-612`, the selected candidate pair's RTT).
+    pub fn latency_sample(&self) -> Option<LatencySample> {
+        self.latency.last
     }
 
     /// 0.0.34 (peer-status lag REPORT §5 F1): the selected pair's CHEAP
@@ -2500,6 +2625,60 @@ mod tests {
         assert!(demux_routes_to_wg(&pkt));
         session.demux_inbound(0, &pkt, [127, 0, 0, 1], 100, 1000);
         assert_eq!(session.data_dropped(), 1, "the sink-less drop is counted");
+    }
+
+    /// ③a latency sampler: EWMA + smoothed-noise, algorithm copied 1:1 from
+    /// upstream `latencySampler` (`worker_ice.go:692-735` @v0.84.0).
+    ///
+    /// Hand-computed with alpha = 0.15 and noise factor
+    /// sqrt(0.15 / 1.85) ≈ 0.2847473987:
+    ///
+    /// | raw | smoothed | deviation | noise |
+    /// |-----|----------|-----------|-------|
+    /// | 100 | 100      | 50        | 14.2373699 |
+    /// | 120 | 103      | 45.5      | 12.9560066 |
+    /// |  80 | 99.55    | 42.125    | 11.9949842 |
+    ///
+    /// A path change starts the average over (one raw sample) but keeps the
+    /// LARGER carried deviation: link jitter outlives a candidate-pair change.
+    #[test]
+    fn latency_sampler_matches_the_hand_computed_ewma_and_noise() {
+        let mut sampler = LatencySampler::default();
+        let path = (0usize, [127, 0, 0, 1], 51_820);
+
+        let first = sampler.observe(path, 100);
+        assert!((first.latency_ms - 100.0).abs() < 1e-9, "one raw sample is the average");
+        assert!(
+            (first.noise - 14.237_369_936_287_484).abs() < 1e-9,
+            "a fresh path seeds the deviation at rtt / 2, conservative on purpose"
+        );
+
+        let second = sampler.observe(path, 120);
+        assert!((second.latency_ms - 103.0).abs() < 1e-9);
+        assert!((second.noise - 12.956_006_642_021_61).abs() < 1e-9);
+
+        let third = sampler.observe(path, 80);
+        assert!((third.latency_ms - 99.55).abs() < 1e-9);
+        assert!((third.noise - 11.994_984_171_322_205).abs() < 1e-9);
+
+        // a different pair: average restarts at the new raw sample, the
+        // carried deviation (42.125 < 100) is overridden by the new seed
+        let moved = sampler.observe((1usize, [127, 0, 0, 2], 51_820), 200);
+        assert!((moved.latency_ms - 200.0).abs() < 1e-9, "the old path's average is gone");
+        assert!((moved.noise - 28.474_739_872_574_967).abs() < 1e-9);
+    }
+
+    /// ③a before the first selected-path sample there is nothing to rank:
+    /// `latency_sample()` reports `None`, never a zero reading.
+    #[test]
+    fn latency_sample_is_none_before_the_first_measurement() {
+        let session = IceSession::new(
+            IceCredentials { ufrag: "abcd".into(), pwd: "0123456789012345678901".into() },
+            true,
+            Some(5),
+        )
+        .expect("session");
+        assert_eq!(session.latency_sample(), None);
     }
 
     /// ICE late-candidate lifecycle: a remote candidate trickled AFTER

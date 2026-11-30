@@ -260,6 +260,42 @@ fn dual_agent_selects_a_consistent_pair() {
     b.session.stop();
 }
 
+/// ③a latency pipeline (session side): after both agents select, the 4 s
+/// keepalive Binding Request is answered on the selected pair and its RTT
+/// feeds the smoothed sample — the same statistic upstream reads every
+/// `latencySampleInterval` (`worker_ice.go:22-25`; sampler `:692-735`
+/// @v0.84.0). The sample is what HA route selection later compares.
+#[test]
+fn keepalive_answers_feed_the_latency_sampler() {
+    let (a_creds, b_creds) = (creds(A), creds(B));
+    let mut a = TestPeer::new(a_creds.clone(), true, 0x1111);
+    let mut b = TestPeer::new(b_creds.clone(), false, 0x2222);
+    a.add_local();
+    b.add_local();
+    connect_peers(&mut a, &mut b, &a_creds, &b_creds);
+
+    let mut now = 1000u64;
+    let converged = pump_until(&mut a.session, &mut b.session, &mut now, 10_000, |a, b| {
+        a.selected_pair().is_some() && b.selected_pair().is_some()
+    });
+    assert!(converged, "fixture: both agents must select a pair first");
+
+    // the keepalive fires one interval after selection; before its answer
+    // there is no sample (never a fabricated zero)
+    let deadline = now + 6_000;
+    let sampled = pump_until(&mut a.session, &mut b.session, &mut now, deadline, |a, _| {
+        a.latency_sample().is_some()
+    });
+    assert!(sampled, "the selected path's keepalive answer must produce a sample within 6 s");
+    let sample = a.session.latency_sample().expect("sample");
+    assert!(sample.latency_ms > 0.0, "injected-clock loopback RTT is positive: {sample:?}");
+    assert!(sample.latency_ms <= 1_000.0, "loopback RTT must be small: {sample:?}");
+    assert!(sample.noise > 0.0, "a fresh path seeds the deviation (conservative): {sample:?}");
+
+    a.session.stop();
+    b.session.stop();
+}
+
 /// Role-conflict repair (RFC 8445 §7.3.1.1 + §7.2.5.1): both agents claim
 /// controlling; the smaller tie-breaker yields. The pair still converges to
 /// a consistent selection, with exactly one controlling agent at the end.
