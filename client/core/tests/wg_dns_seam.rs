@@ -77,7 +77,7 @@ mod wg_seam {
                 TunFd::dup_from_raw(peer_tun.as_raw_fd()).unwrap(),
             )
             .unwrap();
-            peer.set_peers(&[WgPeerSpec::new(key(0xa5), vec![([0, 0, 0, 0], 0)])])
+            peer.set_peers(&[WgPeerSpec::new(key(0xa5), vec![([0, 0, 0, 0], 0)])], libc::mono_ms())
                 .unwrap();
             peer.set_endpoint(
                 &key(0xa5),

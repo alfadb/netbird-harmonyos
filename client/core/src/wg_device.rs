@@ -24,8 +24,11 @@
 //!   （如 `192.168.50.0/24`）不进任何 peer 的 map allowed_ips——没有这一
 //!   层，去往该网段的包一律 `no-route` 丢弃（真机缺陷 2026-10-04）。
 //!   [`WgDevice::set_managed_routes`] 把每个网段指派给一个路由 peer 并
-//!   并入其 allowed_ips；HA（同网段多个路由 peer）按「活会话优先 →
-//!   metric 小者优先 → 公钥稳定序」选择，选中 peer 会话失效即切换，
+//!   并入其 allowed_ips；HA（同网段多个路由 peer）按上游 #7689 的分层比较
+//!   「活会话优先 → metric 小者优先 → 直连优先于中继 → （延迟层，本步
+//!   no-op，见 [`HaCandidate::better_than`]）→ 公钥稳定序」选择，选中 peer
+//!   会话失效即切换；「仅因直连而胜出」的切换还要等中继宽限
+//!   [`HA_RELAYED_SWITCH_DELAY_MS`]（上游 `NB_HA_RELAYED_SWITCH_DELAY`）。
 //!   每次变更一行 `N6_WG_DEVICE|route-peer|…`。系统侧路由（TUN 里进什么）
 //!   仍由壳层按 managed 路由安装，本层不改。
 //! - **入向**：UDP 收包 → 按**报文自身**定位 peer（上游同款：transport 的
@@ -240,6 +243,17 @@ pub const DEFAULT_HS_DEADLINE_MS: u64 = 90_000;
 /// Session-expiry window (device clock, ms). Default 540 s =
 /// REJECT_AFTER_TIME × 3 (boringtun update_timers clears the tunnel there).
 pub const DEFAULT_SESSION_MAX_MS: u64 = 540_000;
+/// Relayed routing-peer grace (device clock, ms) — upstream
+/// `NB_HA_RELAYED_SWITCH_DELAY` (`client/internal/routemanager/client/env.go:20`
+/// @v0.84.0) with its default 30 s (`defaultRelayedSwitchDelay`, same file
+/// `:24-27`): a routing peer that dropped from direct to relayed while
+/// carrying the net is kept for this long before an otherwise equivalent
+/// direct HA candidate takes the net over. A peer that was NEVER direct gets
+/// the same delay measured from the first direct contender (the route move
+/// resets every masqueraded flow; staying on the relay does not). The env
+/// knob itself is not carried into the core: the value is a compile-time
+/// constant and the timing rides the injected device clock (`now_ms`).
+pub const HA_RELAYED_SWITCH_DELAY_MS: u64 = 30_000;
 /// Per-pump drain cap (frames per `service_tun` / datagrams per
 /// `service_udp`), so one burst cannot starve the other half of the loop
 /// (same shape as the probe's FWD_TUN_DRAIN). Raised 8 → 64 together with the
@@ -1273,6 +1287,25 @@ impl Drop for WgPeer {
 }
 
 impl WgPeer {
+    /// HA tier fact (upstream `routeCandidate.connected`,
+    /// `client/internal/routemanager/client/client.go:124-151` @v0.84.0): a
+    /// completed, non-expired WG session. Unchanged from the overlay's
+    /// existing liveness rule.
+    fn ha_connected(&self) -> bool {
+        self.session_established && !self.expired
+    }
+
+    /// HA tier fact (upstream `routeCandidate.relayed` / `RouterState.Relayed`,
+    /// `status.go:59-64`; source `conn.isRelayed()` =
+    /// `currentConnPriority ∈ {Relay, ICETurn}`, `conn.go:810-817` @v0.84.0):
+    /// the peer's traffic currently leaves over the RELAY bearer. Derived
+    /// from the same facts [`WgDevice::dispatch`] forwards by — no ICE
+    /// endpoint ⇒ the carrier (N13-D2) — so selection and forwarding can
+    /// never disagree about the bearer. Nothing is stored twice.
+    fn ha_relayed(&self) -> bool {
+        self.endpoint.is_none() && self.carrier.is_some()
+    }
+
     fn stats(&self) -> (i64, u64, u64) {
         let (hs, tx, rx) = self.tunnel.stats();
         #[cfg(test)]
@@ -1318,6 +1351,92 @@ struct ManagedRouteEntry {
     /// (peer public key base64, best metric for that peer) in arrival order.
     candidates: Vec<(String, i64)>,
     selected: Option<String>,
+    /// HA relayed-switch grace (upstream `Watcher.degradedSince`,
+    /// `client/internal/routemanager/client/client.go:483-501` @v0.84.0):
+    /// the instant the CURRENT relayed peer's switch clock started — its drop
+    /// from direct, or (for a peer that was never direct) the first direct
+    /// contender. `None` while the selection is direct or uncontended.
+    relayed_since_ms: Option<u64>,
+    /// The clock above was started by a direct CONTENDER, not by a drop from
+    /// direct (upstream `Watcher.neverDirect`): such a peer still moves after
+    /// the default delay instead of being kept indefinitely.
+    relayed_never_direct: bool,
+    /// Was the selected peer DIRECT at the previous evaluation (upstream
+    /// `Watcher.trackedDirect`)? A direct→relayed edge on the selected peer
+    /// starts the grace clock.
+    selected_was_direct: bool,
+}
+
+/// One HA candidate as the layered comparator sees it — upstream
+/// `routeCandidate` (`client/internal/routemanager/client/client.go:124-217`
+/// @v0.84.0). Layers, in order: `connected` → `metric` → direct over relayed
+/// → latency (step ③ hook, a documented no-op here) → public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HaCandidate {
+    /// Peer public key (base64) — the stable final tie-break.
+    key: String,
+    /// Route metric of the candidate entry for this net (smaller wins).
+    metric: i64,
+    /// Live WG session (upstream `connected`).
+    connected: bool,
+    /// Currently carried by relay (upstream `relayed`).
+    relayed: bool,
+}
+
+impl HaCandidate {
+    fn is_direct(&self) -> bool {
+        self.connected && !self.relayed
+    }
+
+    /// Upstream `tierCompare` (`client.go:158-181`): `Greater` when `self`
+    /// outranks `other` on the categorical layers, `Less` when it loses,
+    /// `Equal` when the two are equivalent. Latency is excluded on purpose —
+    /// it is the tie-break applied by [`Self::better_than`].
+    fn tier_compare(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if self.connected != other.connected {
+            return if self.connected { Ordering::Greater } else { Ordering::Less };
+        }
+        if self.metric != other.metric {
+            // lower metric is better
+            return if self.metric < other.metric { Ordering::Greater } else { Ordering::Less };
+        }
+        if self.relayed != other.relayed {
+            // direct is better than relayed
+            return if self.relayed { Ordering::Less } else { Ordering::Greater };
+        }
+        Ordering::Equal
+    }
+
+    /// Upstream `winsOnlyOnRelay` (`client.go:191-195`): `self` outranks
+    /// `other` SOLELY by being direct while `other` is relayed, with the
+    /// connection status and the metric equal. This is the one case the relay
+    /// grace delays; every other categorical win applies at once.
+    fn wins_only_on_relay(&self, other: &Self) -> bool {
+        self.connected == other.connected
+            && self.metric == other.metric
+            && other.relayed
+            && !self.relayed
+    }
+
+    /// Upstream `betterThan` (`client.go:211-217`) plus the stable final
+    /// layer.
+    ///
+    /// **Step ③ latency hook**: upstream breaks a categorical tie here with
+    /// `c.latency < o.latency`. This core does not measure path latency yet
+    /// (`connector.rs:4813`/`:11117`: "No latency and no state-change
+    /// timestamp: neither is retained"), so the latency layer is a documented
+    /// no-op and a full tie falls through to the smaller public key (stable
+    /// and independent of candidate arrival order). The later step replaces
+    /// the `Equal` arm with the latency comparison.
+    fn better_than(&self, other: &Self) -> bool {
+        match self.tier_compare(other) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            // step ③: compare the smoothed path latency here
+            std::cmp::Ordering::Equal => self.key < other.key,
+        }
+    }
 }
 
 /// Multi-peer WireGuard device: one protected UDP socket (dup copy) + one
@@ -1353,6 +1472,11 @@ pub struct WgDevice {
     /// (and the peers' effective `allowed_ips`) whenever the route set, the
     /// peer set or a session state changes.
     managed_routes: Vec<ManagedRouteEntry>,
+    /// HA overlay is stale: a bearer fact changed in a call that carries no
+    /// device clock (`recycle_endpoint`, carrier attach/detach). The pump
+    /// `tick` re-runs the overlay on the next injected-clock tick; selection
+    /// itself never reads a wall clock.
+    overlay_dirty: bool,
     next_index: u32,
     stats: WgDeviceStats,
     /// I2 (N2-H): the collector's TUN frame tee. `None` (default, never
@@ -1417,6 +1541,7 @@ impl WgDevice {
             dns_tx_retries: 0,
             peers: Vec::new(),
             managed_routes: Vec::new(),
+            overlay_dirty: false,
             next_index: INDEX_BASE,
             stats: WgDeviceStats::default(),
             tun_tee: None,
@@ -1678,7 +1803,7 @@ impl WgDevice {
     /// map): new keys get tunnels, vanished keys are torn down, existing keys
     /// keep tunnel/session/endpoint and only refresh allowed_ips. Validates
     /// everything BEFORE mutating (no partial application).
-    pub fn set_peers(&mut self, specs: &[WgPeerSpec]) -> Result<(), String> {
+    pub fn set_peers(&mut self, specs: &[WgPeerSpec], now_ms: u64) -> Result<(), String> {
         for s in specs {
             decode_key32(&s.pub_key_b64)?;
             for &(_, plen) in &s.allowed_ips {
@@ -1744,7 +1869,7 @@ impl WgDevice {
         // the peer set / base allowed_ips changed: re-derive the managed
         // route overlay (assignments follow the peers; vanished peers drop
         // their nets, new peers become HA candidates).
-        self.rebuild_route_overlay("peers-updated");
+        self.rebuild_route_overlay(now_ms, "peers-updated");
         emit(&format!("N6_WG_DEVICE|peers={}", self.peers.len()));
         Ok(())
     }
@@ -1763,6 +1888,7 @@ impl WgDevice {
     pub fn set_managed_routes(
         &mut self,
         routes: &[crate::network_map::ManagedRoute],
+        now_ms: u64,
     ) -> Result<(), String> {
         let mut grouped: Vec<ManagedRouteEntry> = Vec::new();
         for r in routes {
@@ -1780,6 +1906,9 @@ impl WgDevice {
                         net,
                         candidates: Vec::new(),
                         selected: None,
+                        relayed_since_ms: None,
+                        relayed_never_direct: false,
+                        selected_was_direct: false,
                     });
                     grouped.last_mut().expect("just pushed")
                 }
@@ -1798,17 +1927,18 @@ impl WgDevice {
         // route-set refresh that changes nothing must not re-log every net
         // (the map re-syncs with equal content on every reconnect).
         for entry in grouped.iter_mut() {
-            if let Some(prev) = self
-                .managed_routes
-                .iter()
-                .find(|e| e.net == entry.net)
-                .and_then(|e| e.selected.clone())
-            {
-                entry.selected = Some(prev);
+            if let Some(prev) = self.managed_routes.iter().find(|e| e.net == entry.net) {
+                entry.selected = prev.selected.clone();
+                // the relayed-switch clock moves with the selection, not with
+                // the route-set refresh (a map re-sync with equal content must
+                // not restart it)
+                entry.relayed_since_ms = prev.relayed_since_ms;
+                entry.relayed_never_direct = prev.relayed_never_direct;
+                entry.selected_was_direct = prev.selected_was_direct;
             }
         }
         self.managed_routes = grouped;
-        self.rebuild_route_overlay("routes-updated");
+        self.rebuild_route_overlay(now_ms, "routes-updated");
         self.emit_route_selections("routes-updated");
         Ok(())
     }
@@ -1842,54 +1972,145 @@ impl WgDevice {
     /// selection is ambiguous otherwise) and rebuild each peer's effective
     /// `allowed_ips = base_allowed_ips + assigned nets`.
     ///
-    /// HA selection rule (minimal form of upstream's route-manager behavior:
-    /// prefer lower metric, fail over when the chosen peer's session dies):
+    /// HA selection rule (upstream #7689 layered comparator,
+    /// `client/internal/routemanager/client/client.go:158-217` @v0.84.0):
     ///
     /// 1. a candidate must be a REGISTERED peer; a peer whose session has
     ///    EXPIRED (`session_established && expired`) is skipped — it just
     ///    failed, keep the traffic on the HA partner until it re-handshakes
     ///    (the `session-established` rebuild re-admits it);
-    /// 2. among the rest, a peer with a LIVE session wins over one without;
-    /// 3. then the smaller route metric wins;
-    /// 4. then the smaller public key (stable, deterministic).
+    /// 2. `connected` — a peer with a LIVE session wins over one without;
+    /// 3. route metric — smaller wins;
+    /// 4. direct over relayed — see [`WgPeer::ha_relayed`];
+    /// 5. latency — **step ③ hook, a documented no-op today**, see
+    ///    [`HaCandidate::better_than`];
+    /// 6. the smaller public key (stable, deterministic; upstream holds the
+    ///    current peer on a full tie, the device picks the key order so the
+    ///    management arrival order never decides).
+    ///
+    /// A candidate that wins ONLY by being direct over the current relayed
+    /// peer is held for [`HA_RELAYED_SWITCH_DELAY_MS`] (upstream
+    /// `relayedSwitchDue`), measured from the current peer's drop from direct
+    /// or from the first direct contender when the peer was never direct.
+    /// Every other categorical win applies immediately: connection status and
+    /// metric ignore the grace, so failover is never delayed.
     ///
     /// Recomputed on every route-set change (`set_managed_routes`), peer-set
-    /// change (`set_peers`) and session-state change (establish / expire);
-    /// each actual selection change logs one [`route_peer_line`].
-    fn rebuild_route_overlay(&mut self, reason: &str) {
-        // pass 1 (immutable): pick per net
-        let picks: Vec<Option<String>> = self
+    /// change (`set_peers`), session-state change (establish / expire),
+    /// direct-path change (`set_endpoint`) and relayed-grace expiry (the pump
+    /// `tick`); each actual selection change logs one [`route_peer_line`].
+    fn rebuild_route_overlay(&mut self, now_ms: u64, reason: &str) {
+        // pass 0 (immutable): snapshot the facts the comparator and the grace
+        // need, per net.
+        let candidates: Vec<Vec<HaCandidate>> = self
             .managed_routes
             .iter()
             .map(|entry| {
                 entry
                     .candidates
                     .iter()
-                    .filter(|(k, _)| {
-                        self.peers.iter().any(|p| {
-                            p.key_b64 == *k && !(p.session_established && p.expired)
+                    .filter_map(|(key, metric)| {
+                        let peer = self.peers.iter().find(|p| p.key_b64 == *key)?;
+                        if peer.session_established && peer.expired {
+                            return None; // it just failed: keep the HA partner
+                        }
+                        Some(HaCandidate {
+                            key: key.clone(),
+                            metric: *metric,
+                            connected: peer.ha_connected(),
+                            relayed: peer.ha_relayed(),
                         })
                     })
-                    .min_by(|a, b| {
-                        let alive = |k: &String| {
-                            self.peers
-                                .iter()
-                                .any(|p| p.key_b64 == *k && p.session_established && !p.expired)
-                        };
-                        // live session first (true > false), then metric,
-                        // then key — `min_by` keeps the FIRST minimal element,
-                        // so candidate order (management arrival) never
-                        // decides a tie the rule does not cover.
-                        alive(&b.0)
-                            .cmp(&alive(&a.0))
-                            .then(a.1.cmp(&b.1))
-                            .then(a.0.cmp(&b.0))
-                    })
-                    .map(|(k, _)| k.clone())
+                    .collect()
             })
             .collect();
-        // pass 2: apply + log the transitions (one line per change)
-        for (entry, pick) in self.managed_routes.iter_mut().zip(picks) {
+        let currents: Vec<Option<HaCandidate>> = self
+            .managed_routes
+            .iter()
+            .map(|entry| {
+                let key = entry.selected.as_deref()?;
+                let peer = self.peers.iter().find(|p| p.key_b64 == key)?;
+                let metric = entry
+                    .candidates
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, metric)| *metric)?;
+                Some(HaCandidate {
+                    key: key.to_string(),
+                    metric,
+                    connected: peer.ha_connected(),
+                    relayed: peer.ha_relayed(),
+                })
+            })
+            .collect();
+        // pass 1: pick per net, gated by the relayed-switch grace
+        for (i, entry) in self.managed_routes.iter_mut().enumerate() {
+            let current = currents[i].clone();
+            // upstream trackRelayed (client.go:483-501): a direct→relayed
+            // edge on the peer that CARRIES the net starts the grace clock.
+            match &current {
+                None => {
+                    entry.relayed_since_ms = None;
+                    entry.relayed_never_direct = false;
+                    entry.selected_was_direct = false;
+                }
+                Some(cur) if !cur.relayed => {
+                    entry.relayed_since_ms = None;
+                    entry.relayed_never_direct = false;
+                    entry.selected_was_direct = cur.is_direct();
+                }
+                Some(cur) => {
+                    if entry.selected_was_direct {
+                        entry.relayed_since_ms = Some(now_ms);
+                        entry.relayed_never_direct = false;
+                    }
+                    entry.selected_was_direct = cur.is_direct();
+                }
+            }
+            // upstream betterThan: connected → metric → direct>relayed →
+            // latency (step ③, no-op) → key. Arrival order never decides.
+            let best = candidates[i]
+                .iter()
+                .fold(None::<&HaCandidate>, |best, candidate| match best {
+                    Some(b) if candidate.better_than(b) => Some(candidate),
+                    Some(b) => Some(b),
+                    None => Some(candidate),
+                });
+            // upstream trackContender (client.go:563-577): a direct contender
+            // keeps the never-direct clock armed; with none left it restarts
+            // at the next contender (the current peer may still turn direct).
+            if entry.relayed_never_direct && entry.relayed_since_ms.is_some() {
+                let contender = match (&current, best) {
+                    (Some(cur), Some(b)) => b.wins_only_on_relay(cur),
+                    _ => false,
+                };
+                if !contender {
+                    entry.relayed_since_ms = None;
+                }
+            }
+            // upstream relayedSwitchDue (client.go:609-655): a win that is
+            // ONLY direct-over-relayed waits out the grace.
+            let mut pick = best.map(|candidate| candidate.key.clone());
+            if let (Some(cur), Some(b)) = (&current, best) {
+                if cur.key != b.key && b.wins_only_on_relay(cur) {
+                    let since = match entry.relayed_since_ms {
+                        Some(since) => since,
+                        None => {
+                            // never direct: the clock starts at the first
+                            // direct contender, not at relay bring-up
+                            entry.relayed_since_ms = Some(now_ms);
+                            entry.relayed_never_direct = true;
+                            now_ms
+                        }
+                    };
+                    if now_ms.saturating_sub(since) < HA_RELAYED_SWITCH_DELAY_MS {
+                        // keeping the relayed peer keeps every flow through it
+                        // alive; moving the route resets them (env.go:24-27)
+                        pick = Some(cur.key.clone());
+                    }
+                }
+            }
+            // apply + log the transition (one line per change)
             if entry.selected != pick {
                 let metric = pick.as_deref().and_then(|key| {
                     entry.candidates.iter().find(|(candidate, _)| candidate == key).map(|(_, metric)| *metric)
@@ -1902,7 +2123,24 @@ impl WgDevice {
                 emit(&route_peer_line(entry.net, pick.as_deref(), metric, live, reason));
                 entry.selected = pick;
             }
+            // keep the tracked direct/relayed fact in step with the carrier
+            // that actually carries the net now, so the next evaluation sees
+            // the drop edge (upstream trackRelayed runs on the applied
+            // selection next time)
+            let picked_direct = entry
+                .selected
+                .as_deref()
+                .and_then(|key| candidates[i].iter().find(|c| c.key == key))
+                .is_some_and(HaCandidate::is_direct);
+            entry.selected_was_direct = picked_direct;
+            if entry.selected.as_deref() != currents[i].as_ref().map(|c| c.key.as_str()) {
+                // a new peer: its clock, if any, starts at the first direct
+                // contender (upstream resets a changed peer's degradedSince)
+                entry.relayed_since_ms = None;
+                entry.relayed_never_direct = false;
+            }
         }
+        self.overlay_dirty = false;
         // pass 3: rebuild effective allowed_ips from the base set
         for peer in self.peers.iter_mut() {
             let mut ips = peer.base_allowed_ips.clone();
@@ -1915,6 +2153,23 @@ impl WgDevice {
         }
     }
 
+    /// Whether a held relayed-switch is now due: the selected peer is still
+    /// relayed and its grace clock has run [`HA_RELAYED_SWITCH_DELAY_MS`]
+    /// (upstream arms `relayedHold` to re-run selection at exactly that
+    /// instant, `routemanager/client/client.go:657-676` @v0.84.0; the pump
+    /// tick is this device's counterpart).
+    fn relayed_switch_due(&self, now_ms: u64) -> bool {
+        self.managed_routes.iter().any(|entry| {
+            let Some(since) = entry.relayed_since_ms else { return false };
+            if now_ms.saturating_sub(since) < HA_RELAYED_SWITCH_DELAY_MS {
+                return false;
+            }
+            entry.selected.as_deref().is_some_and(|key| {
+                self.peers.iter().any(|p| p.key_b64 == key && p.ha_relayed())
+            })
+        })
+    }
+
     /// Drop the whole peer set (connector stop semantics); sockets/tunnels
     /// owned by the device stay until the device is dropped. The managed
     /// route overlay goes with it (stop semantics — a later map re-applies).
@@ -1923,6 +2178,7 @@ impl WgDevice {
         let had = !self.peers.is_empty() || !self.managed_routes.is_empty();
         self.peers.clear();
         self.managed_routes.clear();
+        self.overlay_dirty = false;
         if had {
             emit("N6_WG_DEVICE|cleared");
         }
@@ -1952,6 +2208,11 @@ impl WgDevice {
             // new path → new campaign (fresh ephemeral; an existing session
             // keeps carrying traffic while the rekey runs — WG semantics)
             self.initiate_handshake(idx, now_ms);
+            // a direct path landing flips this peer's HA tier
+            // (`HaCandidate.relayed`) — re-evaluate at once, on the injected
+            // clock (upstream: a peer state change wakes the route watcher,
+            // `client.go:watchPeerStatusChanges`).
+            self.rebuild_route_overlay(now_ms, "endpoint-updated");
         }
         Ok(())
     }
@@ -2025,6 +2286,10 @@ impl WgDevice {
         p.last_init_ms = None;
         if had_path {
             emit("N11_WG|endpoint-recycled");
+            // the peer's HA tier may have flipped direct→relayed (the carrier
+            // is deliberately kept): the pump tick re-runs the overlay on the
+            // injected clock — this call carries none.
+            self.overlay_dirty = true;
         }
         had_path
     }
@@ -2058,6 +2323,9 @@ impl WgDevice {
         };
         let replaced = self.peers[idx].carrier.is_some();
         self.peers[idx].carrier = Some(carrier);
+        // a relay lane attaching without a direct endpoint flips the peer's HA
+        // tier to relayed; the pump tick re-evaluates on the injected clock
+        self.overlay_dirty = true;
         // 0.0.34 (peer-status lag REPORT §5 F1): `carrier_attached` (per peer
         // in `wg_peers`) and the actual relay lane the UI joins by public key
         // (`peer_relays`) both change here — the attach is an edge (upstream
@@ -2094,6 +2362,8 @@ impl WgDevice {
             // peer has no path unless ICE re-nominates) — one edge.
             crate::status_events::edge("carrier-detach");
             emit_evidence(&carrier_detach_line(pub_key_b64));
+            // relayed peer → no relay bearer: the HA tier may have changed
+            self.overlay_dirty = true;
             true
         } else {
             false
@@ -2114,6 +2384,7 @@ impl WgDevice {
             // every detached peer's facts at once — ONE edge for the whole
             // event (a per-peer burst would coalesce anyway).
             crate::status_events::edge("carrier-detach");
+            self.overlay_dirty = true;
         }
         emit("N13_WG|carrier-detach-all");
     }
@@ -2371,7 +2642,7 @@ impl WgDevice {
                 emit_evidence(&session_established_line(&self.peers[idx].key_b64));
                 // managed-route overlay: a live session re-ranks this peer in
                 // every HA set it belongs to (may switch nets onto it)
-                self.rebuild_route_overlay("session-established");
+                self.rebuild_route_overlay(now_ms, "session-established");
             } else if fresh {
                 // rekey completed: refresh the expiry anchor
                 self.peers[idx].session_established_ms = now_ms;
@@ -2551,6 +2822,17 @@ impl WgDevice {
     /// keepalives, plus one boringtun `update_timers` per peer (rekey/cookie
     /// housekeeping on boringtun's own real clock). Returns datagrams sent.
     pub fn tick(&mut self, now_ms: u64) -> usize {
+        // HA overlay: bearer changes (endpoint recycle / carrier attach-detach)
+        // are mark-only, and a relayed-switch grace runs out on the device
+        // clock. Both re-evaluate here — the counterpart of upstream's
+        // `relayedHold` timer and periodic re-evaluation
+        // (`routemanager/client/client.go:657-676`). No wall-clock read:
+        // `now_ms` is the injected device clock.
+        if self.overlay_dirty {
+            self.rebuild_route_overlay(now_ms, "path-updated");
+        } else if self.relayed_switch_due(now_ms) {
+            self.rebuild_route_overlay(now_ms, "relayed-switch");
+        }
         // N2 P2 (E3): the session-period per-fd send report, on the same
         // rhythm as the N2_TUN_DEST block below (armed-only, so an unarmed
         // session does only this one atomic load).
@@ -2593,7 +2875,7 @@ impl WgDevice {
                 emit_evidence(&session_expired_line(&self.peers[idx].key_b64));
                 // managed-route overlay: the peer just failed — fail its nets
                 // over to another HA candidate (if any)
-                self.rebuild_route_overlay("session-expired");
+                self.rebuild_route_overlay(now_ms, "session-expired");
             }
             // handshake campaign (a path exists — ICE endpoint or relay
             // carrier (N13-D2) — but no LIVE session: never established, OR
@@ -3380,7 +3662,10 @@ impl WgPeerApplier for WgDeviceApplier {    fn apply_peers(&self, peers: &[WgPee
                 preshared_key_b64: None,
             })
             .collect();
-        self.device.lock_poison().set_peers(&specs)
+        // production clock enters at the seam (same rule as `apply_endpoint`);
+        // the selection code itself only ever sees the injected `now_ms`
+        let now = sys::mono_ms();
+        self.device.lock_poison().set_peers(&specs, now)
     }
 
     /// N6: management-issued network routes → device routing table (HA
@@ -3389,7 +3674,8 @@ impl WgPeerApplier for WgDeviceApplier {    fn apply_peers(&self, peers: &[WgPee
         &self,
         routes: &[crate::network_map::ManagedRoute],
     ) -> Result<(), String> {
-        self.device.lock_poison().set_managed_routes(routes)
+        let now = sys::mono_ms();
+        self.device.lock_poison().set_managed_routes(routes, now)
     }
 
     fn clear(&self) {
@@ -5423,7 +5709,7 @@ mod route_overlay_tests {
             d.peers[a].session_established = true;
             d.peers[a].expired = false;
             d.peers[a].session_established_ms = 1;
-            d.rebuild_route_overlay("session-established");
+            d.rebuild_route_overlay(1_000, "session-established");
             assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key_a.clone()))]);
             let idx = d.route([192, 168, 50, 1]).expect("routes via A");
             assert_eq!(d.peers[idx].key_b64, key_a);
@@ -5447,8 +5733,232 @@ mod route_overlay_tests {
         slot.with_device(|d| {
             let a = d.peers.iter().position(|p| p.key_b64 == key_a).expect("peer a");
             d.peers[a].expired = false;
-            d.rebuild_route_overlay("session-established");
+            d.rebuild_route_overlay(1_000, "session-established");
             assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key_a.clone()))]);
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// One relay lane handle for the HA tier/grace tests: selection only asks
+    /// whether a carrier is ATTACHED (`WgPeer::ha_relayed`), so a no-op
+    /// carrier is enough.
+    struct Lane;
+
+    impl WgEgressCarrier for Lane {
+        fn send_datagram(&self, _datagram: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn kind(&self) -> &'static str {
+            "ha-test-lane"
+        }
+    }
+
+    fn lane() -> Arc<dyn WgEgressCarrier> {
+        Arc::new(Lane)
+    }
+
+    fn register_peers(slot: &WgDeviceFeed, keys: &[&str], at_ms: u64) {
+        let specs: Vec<WgPeerSpec> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| WgPeerSpec::new(*key, vec![([100, 108, 1, i as u8 + 1], 32)]))
+            .collect();
+        slot.with_device(|d| d.set_peers(&specs, at_ms)).expect("device").expect("set_peers");
+    }
+
+    /// The comparator's first layer reads the LIVE-session fact; the HA tests
+    /// never need real handshakes.
+    fn mark_live(slot: &WgDeviceFeed, key: &str, at_ms: u64) {
+        slot.with_device(|d| {
+            let idx = d.peers.iter().position(|p| p.key_b64 == key).expect("peer");
+            d.peers[idx].session_established = true;
+            d.peers[idx].expired = false;
+            d.peers[idx].session_established_ms = at_ms;
+        })
+        .expect("device");
+    }
+
+    /// Current selection of the single managed net.
+    fn selection(slot: &WgDeviceFeed) -> Option<String> {
+        slot.with_device(|d| {
+            let selections = d.managed_route_selections();
+            assert_eq!(selections.len(), 1, "fixture: one managed net");
+            selections[0].1.clone()
+        })
+        .expect("device")
+    }
+
+    /// ① Same connection status and metric: the DIRECT candidate outranks the
+    /// relayed one **regardless of public-key order** — the relayed peer here
+    /// sorts first and would win the final stable tie-break layer.
+    #[test]
+    fn ha_direct_candidate_outranks_relayed_peer_regardless_of_key_order() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        assert!(key_a < key_b, "fixture: the relayed peer has the smaller key");
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            // A: relay bearer only. B: direct (ICE endpoint).
+            d.set_carrier(&key_a, lane()).expect("relay lane");
+            d.set_endpoint(&key_b, [10, 77, 0, 2], 51_820, 1_000).expect("direct endpoint");
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(
+            selection(&slot),
+            Some(key_b.clone()),
+            "connected + same metric: direct must beat relayed, key order must not decide"
+        );
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ② The carrier is currently relayed and a DIRECT candidate appears: per
+    /// upstream `relayedSwitchDue` the relayed peer is held for
+    /// [`HA_RELAYED_SWITCH_DELAY_MS`], then the direct candidate takes over.
+    /// A peer that was NEVER direct starts its clock at the first contender.
+    #[test]
+    fn ha_relayed_carrier_switch_waits_for_the_upstream_grace() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        slot.with_device(|d| {
+            d.set_carrier(&key_a, lane()).expect("relay lane");
+            // initial pick: A is the only CONNECTED peer (it never had a direct
+            // endpoint, so its grace clock is not running yet)
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: relayed A carries the net");
+
+        mark_live(&slot, &key_b, 2_000);
+        slot.with_device(|d| {
+            // B's direct path appears: held, not applied
+            d.set_endpoint(&key_b, [10, 77, 0, 2], 51_820, 2_000).expect("direct endpoint");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "the relayed carrier keeps the net while inside the grace window"
+            );
+            // one millisecond before the grace runs out: still held
+            d.tick(2_000 + HA_RELAYED_SWITCH_DELAY_MS - 1);
+            assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key_a.clone()))]);
+            // due on the INJECTED clock: the direct candidate takes over
+            d.tick(2_000 + HA_RELAYED_SWITCH_DELAY_MS);
+            assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key_b.clone()))]);
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_b.clone()));
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ③ Grace runs from the CURRENT peer's drop from direct, not from the
+    /// contender's arrival, and repeated re-evaluations inside the window do
+    /// not jitter the net back onto the direct peer.
+    #[test]
+    fn ha_relayed_grace_counts_from_the_direct_drop_and_does_not_jitter() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        slot.with_device(|d| {
+            d.set_endpoint(&key_a, [10, 77, 0, 1], 51_820, 1_000).expect("direct endpoint");
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "fixture: A is direct and carries the net");
+
+        mark_live(&slot, &key_b, 6_000);
+        // A drops direct → relay at t = 6 s (the carrier is kept, endpoint gone)
+        slot.with_device(|d| {
+            d.recycle_endpoint(&key_a);
+            d.set_carrier(&key_a, lane()).expect("relay lane");
+            d.tick(6_000); // the pump observes the drop on the injected clock
+        })
+        .expect("device");
+        assert_eq!(selection(&slot), Some(key_a.clone()), "the relayed peer still carries the net");
+
+        // B's direct path appears 10 s after the drop
+        slot.with_device(|d| {
+            d.set_endpoint(&key_b, [10, 77, 0, 2], 51_820, 16_000).expect("direct endpoint");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "inside the grace: held"
+            );
+            // repeated re-evaluations during the window (upstream's periodic
+            // re-eval / `relayedHold` re-check): no flip back and forth
+            for at in [17_000u64, 25_000, 35_999] {
+                d.rebuild_route_overlay(at, "ha-reeval");
+                assert_eq!(
+                    d.managed_route_selections(),
+                    vec![(LAN_NET, Some(key_a.clone()))],
+                    "held for the whole grace window (t={at})"
+                );
+            }
+            // 30 s after the DROP (20 s after the contender) the switch is due
+            d.tick(36_000);
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "the clock ran from the direct drop, not from the contender"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// ④ Layer order: a better metric wins BEFORE the direct-over-relayed
+    /// layer — a lower-metric relayed peer beats a direct peer, and a
+    /// better-metric direct candidate replaces a relayed carrier at once (the
+    /// grace only covers relay-ONLY wins).
+    #[test]
+    fn ha_metric_outranks_the_direct_versus_relayed_layer() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x01);
+        let key_b = key32(0x7f);
+        register_peers(&slot, &[key_a.as_str(), key_b.as_str()], 1_000);
+        mark_live(&slot, &key_a, 1_000);
+        mark_live(&slot, &key_b, 1_000);
+        slot.with_device(|d| {
+            d.set_endpoint(&key_a, [10, 77, 0, 1], 51_820, 1_000).expect("direct endpoint");
+            d.set_carrier(&key_b, lane()).expect("relay lane");
+            // A is DIRECT but metric 20; B is RELAYED but metric 10 ⇒ metric
+            // layer decides first
+            d.set_managed_routes(&[lan_route(&key_a, 20), lan_route(&key_b, 10)], 1_000)
+                .expect("managed routes");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_b.clone()))],
+                "metric precedes direct>relayed"
+            );
+            // swap the metrics: the direct candidate now wins on metric, not
+            // only on relay — it replaces the relayed carrier immediately
+            d.set_managed_routes(&[lan_route(&key_a, 10), lan_route(&key_b, 20)], 1_001)
+                .expect("managed routes");
+            assert_eq!(
+                d.managed_route_selections(),
+                vec![(LAN_NET, Some(key_a.clone()))],
+                "a better-metric direct candidate is not delayed by the relay grace"
+            );
         })
         .expect("device");
         for fd in [wg_raw, tun_raw, tun_end] {
@@ -5569,7 +6079,7 @@ mod transfer_tests {
             let mut dev = WgDevice::adopt(test_cfg(&secret), wg_raw, tun).expect("device adopt");
             let specs: Vec<WgPeerSpec> =
                 peers.iter().map(|(k, addr)| peer_spec(k, *addr)).collect();
-            dev.set_peers(&specs).expect("set_peers");
+            dev.set_peers(&specs, 0).expect("set_peers");
             show_panics();
             Dev { dev, key: pub_key, wg_raw, tun_raw: sv[0], tun_end: sv[1] }
         }
@@ -5992,14 +6502,14 @@ mod transfer_tests {
         assert_eq!(devs[0].peer(&kb).tx_bytes, f.len() as u64);
 
         // the same key in the next map snapshot: tunnel (and counters) kept
-        devs[0].dev.set_peers(&[peer_spec(&kb, ADDR_B)]).expect("re-snapshot");
+        devs[0].dev.set_peers(&[peer_spec(&kb, ADDR_B)], now).expect("re-snapshot");
         assert_eq!(devs[0].peer(&kb).tx_bytes, f.len() as u64, "same peer ⇒ same counters");
         assert_eq!(devs[0].peer(&kb).rx_bytes, 0);
 
         // peer replacement: the old WgPeer (and its Tunn) is dropped
-        devs[0].dev.set_peers(&[]).expect("peer removed");
+        devs[0].dev.set_peers(&[], now).expect("peer removed");
         assert!(devs[0].dev.peers().is_empty(), "peer gone");
-        devs[0].dev.set_peers(&[peer_spec(&kb, ADDR_B)]).expect("peer re-added");
+        devs[0].dev.set_peers(&[peer_spec(&kb, ADDR_B)], now).expect("peer re-added");
         let fresh = devs[0].peer(&kb);
         assert_eq!((fresh.tx_bytes, fresh.rx_bytes), (0, 0), "a replaced peer starts at zero");
         assert!(!fresh.session_established, "…with a fresh tunnel");
@@ -6122,7 +6632,7 @@ mod session_expiry_tests {
             let mut dev = WgDevice::adopt(expiry_cfg(&secret), wg_raw, tun).expect("device adopt");
             let specs: Vec<WgPeerSpec> =
                 peers.iter().map(|(k, addr)| peer_spec(k, *addr)).collect();
-            dev.set_peers(&specs).expect("set_peers");
+            dev.set_peers(&specs, 0).expect("set_peers");
             show_panics();
             Dev { dev, key: pub_key, wg_raw, tun_raw: sv[0], tun_end: sv[1] }
         }
@@ -6364,7 +6874,7 @@ mod session_expiry_tests {
         let mut b = Dev::new(0x66, &[(ka.as_str(), ADDR_A)]);
         let mut now = 1_000u64;
         a.dev
-            .set_managed_routes(&[lan_route(&kb, 10), lan_route(&kc, 20)])
+            .set_managed_routes(&[lan_route(&kb, 10), lan_route(&kc, 20)], now)
             .expect("managed routes");
         establish(&mut a, &mut b, &mut now);
         for _ in 0..8 {

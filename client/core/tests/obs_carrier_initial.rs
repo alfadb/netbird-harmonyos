@@ -222,11 +222,14 @@ fn direct_to_carrier_marks_the_never_direct_startup_edge_as_initial() {
     let mut dev = WgDevice::adopt(cfg, wg_raw, tun).expect("device adopt");
     let peer_key =
         netbird_core::wg_device::x25519_public_b64(&b64(&PEER_SECRET)).expect("peer public key");
-    dev.set_peers(&[WgPeerSpec {
-        pub_key_b64: peer_key.clone(),
-        allowed_ips: vec![([10, 77, 0, 2], 32)],
-        preshared_key_b64: None,
-    }])
+    dev.set_peers(
+        &[WgPeerSpec {
+            pub_key_b64: peer_key.clone(),
+            allowed_ips: vec![([10, 77, 0, 2], 32)],
+            preshared_key_b64: None,
+        }],
+        sys::mono_ms(),
+    )
     .expect("register the peer");
     // boringtun's ffi owns the panic hook from the first tunnel on.
     show_panics();

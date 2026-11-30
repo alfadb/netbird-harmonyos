@@ -1589,10 +1589,16 @@ pub fn run_loopback_check(opts: &LoopbackOpts) -> Result<Evidence, String> {
     let mut dev_b = crate::wg_device::WgDevice::adopt(cfg_b, fb, tun_b_fd)
         .map_err(|e| format!("adopt b: {e}"))?;
     dev_a
-        .set_peers(&[crate::wg_device::WgPeerSpec::new(pub_b.clone(), vec![(VPN_B, 32)])])
+        .set_peers(
+            &[crate::wg_device::WgPeerSpec::new(pub_b.clone(), vec![(VPN_B, 32)])],
+            sys::mono_ms(),
+        )
         .map_err(|e| format!("peers a: {e}"))?;
     dev_b
-        .set_peers(&[crate::wg_device::WgPeerSpec::new(pub_a.clone(), vec![(VPN_A, 32)])])
+        .set_peers(
+            &[crate::wg_device::WgPeerSpec::new(pub_a.clone(), vec![(VPN_A, 32)])],
+            sys::mono_ms(),
+        )
         .map_err(|e| format!("peers b: {e}"))?;
 
     // ---- FREEZE (before the session exists — N2-H ordering) ----
