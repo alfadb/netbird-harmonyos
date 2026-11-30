@@ -3,7 +3,7 @@
 use crate::{
     dns_resolver::{error_response, fit_udp_response, DnsDecision, DnsResolverSnapshot},
     dns_transport::{DnsProtocol, DnsRequest, DnsTransport},
-    dns_upstream::DnsUpstream,
+    dns_upstream::{race_staggered, DnsUpstream, GROUP_DEADLINE},
     socket_supply::SocketSupply,
 };
 use hickory_proto::op::ResponseCode;
@@ -579,18 +579,7 @@ async fn race_groups(
     for group in groups {
         let query = query.to_vec();
         let supply = supply.clone();
-        tasks.spawn(async move {
-            let upstream = DnsUpstream::new(supply);
-            for server in group {
-                if let Ok(reply) = upstream.exchange(server, &query, tcp).await {
-                    // Official forward retries SERVFAIL/REFUSED, accepts NXDOMAIN.
-                    if !matches!(reply.wire.get(3).map(|b| b & 15), Some(2 | 5)) {
-                        return Some(reply.wire);
-                    }
-                }
-            }
-            None
-        });
+        tasks.spawn(async move { race_group(supply, group, query, tcp).await });
     }
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some(wire)) = result {
@@ -598,6 +587,44 @@ async fn race_groups(
         }
     }
     None
+}
+/// Official upstream.go:405-460 (@v0.84.0, #8643): the members of one group
+/// race under a single 5 s deadline with staggered starts, instead of strictly
+/// one after another at 4 s each (3 dead servers used to cost 12 s).
+async fn race_group(
+    supply: Arc<SocketSupply>,
+    group: Vec<SocketAddr>,
+    query: Vec<u8>,
+    tcp: bool,
+) -> Option<Vec<u8>> {
+    let len = group.len();
+    // Official upstream.go:407-425 tryRace: a lone member has no group race and
+    // keeps the exchange's own 4 s bound (UpstreamTimeout).
+    if len == 1 {
+        return query_member(&DnsUpstream::new(supply), group[0], &query, tcp).await;
+    }
+    race_staggered(len, GROUP_DEADLINE, move |idx| {
+        let supply = supply.clone();
+        let query = query.clone();
+        let server = group[idx];
+        async move { query_member(&DnsUpstream::new(supply), server, &query, tcp).await }
+    })
+    .await
+}
+/// One member attempt; Official forward retries SERVFAIL/REFUSED and accepts
+/// NXDOMAIN, so only those two rcodes and transport errors count as failures.
+async fn query_member(
+    upstream: &DnsUpstream,
+    server: SocketAddr,
+    query: &[u8],
+    tcp: bool,
+) -> Option<Vec<u8>> {
+    match upstream.exchange(server, query, tcp).await {
+        Ok(reply) if !matches!(reply.wire.get(3).map(|b| b & 15), Some(2 | 5)) => {
+            Some(reply.wire)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

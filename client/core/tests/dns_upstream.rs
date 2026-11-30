@@ -1,10 +1,10 @@
 use netbird_core::socket_supply;
 #[path = "../src/dns_upstream.rs"]
 mod dns_upstream;
-use dns_upstream::{DnsUpstream, DnsUpstreamError};
+use dns_upstream::{race_staggered, DnsUpstream, DnsUpstreamError, GROUP_DEADLINE};
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -384,5 +384,159 @@ async fn supply_deadline_cleans_pending_and_invalid_query_is_rejected() {
             .await
             .unwrap_err(),
         DnsUpstreamError::InvalidQuery
+    );
+}
+
+/// Records when a group attempt future is dropped, so cancellation is visible
+/// without wall-clock waits.
+struct DroppedOnDrop(u8, Arc<Mutex<Vec<u8>>>);
+impl Drop for DroppedOnDrop {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().push(self.0);
+    }
+}
+
+fn sorted(recorded: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    let mut values = recorded.lock().unwrap().clone();
+    values.sort_unstable();
+    values
+}
+
+/// Official upstream.go:100-107,405-460 (@v0.84.0, #8643): one race per group
+/// shares a 5 s deadline and members start `max(5 s / N, 2 s)` apart. Three
+/// dead upstreams therefore fail at 5 s, not after 3x4 s serial attempts.
+#[tokio::test(start_paused = true)]
+async fn a_dead_group_starts_staggered_and_fails_at_the_five_second_deadline() {
+    let start = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let result = race_staggered::<u8, _, _>(3, GROUP_DEADLINE, {
+        let starts = starts.clone();
+        let dropped = dropped.clone();
+        move |idx| {
+            let starts = starts.clone();
+            let dropped = dropped.clone();
+            async move {
+                starts
+                    .lock()
+                    .unwrap()
+                    .push((idx as u8, tokio::time::Instant::now() - start));
+                let _guard = DroppedOnDrop(idx as u8, dropped);
+                std::future::pending::<Option<u8>>().await
+            }
+        }
+    })
+    .await;
+    assert_eq!(result, None, "no member answers");
+    assert_eq!(
+        tokio::time::Instant::now() - start,
+        GROUP_DEADLINE,
+        "the whole group shares one 5 s deadline"
+    );
+    assert_eq!(
+        *starts.lock().unwrap(),
+        vec![
+            (0, Duration::ZERO),
+            (1, Duration::from_secs(2)),
+            (2, Duration::from_secs(4)),
+        ],
+        "members start one stagger share apart, not back to back"
+    );
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sorted(&dropped),
+        vec![0, 1, 2],
+        "the group deadline cancels every in-flight member"
+    );
+}
+
+/// Official upstream.go:405-460: a member is not cancelled when the next one
+/// starts, so a reply slower than the stagger share is still used; the first
+/// usable answer wins and cancels the members still waiting.
+#[tokio::test(start_paused = true)]
+async fn a_slow_first_answer_is_kept_and_a_win_cancels_the_rest() {
+    let start = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let result = race_staggered::<u8, _, _>(2, GROUP_DEADLINE, {
+        let starts = starts.clone();
+        let dropped = dropped.clone();
+        move |idx| {
+            let starts = starts.clone();
+            let dropped = dropped.clone();
+            async move {
+                starts
+                    .lock()
+                    .unwrap()
+                    .push((idx as u8, tokio::time::Instant::now() - start));
+                let _guard = DroppedOnDrop(idx as u8, dropped);
+                if idx == 0 {
+                    // Later than the 2.5 s stagger share: the first member is
+                    // retained instead of being cancelled by the second start.
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    Some(7)
+                } else {
+                    std::future::pending::<Option<u8>>().await
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(result, Some(7), "the slow first answer is used");
+    assert_eq!(
+        tokio::time::Instant::now() - start,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        *starts.lock().unwrap(),
+        vec![(0, Duration::ZERO), (1, Duration::from_millis(2500))],
+        "the second member starts after its stagger share"
+    );
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sorted(&dropped),
+        vec![0, 1],
+        "the winning answer cancels the member still waiting"
+    );
+}
+
+/// Official upstream.go:405-460: a failed member starts the next one at once
+/// (`startNext` on failure), without spending the stagger timer.
+#[tokio::test(start_paused = true)]
+async fn a_failed_member_starts_the_next_one_without_waiting_for_the_stagger() {
+    let start = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let result = race_staggered::<u8, _, _>(3, GROUP_DEADLINE, {
+        let starts = starts.clone();
+        move |idx| {
+            let starts = starts.clone();
+            async move {
+                starts
+                    .lock()
+                    .unwrap()
+                    .push((idx as u8, tokio::time::Instant::now() - start));
+                if idx == 0 {
+                    None
+                } else {
+                    Some(9)
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(result, Some(9));
+    assert_eq!(
+        *starts.lock().unwrap(),
+        vec![(0, Duration::ZERO), (1, Duration::ZERO)],
+        "a failure frees the next slot immediately"
+    );
+    assert_eq!(
+        tokio::time::Instant::now() - start,
+        Duration::ZERO,
+        "no timer is spent on a failure"
     );
 }

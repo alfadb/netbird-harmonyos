@@ -506,6 +506,101 @@ fn groups_race_and_servers_retry_then_preserve_nxdomain() {
     }
     r.stop_and_join();
 }
+/// Official upstream.go:100-107,405-460 (@v0.84.0, #8643): a group shares one
+/// 5 s race deadline instead of 3x4 s serial attempts.
+///
+/// The failure counter is the observable here: the group verdict lands exactly
+/// at the transport's own 5 s request lifetime (dns_transport.rs:39 REQUEST_MS),
+/// so the client's wire sees the transport timeout rather than a late SERVFAIL.
+/// Three serial exchanges would take 12 s to reach the same counter.
+#[test]
+fn three_dead_servers_share_one_group_budget() {
+    let dead: Vec<UdpSocket> = (0..3)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut c = config();
+    c.name_server_groups.push(group(
+        dead.iter().map(|s| s.local_addr().unwrap()).collect(),
+    ));
+    let mut r = runtime(&c);
+    let h = r.handle();
+    let mut client = Client::new();
+    client.send(40, "x.remote.test");
+    let start = Clock::now();
+    while h.stats().failures == 0 {
+        client.tick(&h, 1);
+        assert!(
+            Clock::now() - start < Duration::from_secs(8),
+            "the group never reached a verdict: stats={:?}",
+            h.stats()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let failed_at = start.elapsed();
+    assert!(
+        failed_at <= Duration::from_secs(6),
+        "one group budget, not 3x4 s serial, bounds the verdict: {failed_at:?}"
+    );
+    r.stop_and_join();
+}
+
+/// Official upstream.go:405-460 (@v0.84.0, #8643): a member that fails frees
+/// the next start immediately, so a silent primary no longer costs a full 4 s
+/// before the healthy secondary is asked. Serial (pre-#8643) order would spend
+/// the dead member's whole bound first.
+#[test]
+fn a_silent_primary_does_not_delay_the_healthy_secondary() {
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let healthy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let healthy_address = healthy.local_addr().unwrap();
+    let mock = std::thread::spawn(move || {
+        healthy
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut buffer = [0; 2048];
+        let (n, peer) = healthy.recv_from(&mut buffer).unwrap();
+        let answer = {
+            buffer[2] = 0x81;
+            buffer[3] = 0x80;
+            buffer[7] = 1;
+            let mut reply = buffer[..n].to_vec();
+            reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 9, 8, 7]);
+            reply
+        };
+        healthy.send_to(&answer, peer).unwrap();
+    });
+    let mut c = config();
+    c.name_server_groups.push(group(vec![
+        dead.local_addr().unwrap(),
+        healthy_address,
+    ]));
+    let mut r = runtime(&c);
+    let h = r.handle();
+    let mut client = Client::new();
+    let start = Clock::now();
+    client.send(41, "x.remote.test");
+    let answer = loop {
+        client.tick(&h, 1);
+        if let Some(message) = client.receive().into_iter().find(|m| m.id() == 41) {
+            break message;
+        }
+        assert!(
+            Clock::now() - start < Duration::from_secs(6),
+            "the healthy member was never asked: stats={:?}",
+            h.stats()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(answer.response_code(), ResponseCode::NoError);
+    assert_eq!(answer.answers()[0].data().to_string(), "10.9.8.7");
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4),
+        "the healthy member starts at the 2.5 s stagger share, not after the silent member's 4 s bound: {elapsed:?}"
+    );
+    mock.join().unwrap();
+    r.stop_and_join();
+}
 #[test]
 fn overload_stays_bounded_and_reset_control_is_not_dropped() {
     let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
