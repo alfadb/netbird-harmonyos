@@ -91,6 +91,13 @@ openssl genpkey -algorithm ed25519 -out peer_auth_signing.pem
     记录 `signal: server requires peer authentication (peer-auth-required)`；
     Relay 被关连接并记录 `relay: peer-auth rejected`；Management 登录本身仍成功。
 
+  > 真实 Go Signal 的 `Unauthenticated(16)` 不在 initial headers 里：gRPC-go
+  > 先回 initial headers，状态只在 **trailers**（`x-wiretrustee-peer-registered`
+  > 因此缺失）。客户端在「确认头缺失」这条**失败路径**上会把流读一次
+  > （上限 2 s）以收回该状态，再走既有 `map_grpc_status` 映射成 `Auth{16}`
+  > 并打印上面的诊断；读不到状态或超时才保持原有的 `Parse`（可重试）行为。
+  > 确认头存在时**不读流**，不吞首帧、不增加等待。
+
 ## 4. 回退
 
 peer-auth 的客户端开关只影响「是否上报公钥 / 是否消费 token」，回退是
