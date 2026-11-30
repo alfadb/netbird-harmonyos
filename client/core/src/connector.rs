@@ -1584,15 +1584,7 @@ impl ConnectorSecrets {
     /// raw bytes, NOT base64) ONLY when the switch is on and the key exists;
     /// every other case is the legacy empty set.
     fn peer_key_set(&self) -> PeerKeySet {
-        let auth_pub_key = if self.peer_auth_enabled {
-            self.peer_auth_key
-                .as_ref()
-                .map(|key| key.public_key().to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        PeerKeySet { auth_pub_key, ..Default::default() }
+        peer_login_keys(self.peer_auth_enabled, self.peer_auth_key.as_ref())
     }
 
     /// Parse `{"setup_key": "..."}`. 2026-10-12: the setup key may be absent
@@ -1632,6 +1624,35 @@ impl core::fmt::Debug for ConnectorSecrets {
             .finish()
     }
 }
+
+/// L5: the ONE rule deciding whether a login carries `PeerKeys.authPubKey`.
+///
+/// Switch ON **and** an identity key present ⇒ the 32 raw Ed25519 public-key
+/// bytes (management base64-encodes server-side, `peer_auth.go:25`); every
+/// other combination ⇒ the legacy empty value (no field on the wire). Shared
+/// by the connector's connect login (via [`ConnectorSecrets::peer_key_set`])
+/// and the UI process's interactive login action (`crate::account_auth`), so
+/// the two entry points can never disagree about the switch.
+pub fn peer_login_keys(
+    enabled: bool,
+    key: Option<&crate::peer_auth::PeerAuthKey>,
+) -> PeerKeySet {
+    let auth_pub_key = if enabled {
+        key.map(|key| key.public_key().to_vec()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    PeerKeySet { auth_pub_key, ..Default::default() }
+}
+
+/// L5 diagnostic text — switch ON but the server still issues legacy
+/// credentials (no `authToken`). Not an error: the client keeps the legacy
+/// relay path and says why (Management older than 0.84.0 / no
+/// `peerAuth.signingKeyFile`, or this peer has not registered its
+/// `authPubKey` yet).
+pub const PEER_AUTH_LEGACY_SERVER_DIAG: &str = "connector: peer_auth enabled but server \
+     issued legacy credentials (no authToken) — using the legacy relay token path; the \
+     server has not enabled peer-auth or this client's authPubKey is not yet registered";
 
 // ---------------------------------------------------------------------------
 // shared state + status
@@ -1959,6 +1980,12 @@ struct ConnectorShared {
     /// (`authToken` bound token vs the legacy two fields). `false` keeps the
     /// pre-L2 behavior byte for byte.
     peer_auth_enabled: bool,
+    /// L5 diagnostics: the generation actually HAS a peer-auth identity key
+    /// (config `peer_auth_key` present AND the switch on). A boolean fact
+    /// only — never the key. Distinct from [`Self::peer_auth_enabled`]: the
+    /// start config refuses enabled-without-key, but test constructions may
+    /// reach this type directly.
+    peer_auth_has_key: bool,
     /// N13-D1: LOCAL WG public key + injected seams (set at spawn; `None`
     /// = relay never attachable).
     relay_attach: Option<RelayAttach>,
@@ -2207,6 +2234,14 @@ struct RelaySlot {
     /// gated by `relay_enabled` exactly as before. URLs only — the relay
     /// token never enters this slot (credential discipline).
     advertised_urls: Vec<String>,
+    /// L5 diagnostics: the LAST `NetbirdConfig.relay` advertised a bound
+    /// `authToken` (whether or not the switch consumed it). A boolean fact
+    /// only — the token itself never enters this slot.
+    bound_token_present: bool,
+    /// L5 diagnostics: the protocol version the credential most recently
+    /// installed into this slot advertises (v1 legacy / v2 bound). `None` =
+    /// no client installed yet or torn down (cleared on stop/drop).
+    credential_protocol: Option<crate::relay::ProtocolVersion>,
 }
 
 impl ConnectorShared {
@@ -2231,6 +2266,9 @@ impl ConnectorShared {
             relay_attach,
             RouteSelector::new(),
             peer_auth_enabled,
+            // test-only constructor: an enabled generation always carries its
+            // identity key in these tests (the real start config enforces it).
+            peer_auth_enabled,
         )
     }
 
@@ -2247,6 +2285,7 @@ impl ConnectorShared {
             relay_attach,
             route_selection,
             false,
+            false,
         )
     }
 
@@ -2258,6 +2297,7 @@ impl ConnectorShared {
         relay_attach: Option<RelayAttach>,
         route_selection: RouteSelector,
         peer_auth_enabled: bool,
+        peer_auth_has_key: bool,
     ) -> Self {
         let relay_enabled = relay_attach.is_some();
         ConnectorShared {
@@ -2294,6 +2334,7 @@ impl ConnectorShared {
             signal: std::sync::OnceLock::new(),
             relay_enabled,
             peer_auth_enabled,
+            peer_auth_has_key,
             relay_attach,
             relay: Mutex::new(RelaySlot::default()),
             relay_carrier: Arc::new(std::sync::OnceLock::new()),
@@ -2945,6 +2986,9 @@ impl ConnectorShared {
         let Some(attach) = self.relay_attach.as_ref() else {
             return;
         };
+        // L5 diagnostics: a purely boolean fact about the LAST advertised
+        // relay config — recorded whether or not the switch consumes it.
+        self.relay.lock_poison().bound_token_present = !relay.auth_token.is_empty();
         if relay.urls.is_empty() {
             self.relay_drop("relay-urls-empty");
             return;
@@ -3030,10 +3074,7 @@ impl ConnectorShared {
                 );
                 return None;
             }
-            hilog::emit(
-                "connector: peer_auth_enabled but server sent no bound token — \
-                 using the legacy relay token path",
-            );
+            hilog::emit(PEER_AUTH_LEGACY_SERVER_DIAG);
         } else if !relay.auth_token.is_empty() {
             hilog::emit(
                 "connector: authToken present but peer_auth_enabled=false — ignoring it, \
@@ -3052,13 +3093,20 @@ impl ConnectorShared {
         credential: crate::relay_client::RelayCredential,
     ) {
         let mut slot = self.relay.lock_poison();
+        // L5 diagnostics: the ADVERTISED protocol of the credential in use
+        // (never the token itself). Recorded only when a client is actually
+        // installed, and cleared on teardown — a failed start never claims a
+        // protocol.
+        let protocol = credential.protocol_version();
         match slot.client.as_ref() {
             Some(client) if slot.urls == relay.urls && client.state() == crate::relay_client::RelayState::Dead => {
                 slot.client = None;
+                slot.credential_protocol = None;
                 slot.urls = relay.urls.clone();
                 match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit("connector: dead relay client restarted (same urls)");
                     }
                     Err(e) => hilog::emit(&format!(
@@ -3068,6 +3116,7 @@ impl ConnectorShared {
             }
             Some(client) if slot.urls == relay.urls => {
                 client.update_credential(credential);
+                slot.credential_protocol = Some(protocol);
                 hilog::emit(&format!(
                     "connector: relay token refreshed (urls={})",
                     slot.urls.len()
@@ -3078,10 +3127,12 @@ impl ConnectorShared {
                 client.stop();
                 hilog::emit("connector: relay urls changed — restarting relay client");
                 slot.client = None;
+                slot.credential_protocol = None;
                 slot.urls = relay.urls.clone();
                 match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit(&format!(
                             "connector: relay client restarted (urls={})",
                             relay.urls.len()
@@ -3097,6 +3148,7 @@ impl ConnectorShared {
                 match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit(&format!(
                             "connector: relay client started (urls={})",
                             relay.urls.len()
@@ -3140,6 +3192,7 @@ impl ConnectorShared {
             hilog::emit(&format!("connector: relay client stopped ({why})"));
         }
         slot.urls.clear();
+        slot.credential_protocol = None;
     }
 
     /// 撤销清理 (N13 plan §4: 「注销/destroy 后 WSS 必须消失，不得留出站连
@@ -3150,11 +3203,12 @@ impl ConnectorShared {
     /// with it (no reachable bearer, no residual outbound connection).
     fn stop_relay(&self) {
         {
-            let slot = self.relay.lock_poison();
+            let mut slot = self.relay.lock_poison();
             if let Some(client) = slot.client.as_ref() {
                 client.stop();
                 hilog::emit("connector: relay client stopped (connector teardown)");
             }
+            slot.credential_protocol = None;
         }
         if let Some(carrier) = self.relay_carrier.get() {
             carrier.shutdown();
@@ -3290,6 +3344,24 @@ impl ConnectorShared {
             ),
             last_error_class: stats.last_error_class.map(|c| relay_error_class_token(c).to_string()),
             current_url: stats.current_url.clone(),
+        }
+    }
+
+    /// L5: booleans + one enum token describing peer-auth state. Non-blocking
+    /// (`try_lock`): a busy relay leaf leaves the two relay-derived fields
+    /// unknown (`null`), never fabricated.
+    fn peer_auth_snapshot(&self) -> PeerAuthSnapshot {
+        let relay = try_lock_poison(&self.relay);
+        PeerAuthSnapshot {
+            enabled: self.peer_auth_enabled,
+            has_key: self.peer_auth_has_key,
+            bound_token_present: relay.as_ref().map(|slot| slot.bound_token_present),
+            relay_protocol: relay.as_ref().and_then(|slot| {
+                slot.credential_protocol.map(|version| match version {
+                    crate::relay::ProtocolVersion::V1 => "v1",
+                    crate::relay::ProtocolVersion::V2 => "v2",
+                })
+            }),
         }
     }
 
@@ -7356,6 +7428,7 @@ impl ConnectorHandle {
             relay_attach,
             route_selection,
             peer_auth_enabled,
+            peer_auth_enabled && secrets.peer_auth_key.is_some(),
         ));
         // 证书姿态 S2：配置了 `cert_store_dir` 就打开只读证书存储，挂到共享
         // 状态上供 S3 取用。这里**只读**，不调 `proofs`、不发任何东西（S3）。
@@ -7747,6 +7820,8 @@ impl ConnectorHandle {
                 snap.relay_foreign = Some(0);
             }
         }
+        // leaf 7: the relay slot — the credential FORM only (never the token).
+        snap.peer_auth = Some(self.shared.peer_auth_snapshot());
     }
 
     /// The `connector_network_config()` JSON document (read-only snapshot of
@@ -9505,6 +9580,22 @@ pub fn connector_status_revision_json() -> String {
 /// collected — see the locking note on [`connector_resource_status_json`].
 const WG_NOT_COLLECTED_JSON: &str = "{\"available\":false,\"reason\":\"not-collected\"}";
 
+/// L5 peer-auth diagnostics: booleans and one enum token ONLY — never the
+/// identity key, the bound token or any signature material.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PeerAuthSnapshot {
+    /// The start config's `peer_auth_enabled` switch (fixed per generation).
+    enabled: bool,
+    /// The generation has an identity key (switch on + `peer_auth_key`).
+    has_key: bool,
+    /// `None` = the relay slot was busy at read time (unknown). `false` =
+    /// the last advertised relay config carried no bound `authToken`.
+    bound_token_present: Option<bool>,
+    /// `Some("v1"|"v2")` = the protocol the installed credential advertises;
+    /// `None` = no relay client, or the relay slot was busy.
+    relay_protocol: Option<&'static str>,
+}
+
 /// 006: every scalar `connector_resource_status()` carries. An `Option` field
 /// is "could not be read right now" and renders as JSON `null`; a present
 /// value is measured OR known-disposed. NOTHING here is a key, URL, fd, id or
@@ -9542,6 +9633,9 @@ struct ResourceSnapshot {
     relay_foreign: Option<usize>,
     /// `None` = the DNS lookup map was busy.
     dns_pending: Option<usize>,
+    /// L5: `None` = the global connector slot was busy → even the switch is
+    /// unknown. `Some(default)` with `present:false` = a known disposed state.
+    peer_auth: Option<PeerAuthSnapshot>,
 }
 
 /// `"key":<n>` or `"key":null` (unknown).
@@ -9571,7 +9665,7 @@ fn jstr_opt(key: &str, v: Option<&str>) -> String {
 impl ResourceSnapshot {
     fn to_json(&self) -> String {
         format!(
-            "{{{},{},{},{},{},{},{},{}}}",
+            "{{{},{},{},{},{},{},{},{},{}}}",
             jbool("ok", true),
             format!("\"connector\":{}", self.connector_json()),
             format!("\"ice\":{}", self.ice_json()),
@@ -9580,6 +9674,7 @@ impl ResourceSnapshot {
             format!("\"relay_carrier\":{}", self.relay_json()),
             format!("\"dns_lookups\":{}", self.dns_json()),
             format!("\"wg\":{}", WG_NOT_COLLECTED_JSON),
+            format!("\"peer_auth\":{}", self.peer_auth_json()),
         )
     }
 
@@ -9640,6 +9735,24 @@ impl ResourceSnapshot {
     fn dns_json(&self) -> String {
         format!("{{{}}}", jnum_opt("pending_receivers", self.dns_pending.map(|n| n as u64)))
     }
+
+    /// L5: the peer-auth diagnostics section. All four fields are `null` only
+    /// while the global connector slot was busy (unknown); a disposed state is
+    /// an honest switch-off with no relay credential.
+    fn peer_auth_json(&self) -> String {
+        match self.peer_auth {
+            None => "{\"enabled\":null,\"has_key\":null,\"bound_token_present\":null,\
+                     \"relay_protocol\":null}"
+                .to_string(),
+            Some(peer_auth) => format!(
+                "{{{},{},{},{}}}",
+                jbool("enabled", peer_auth.enabled),
+                jbool("has_key", peer_auth.has_key),
+                jbool_opt("bound_token_present", peer_auth.bound_token_present),
+                jstr_opt("relay_protocol", peer_auth.relay_protocol),
+            ),
+        }
+    }
 }
 
 /// 006: gather the resource snapshot with NON-BLOCKING probes only. The two
@@ -9681,6 +9794,13 @@ fn connector_resource_probe() -> ResourceSnapshot {
                 snap.relay_lanes = Some(0);
                 snap.relay_pending_opens = Some(0);
                 snap.relay_foreign = Some(0);
+                // L5: no connector is an honest switch-off, not an unknown.
+                snap.peer_auth = Some(PeerAuthSnapshot {
+                    enabled: false,
+                    has_key: false,
+                    bound_token_present: Some(false),
+                    relay_protocol: None,
+                });
             }
         }
     }
@@ -9717,6 +9837,8 @@ fn connector_resource_probe() -> ResourceSnapshot {
 ///  "relay_carrier":{"available":bool,"attached_lanes":n|null,
 ///                   "pending_opens":n|null,"foreign_clients":n|null},
 ///  "dns_lookups":{"pending_receivers":n|null},
+///  "peer_auth":{"enabled":bool|null,"has_key":bool|null,
+///               "bound_token_present":bool|null,"relay_protocol":"v1"|"v2"|null},
 ///  "wg":{"available":false,"reason":"not-collected"}}
 /// ```
 /// - `connector.present` — `null` = the global connector slot was busy;
@@ -9764,6 +9886,14 @@ fn connector_resource_probe() -> ResourceSnapshot {
 ///   still registered (unpolled); read INDEPENDENTLY of the connector slot.
 ///   This is a depth, NOT evidence of a leak: an unpolled entry disappears on
 ///   the next poll or on `physical_network_changed`.
+/// - `peer_auth` — L5 peer-auth diagnostics: the start switch (`enabled`),
+///   whether this generation has an identity key (`has_key`), whether the last
+///   advertised relay config carried a bound `authToken`
+///   (`bound_token_present`), and the protocol version the installed relay
+///   credential advertises (`relay_protocol`). Booleans and one enum token
+///   only — **never** the key, the token or any signature bytes. `present:false`
+///   is an honest switch-off with no credential; `null` means the global
+///   connector slot (or the relay leaf) was busy at read time.
 /// - No field carries a peer key, a relay URL, an fd number, a request id or
 ///   any secret — counts only.
 pub fn connector_resource_status_json() -> String {
@@ -11078,6 +11208,7 @@ mod tests {
             relay_pending_opens: Some(2),
             relay_foreign: Some(0),
             dns_pending: None,
+            peer_auth: None,
         };
         assert_eq!(
             unmeasured.to_json(),
@@ -11091,7 +11222,9 @@ mod tests {
              \"relay_carrier\":{\"available\":true,\"attached_lanes\":null,\"pending_opens\":2,\
              \"foreign_clients\":0},\
              \"dns_lookups\":{\"pending_receivers\":null},\
-             \"wg\":{\"available\":false,\"reason\":\"not-collected\"}}"
+             \"wg\":{\"available\":false,\"reason\":\"not-collected\"},\
+             \"peer_auth\":{\"enabled\":null,\"has_key\":null,\
+             \"bound_token_present\":null,\"relay_protocol\":null}}"
         );
     }
 
@@ -11238,6 +11371,64 @@ mod tests {
         );
         let err = ConnectorConfig::from_json(&bad).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
+    }
+
+    /// L5: the resource snapshot's `peer_auth` section has exactly two
+    /// renderable states — switch off (legacy) and switch on with a key and a
+    /// bound credential — and neither carries key/token material.
+    #[test]
+    fn peer_auth_diagnostics_two_states_without_material() {
+        let render = |snap: PeerAuthSnapshot| {
+            ResourceSnapshot { peer_auth: Some(snap), ..Default::default() }.peer_auth_json()
+        };
+
+        // OFF: no switch, no key, no bound token, no relay credential.
+        let off = ConnectorShared::new_with_peer_auth(false, None, false);
+        let off_snap = off.peer_auth_snapshot();
+        assert_eq!(
+            off_snap,
+            PeerAuthSnapshot {
+                enabled: false,
+                has_key: false,
+                bound_token_present: Some(false),
+                relay_protocol: None,
+            }
+        );
+        assert_eq!(
+            render(off_snap),
+            "{\"enabled\":false,\"has_key\":false,\
+             \"bound_token_present\":false,\"relay_protocol\":null}"
+        );
+
+        // ON + key + a v2 bound credential installed (slot state only: this
+        // unit test does not dial a relay).
+        let on = ConnectorShared::new_with_peer_auth(false, None, true);
+        {
+            let mut slot = on.relay.lock_poison();
+            slot.bound_token_present = true;
+            slot.credential_protocol = Some(crate::relay::ProtocolVersion::V2);
+        }
+        let on_snap = on.peer_auth_snapshot();
+        assert!(on_snap.enabled);
+        assert!(on_snap.has_key);
+        assert_eq!(on_snap.bound_token_present, Some(true));
+        assert_eq!(on_snap.relay_protocol, Some("v2"));
+        let json = render(on_snap);
+        // Booleans / the enum token only: no key, no token, no signature.
+        for absent in ["PRIVATE KEY", "authToken", "signature", "bound_token\""] {
+            assert!(!json.contains(absent), "diagnostics leaked `{absent}`: {json}");
+        }
+        assert!(json.contains("\"relay_protocol\":\"v2\""), "{json}");
+
+        // Legacy credential form renders v1.
+        let on = ConnectorShared::new_with_peer_auth(false, None, true);
+        on.relay.lock_poison().credential_protocol = Some(crate::relay::ProtocolVersion::V1);
+        assert_eq!(on.peer_auth_snapshot().relay_protocol, Some("v1"));
+
+        // L5 diagnostic text: switch on + a server that still issues legacy
+        // credentials must say so (not an error; the path stays legacy).
+        assert!(PEER_AUTH_LEGACY_SERVER_DIAG
+            .contains("peer_auth enabled but server issued legacy credentials"));
     }
 
     // L2: peer-auth 开关 —— 默认 false；true 必须与密钥同配；重复键拒绝。

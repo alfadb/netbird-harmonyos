@@ -148,7 +148,8 @@ fn resource_status_snapshot_cold_start_stop_restart_and_strict_shape() {
     let cold = parse_json(&cold_doc);
     assert_eq!(
         cold.keys().join(","),
-        "connector,dns_lookups,ice,ice_sockets,ok,relay_carrier,socket_supply,wg"
+        "connector,dns_lookups,ice,ice_sockets,ok,peer_auth,relay_carrier,\
+         socket_supply,wg"
     );
     assert!(cold.at("ok").bool_of());
 
@@ -206,6 +207,18 @@ fn resource_status_snapshot_cold_start_stop_restart_and_strict_shape() {
     assert_eq!(wg.keys().join(","), "available,reason");
     assert!(!wg.at("available").bool_of());
     assert_eq!(wg.at("reason").str_of(), "not-collected");
+
+    // L5 peer-auth diagnostics: a KNOWN disposed state — switch off, no key,
+    // no bound token, no relay credential. Booleans + one enum token only.
+    let peer_auth = cold.at("peer_auth");
+    assert_eq!(
+        peer_auth.keys().join(","),
+        "bound_token_present,enabled,has_key,relay_protocol"
+    );
+    assert!(!peer_auth.at("enabled").bool_of());
+    assert!(!peer_auth.at("has_key").bool_of());
+    assert!(!peer_auth.at("bound_token_present").bool_of());
+    assert!(peer_auth.at("relay_protocol").is_null());
     // Evidence: the exact documents (visible with `-- --nocapture`).
     println!("[006 cold] {cold_doc}");
 
@@ -262,6 +275,13 @@ fn resource_status_snapshot_cold_start_stop_restart_and_strict_shape() {
     assert_eq!(relay.at("attached_lanes").uint_of(), 0);
     assert_eq!(relay.at("pending_opens").uint_of(), 0);
     assert_eq!(relay.at("foreign_clients").uint_of(), 0);
+
+    // The start config has no peer-auth switch and the relay opt-in is off.
+    let peer_auth = running.at("peer_auth");
+    assert!(!peer_auth.at("enabled").bool_of());
+    assert!(!peer_auth.at("has_key").bool_of());
+    assert!(!peer_auth.at("bound_token_present").bool_of());
+    assert!(peer_auth.at("relay_protocol").is_null());
     println!("[006 running] {running_doc}");
 
     // -----------------------------------------------------------------------
@@ -346,7 +366,7 @@ fn resource_status_snapshot_cold_start_stop_restart_and_strict_shape() {
             "private_key",
             "setup_key",
             "jwt",
-            "token",
+            "\"token\":",
             "pub_key",
             "://",
             "\"fd\"",
