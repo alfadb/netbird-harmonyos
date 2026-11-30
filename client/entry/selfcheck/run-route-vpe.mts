@@ -385,19 +385,31 @@ try {
     // placeholders (nothing injected), while the DRIVEN start config carries the
     // REAL values the bundleManager/deviceInfo stubs answer. Everything else is
     // still the same document, byte for byte.
+    // S4 certificate posture: the start leg ALSO injects the app-private cert
+    // store directory (device.cert_store_dir) — a shell-side injection exactly
+    // like the identity, so it is dropped for the byte-for-byte comparison and
+    // asserted on its own in S2c-2.
     check('S2b the two-argument call still emits the historical placeholder identity',
       baseline['netbird_version'] === '0.1.0' && baseline['os_version'] === 'unknown',
       JSON.stringify({ netbird_version: baseline['netbird_version'],
         os_version: baseline['os_version'] }));
-    const withoutIdentity = (doc: Record<string, unknown>): string => {
+    const withoutInjected = (doc: Record<string, unknown>): string => {
       const copy: Record<string, unknown> = { ...doc };
       delete copy['netbird_version'];
       delete copy['os_version'];
+      delete copy['cert_store_dir'];
       return JSON.stringify(copy);
     };
-    check('S2c apart from the injected identity the start config is BYTE-IDENTICAL to the two-argument JSON',
-      config !== undefined && withoutIdentity(config) === withoutIdentity(baseline),
-      JSON.stringify({ got: withoutIdentity(config ?? {}), want: withoutIdentity(baseline) }));
+    check('S2c apart from the injected identity + cert store path the start config is ' +
+      'BYTE-IDENTICAL to the two-argument JSON',
+      config !== undefined && withoutInjected(config) === withoutInjected(baseline),
+      JSON.stringify({ got: withoutInjected(config ?? {}), want: withoutInjected(baseline) }));
+    check('S2c-2 the start config names the shared filesDir cert store, appended LAST',
+      config !== undefined &&
+      config['cert_store_dir'] === `${FILES_DIR}/netbird-cert-store` &&
+      Object.keys(config)[Object.keys(config).length - 1] === 'cert_store_dir' &&
+      !Object.prototype.hasOwnProperty.call(baseline, 'cert_store_dir'),
+      JSON.stringify({ cert_store_dir: config?.['cert_store_dir'] }));
     check('S2d the start config carries the REAL runtime identity, not the placeholders',
       config !== undefined && config['netbird_version'] === '0.0.49' &&
       config['os_version'] === '7.0.0.107',

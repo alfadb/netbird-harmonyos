@@ -549,6 +549,22 @@ export interface DeviceConfigFile {
   // on unless explicitly opted out. Parsed leniently below: only the exact
   // boolean false disables it; missing/true/non-boolean stays enabled.
   relay_enabled?: boolean;
+  // S4 certificate posture (`cert_store_dir`, optional — absent/empty keeps
+  // every pre-existing config document BYTE-IDENTICAL): the ABSOLUTE path of
+  // the app-private directory the enterprise delivers the posture material to
+  // (`<filesDir>/netbird-cert-store`, shared by the UIAbility and the
+  // VpnExtension). Layout follows the core's certproof store (spec:
+  // artifacts/upstream-eval-2026-11-30/spec-cert-posture.md §3.1 / §5 S4):
+  // one leaf-first PEM certificate chain plus its PKCS#8 private key, either
+  // in the SAME file or as a sibling `<name>.key`. The shell only hands the
+  // PATH over — it never creates the directory, lists it or reads its files,
+  // and a missing/empty directory simply means "no certificate candidate"
+  // (the core does not error on it). SENSITIVE MATERIAL: the private key is
+  // PLAINTEXT inside the app sandbox — the exact same discipline as the
+  // Setup Key / persistent device key (docs/n3-shell-integration-notes.md,
+  // "凭据读取（开发期做法、非安全存储）"): never logged, never echoed, never
+  // persisted by this module.
+  cert_store_dir?: string;
 }
 
 // Read one UTF-8 text file from the app private directory. Throws on
@@ -711,6 +727,16 @@ export function buildConnectorConfigJson(device: DeviceConfigFile,
   // Appended last so the key order of every existing field is untouched.
   if (routeSelection !== undefined && routeSelection !== null) {
     cfg['route_selection'] = routeSelection;
+  }
+  // S4 certificate posture: the shell-injected cert store directory (an
+  // absolute path). Written LAST and ONLY for a non-empty value, so an
+  // absent/empty field keeps every pre-existing output byte-for-byte
+  // unchanged (pinned by client/entry/selfcheck/run-relay-flag.mts). The
+  // key's absence is meaningful: the core then scans nothing and reports no
+  // certificate candidate — it never errors on a missing/empty directory,
+  // and the shell neither creates nor reads that directory.
+  if (device.cert_store_dir !== undefined && device.cert_store_dir.length > 0) {
+    cfg['cert_store_dir'] = device.cert_store_dir;
   }
   return JSON.stringify(cfg);
 }
