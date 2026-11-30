@@ -100,7 +100,7 @@
 
 纯逻辑核心（文件名与轮转顺序、记录与 marker 格式、字段白名单与脱敏、注入防护、行长边界、队列语义、导出白名单与上限）由宿主侧 selfcheck 校验，无需设备：`client/entry/selfcheck/run-diagnostics.mts`、`run-log-export.mts`、`run-system-events.mts`。
 
-006 桥面另有 `client/entry/selfcheck/run-phone-log.mts`：它用假的原生文档跑**真实的**渲染器与记录构造器，钉住 `native_resource_sample` 与 `vpn_destroy_phase` 的事件名、字段白名单、两段 `stage`/`seq` 语义、22 个叶子一个不丢、以及每段都在行长上限内（不会被静默截断）。
+006 桥面另有 `client/entry/selfcheck/run-phone-log.mts`：它用假的原生文档跑**真实的**渲染器与记录构造器，钉住 `native_resource_sample` 与 `vpn_destroy_phase` 的事件名、字段白名单、三段 `stage`/`seq` 语义、26 个叶子一个不丢、以及每段都在行长上限内（不会被静默截断）。
 
 0.0.14 的增量同样由宿主侧钉住：`run-diagnostics.mts` 校验 `vmdata_kb` / `vmstk_kb` / `rss_shmem_kb` 键表与满样本行长、`mem_detail` 的第 10 拍节奏（前 9 拍与 mem_sample 都不带详情键）、异步 PSS 与 Rust 读取器的解析 / `na` 规则、挂起的 PSS 不改 single-flight 且不错拍、UI 角色四个 rust 键为 `na`、以及“详情失败每次运行只说一次”；`run-phone-log.mts` 校验 `nativeAllocStats()` 的形状检查与 `undefined`（不抛）分支，以及 VPN 侧把该读取器作为 `startDiagnostics` 第 4 个参数注入、`vpn_memory_level` 里程碑的字面量与“不释放内存”。
 
@@ -118,7 +118,7 @@ native `phone_log` 已注册 NAPI 导出（`phone_log_configure` / `append` / `s
 - VPN 进程：`NetBirdVpnExtensionAbility.startDiagnosticsLogTee` 调用 `startDiagnostics(filesDir, 'vpn', ...)` 与 `startSystemEvents('vpn', ...)`；0.0.14 起第 4 个参数传入 `() => nativeAllocStats()`（`alloc_stats` 的 Rust 堆读取器），UI 进程不传该参数。
 - 内存压力：`EntryAbility.onMemoryLevel` 写 `ui_memory_level`，`NetBirdVpnExtensionAbility.onMemoryLevel` 写 `vpn_memory_level`（`stage=platform`，`state` 为 `AbilityConstant.MemoryLevel` 的数值）；两侧都只记录，不释放内存。
 - 日志导出：`Index.ets` 经 `NetBirdLogExport.exportDiagnostics` 触发（用户动作，落点由系统文件选择器给出）。
-- VPN 进程 006 原生资源快照：`NetBirdVpnExtensionAbility.sampleNativeResourceStatus` 挂在**已有的** 60 s 状态节拍上（`samplePhoneLogStatus` 尾调用，无第二个定时器），经 `NetBirdConnector.connectorResourceStatus` / `nativeResourceSample` 读取原生 `connector_resource_status()`，每个 60 s 写**两条** `native_resource_sample`（`stage=connector|seq=1`、`stage=transport|seq=2`）；原生文档不可读时整份 `null` → 每个叶子写 `na`。
+- VPN 进程 006 原生资源快照：`NetBirdVpnExtensionAbility.sampleNativeResourceStatus` 挂在**已有的** 60 s 状态节拍上（`samplePhoneLogStatus` 尾调用，无第二个定时器），经 `NetBirdConnector.connectorResourceStatus` / `nativeResourceSample` 读取原生 `connector_resource_status()`，每个 60 s 写**三条** `native_resource_sample`（`stage=connector|seq=1`、`stage=transport|seq=2`、`stage=peer_auth|seq=3`）；第三条是 L5 peer-auth 的四个叶子（`peer_auth_enabled` / `peer_auth_has_key` / `peer_auth_bound_token` / `peer_auth_relay_protocol`，只有布尔与 `v1|v2` 协议 token，绝不含密钥 / token 材料）；原生文档不可读时整份 `null` → 每个叶子写 `na`。
 - 后台保活（0.0.19 实验）：`EntryAbility.onCreate` 在诊断写入器打开之后调用 `registerKeepAlive(this.context)` 注册三个长时任务回调，`onDestroy` 先 `unregisterKeepAlive()` 再尽力 `stopKeepAlive(...)`；开关值、裁决与平台调用分别落在 `NetBirdKeepAliveStore` / `NetBirdKeepAlivePolicy` / `NetBirdKeepAliveService`，接入点仍是页面已有的 2 s 轮询（无第二个定时器）。详见 §1.11。
 
 ### 1.11 后台保活（0.0.19 实验版，方案 A）：`ui_bg_task` 与设置开关；0.0.20 后台自动重连与宽限期
