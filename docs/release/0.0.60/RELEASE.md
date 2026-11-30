@@ -122,8 +122,20 @@ phone connected peers=19 wg=11    sig=True relay=ready reconn=0 relay_reconn=0
 - 手机后台保活：19:10:10 按 Home 转后台后，`ui_bg_task reason=vpn-active result=ok stage=refresh` 每 ~31 s 一条持续到窗口结束，两进程存活、VPN 仍 connected。
 - 平台噪音 `file_api: Failed to unlink with path ret -2` 在 hilog 约 1 分钟窗口内 5 条，与状态落盘同节拍，0.0.59 既有。
 
-### V5 切网 —— ⏸ 未做（需人工）
-hdc 与控制在同一条 Wi-Fi 上，禁用即失联，未执行；判据与首轮一致（恢复到 `signal registered` + 首个 wg 会话的秒数）。
+### V5 切网收敛 —— ✅ 人工切网一次（PC，同一 Wi-Fi 断开→重连）
+自动切网未做（hdc 与控制走同一条 Wi-Fi）；用户于 19:36 在 PC 上手动断开再重连同一 Wi-Fi（内网 IP 与公网 srflx 均未变，`net_id 310→553`、`epoch 0→2`，无 `host-resumed`）。时间线（`netbird-vpn.log`）：
+
+| 阶段 | 时刻 | 相对切网检测 |
+|---|---|---|
+| 最后成功 DNS → 断流检测（`state -> reconnecting`） | 19:36:24.648 → 33.274 | 检测滞后 14.3 s（期间 5 次 `login attempt failed (network)`） |
+| **切网检测**（`vpn_net_switch mode=redial trigger=netCapabilitiesChange`） | **19:36:47.568** | 0 |
+| 恢复链第 1 遍（wg-open/protect/feed/mgmt-address/dns-feed/ice-mux，66 ms） | 47.670–47.736 | +0.1 s |
+| login ok → `state -> connected` | 48.155 → **48.682** | **+1.114 s** |
+| 恢复链第 2 遍（新 mux `replaced=1`）→ 19×`ice-mux-replaced` 全拆 → `vpn_net_recovered` | 49.910 → **50.022** | +2.454 s |
+| 首个稳定 peer 会话（carrier）/ 首个 ICE direct | 50.241 / 51.149 | +2.673 s / +3.581 s |
+| `peers_online` 回到 12 | **59.198** | **+11.630 s** |
+
+全程 `panicked=0`、peer-auth rejected=0、write_timeout=0、relay_dead=0、recovery_abort=0；**19/19 旧会话全部重协商**（physical-network-change 拆 19 + ice-mux-replaced 再拆 19）。两个待核的观察：① 恢复链跑了两遍，第 2 遍把第 1 遍刚建好的会话全部拆掉（在线数 1→0→12），疑为 `netCapabilitiesChange` 两次事件各触发一次；② 断流检测到切网检测滞后 14.3 s。这两项是 D7「切网引擎反应」（上游 #8288：保留引擎、只标记有证据失效的 P2P）是否跟进的决策依据。证据：`artifacts/diag-20261130-pc/netswitch/`（`RESULT.md`、`key-lines.txt`、`netbird-vpn.log`）。
 
 ### V6 DNS 组观测 —— ✅ 双端有数据
 - PC（822e3fa，窗口内 148 条 `dns:group-`，约 9 行/分钟，不刷屏）：`group-start` 26 条（`upstreams=2|stagger_ms=2500|deadline_ms=5000`）、`group-member` 50、`group-summary` 46（`first_win` 1–9、`deadline=0`、`stagger_ms=2500`、`deadline_ms=5000`）、`group-verdict` 26（24 条 `all-failed`，total 6–10 ms、成员全 servfail 的快速失败；2 条 `first-win` 慢组 ≥250 ms）。全部行无 IP/域名/长 token。
@@ -133,7 +145,7 @@ hdc 与控制在同一条 Wi-Fi 上，禁用即失联，未执行；判据与首
 ## 4. 已知限制与待办
 
 - **PC 窗口需人工叫出（环境事实，非缺陷）**：PC 当前处于「只显示上半屏」状态（桌面画布 2472×3296、可见 2472×1608），`aa start` 只拉起 ability 不创建窗口；把 NetBird 窗口叫出来后连接与 V2 采样均正常。以后从 shell 免手工操作重连需要先让窗口处于可见状态。
-- **V5 切网收敛**：仍不做自动切网，需人工切网测量。
+- **V5 切网收敛已测一次**（见 §3 V5）：全量重协商下 11.6 s 回到满会话；「恢复链跑两遍拆掉刚建的会话」与「断流检测滞后 14.3 s」是比 D7 更直接的优化点，待立项。
 - **真 Go 互通待核**：peer-auth 的 relay v2 / signal metadata 目前对着本仓 core 与真机验证；与上游 Go 客户端/服务端的互通未做端到端对拨（开关默认关，legacy 图不受影响）。
 - **证书轮换需重启会话**：证书姿态（默认关）换证后按 generation 去重刷新，但已建立的会话不热切换证书链，需重启会话生效。
 - **手机未测休眠唤醒**：本轮窗口内未发生休眠唤醒；`host-resumed` 后 stale 恢复仍无手机样本。
