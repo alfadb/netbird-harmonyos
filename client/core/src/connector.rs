@@ -3344,6 +3344,11 @@ pub struct RelayCarrier {
     /// (re-use per relay server, official `relayClients` map). Each entry
     /// owns its inbound pump task feeding [`RelayCarrier::ingest`].
     foreign: Mutex<HashMap<String, ForeignRelayEntry>>,
+    /// Generation counter for [`RelayCarrier::foreign`] entries (#8605). Each
+    /// dialed foreign client carries its own identity so a pump exit from a
+    /// SUPERSEDED instance can never evict its replacement — same ABA shape
+    /// and the same fix as [`RelayCarrier::next_open_gen`] for pending opens.
+    next_foreign_gen: std::sync::atomic::AtomicU64,
     /// Idle policy for the foreign sweep (grace / sweep interval),
     /// overridable for tests; see [`FOREIGN_RELAY_GRACE`].
     foreign_timing: Mutex<(Duration, Duration)>,
@@ -3373,6 +3378,12 @@ struct ForeignRelayEntry {
     client: crate::relay_client::RelayClient,
     pump: tokio::task::JoinHandle<()>,
     created: std::time::Instant,
+    /// Instance identity ([`RelayCarrier::next_foreign_gen`]). The pump hands
+    /// it back on exit so a LATE `foreign_ended` from an entry that was
+    /// already replaced (dead-entry eviction, #8605) closes nothing: the
+    /// table entry it finds at `url` is a DIFFERENT generation. Same ABA
+    /// guard `pending_opens` uses ([`RelayCarrier::finish_open`]).
+    id: u64,
 }
 
 /// Everything needed to start a relay client for a FOREIGN URL: the SAME
@@ -3450,6 +3461,7 @@ impl RelayCarrier {
             ads,
             foreign_ctx: Mutex::new(None),
             foreign: Mutex::new(HashMap::new()),
+            next_foreign_gen: std::sync::atomic::AtomicU64::new(0),
             foreign_timing: Mutex::new((FOREIGN_RELAY_GRACE, FOREIGN_RELAY_SWEEP)),
             last_foreign_sweep: Mutex::new(None),
             relay_plane,
@@ -3874,14 +3886,11 @@ impl RelayCarrier {
         {
             return Some((home.clone(), via));
         }
-        if let Some(url) = self
-            .foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&via)
-        {
-            return Some((url.client.clone(), via));
-        }
+        // No direct table peek here: [`RelayCarrier::foreign_client`] is the
+        // ONE get-or-create path and the only one that can tell a live entry
+        // from a terminal-`Dead` one (#8605) — a dead client handed to this
+        // lane would make `open_conn` fail until the async `foreign_ended`
+        // notice lands.
         let Ok(parsed) = crate::relay_client::RelayUrl::parse(&via) else {
             // Unparsable (no live home session either) — nothing to dial;
             // ride the home client, fail-closed at its `open_conn`.
@@ -3934,60 +3943,93 @@ impl RelayCarrier {
     /// so no client (and no pump task) can be born past teardown. Nothing here
     /// awaits (`RelayClient::start` spawns the worker and returns;
     /// `tokio::spawn` neither awaits nor polls), so the guards may be held.
+    ///
+    /// #8605: a table HIT is reusable only while its client is ALIVE. The
+    /// entry of an instance that reached the terminal `RelayState::Dead` is
+    /// evicted HERE through the one close path (the async `foreign_ended`
+    /// notice may not have run yet), so a lane never opens on a stopped
+    /// client; the replacement carries a new
+    /// [`RelayCarrier::next_foreign_gen`] identity, which is what keeps the
+    /// old pump's late exit from evicting it.
     fn foreign_client(
         self: &std::sync::Arc<Self>,
         url: &crate::relay_client::RelayUrl,
     ) -> Option<crate::relay_client::RelayClient> {
         let canonical = url.config_string();
-        let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*lifecycle {
+        loop {
+            let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*lifecycle {
+                hilog::emit(&format!(
+                    "connector: foreign relay refused (carrier disarmed)|url={}",
+                    canonical
+                ));
+                return None;
+            }
+            let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let dead = match foreign.get(&canonical) {
+                // live instance: re-used as-is (official `relayClients` map)
+                Some(entry)
+                    if entry.client.state() != crate::relay_client::RelayState::Dead =>
+                {
+                    return Some(entry.client.clone());
+                }
+                // terminal instance still in the table: evict it, then dial
+                Some(entry) => Some(entry.id),
+                None => None,
+            };
+            if let Some(id) = dead {
+                // `close_foreign` takes `lifecycle` itself — release both
+                // guards first, then re-run the check/dial/insert pass.
+                drop(foreign);
+                drop(lifecycle);
+                self.close_foreign(&canonical, Some(id), "dead-entry");
+                continue;
+            }
+            let ctx = self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let Some(ctx) = ctx else {
+                hilog::emit(&format!(
+                    "connector: foreign relay unavailable (no spawn context) — lane rides home|url={}",
+                    canonical
+                ));
+                return None;
+            };
+            let client = Self::start_relay_client(
+                &ctx.attach,
+                &[canonical.clone()],
+                ctx.token.clone(),
+            )
+            .inspect_err(|e| {
+                hilog::emit(&format!(
+                    "connector: foreign relay start failed ({e:?}) — lane rides home|url={}",
+                    canonical
+                ));
+            })
+            .ok()?;
+            let id = self.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+            let pump = tokio::spawn(foreign_relay_pump(
+                self.clone(),
+                canonical.clone(),
+                client.clone(),
+                id,
+            ));
+            foreign.insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: client.clone(),
+                    pump,
+                    created: std::time::Instant::now(),
+                    id,
+                },
+            );
+            drop(foreign);
+            drop(lifecycle);
+            self.bump(|s| s.foreign_opened += 1);
             hilog::emit(&format!(
-                "connector: foreign relay refused (carrier disarmed)|url={}",
+                "connector: foreign relay client started|url={}",
                 canonical
             ));
-            return None;
+            return Some(client);
         }
-        let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = foreign.get(&canonical) {
-            return Some(entry.client.clone());
-        }
-        let ctx = self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let Some(ctx) = ctx else {
-            hilog::emit(&format!(
-                "connector: foreign relay unavailable (no spawn context) — lane rides home|url={}",
-                canonical
-            ));
-            return None;
-        };
-        let client = Self::start_relay_client(
-            &ctx.attach,
-            &[canonical.clone()],
-            ctx.token.clone(),
-        )
-        .inspect_err(|e| {
-            hilog::emit(&format!(
-                "connector: foreign relay start failed ({e:?}) — lane rides home|url={}",
-                canonical
-            ));
-        })
-        .ok()?;
-        let pump = tokio::spawn(foreign_relay_pump(
-            self.clone(),
-            canonical.clone(),
-            client.clone(),
-        ));
-        foreign.insert(
-            canonical.clone(),
-            ForeignRelayEntry { client: client.clone(), pump, created: std::time::Instant::now() },
-        );
-        drop(foreign);
-        drop(lifecycle);
-        self.bump(|s| s.foreign_opened += 1);
-        hilog::emit(&format!(
-            "connector: foreign relay client started|url={}",
-            canonical
-        ));
-        Some(client)
     }
 
     /// Idle sweep (official manager.go `cleanUpUnusedRelays`, driven from
@@ -4022,7 +4064,7 @@ impl RelayCarrier {
                 .values()
                 .any(|(lane, _)| lane.client().same_client(&client));
             if !used {
-                self.close_foreign(&url, "unused");
+                self.close_foreign(&url, None, "unused");
             }
         }
     }
@@ -4040,12 +4082,24 @@ impl RelayCarrier {
     /// — the bearer must not look like a path), then the client stops
     /// (graceful relay Close frame) and its pump task is reaped. Under the
     /// lifecycle lock (invalidating transition for late lane commits).
-    fn close_foreign(&self, url: &str, why: &str) {
+    ///
+    /// `expect` is the instance identity allowed to close this entry
+    /// ([`ForeignRelayEntry::id`]); `None` = whoever is at `url` (the sweep's
+    /// "this URL is unused" verdict). A late exit notice from a SUPERSEDED
+    /// pump carries the OLD identity and finds a newer generation at `url` —
+    /// it must close NOTHING (#8605).
+    fn close_foreign(&self, url: &str, expect: Option<u64>, why: &str) {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = self.foreign.lock().unwrap_or_else(PoisonError::into_inner).remove(url)
-        else {
+        let mut foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(expect) = expect {
+            if foreign.get(url).map(|entry| entry.id) != Some(expect) {
+                return;
+            }
+        }
+        let Some(entry) = foreign.remove(url) else {
             return;
         };
+        drop(foreign);
         let stale: Vec<String> = self
             .attached
             .lock()
@@ -4088,15 +4142,14 @@ impl RelayCarrier {
     /// `onServerDisconnected` → `evictForeignRelay`: drop the entry and its
     /// lanes so the next pass re-dials fresh instead of reusing a dead
     /// client.
-    fn foreign_ended(&self, url: &str) {
-        let present = self
-            .foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(url);
-        if present {
-            self.close_foreign(url, "server-disconnected");
-        }
+    ///
+    /// `id` is the identity of the instance whose pump exited: a LATE notice
+    /// from an entry that [`RelayCarrier::foreign_client`] already evicted
+    /// finds a newer generation at `url` and is ignored (#8605) — otherwise
+    /// the replacement dialed by the very next lane open would be torn down
+    /// and the lane would fail for another round trip.
+    fn foreign_ended(&self, url: &str, id: u64) {
+        self.close_foreign(url, Some(id), "server-disconnected");
     }
 
     /// Stop EVERY foreign client (management revoked relay) — no orphan
@@ -4107,7 +4160,7 @@ impl RelayCarrier {
         let urls: Vec<String> =
             self.foreign.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
         for url in urls {
-            self.close_foreign(&url, why);
+            self.close_foreign(&url, None, why);
         }
     }
 
@@ -4708,15 +4761,18 @@ async fn relay_carrier_pump(carrier: std::sync::Arc<RelayCarrier>) {
 /// ([`RelayCarrier::foreign_ended`] → official `onServerDisconnected` →
 /// `evictForeignRelay`), so the next lane pass re-dials fresh instead of
 /// reusing a dead client. A client closed by the sweep aborts this task —
-/// the sweep already detached its lanes.
+/// the sweep already detached its lanes. `id` is the instance identity this
+/// pump serves ([`ForeignRelayEntry::id`]) and travels with the exit notice,
+/// so a superseded instance's late exit cannot evict its replacement (#8605).
 async fn foreign_relay_pump(
     carrier: std::sync::Arc<RelayCarrier>,
     url: String,
     client: crate::relay_client::RelayClient,
+    id: u64,
 ) {
     loop {
         if client.state() == crate::relay_client::RelayState::Dead {
-            carrier.foreign_ended(&url);
+            carrier.foreign_ended(&url, id);
             return;
         }
         tokio::select! {
@@ -4730,7 +4786,7 @@ async fn foreign_relay_pump(
                 }
             } => {
                 if !kept {
-                    carrier.foreign_ended(&url);
+                    carrier.foreign_ended(&url, id);
                     return;
                 }
             }
@@ -7268,6 +7324,38 @@ fn needs_login(err: &ManagementError) -> ManagementError {
     ManagementError::NeedsLogin { status: err.status_code(), message }
 }
 
+/// Classify a TERMINAL Sync-session error for the shell (task A, 2026-11-30).
+///
+/// Upstream parks the client on `StatusNeedsLogin` for a `PermissionDenied`
+/// that ends the stream (`client/internal/connect.go:275-280`, `:405-409`,
+/// `:580-583`), exactly like the login path. On the wire the two situations
+/// share ONE numeric code: the management server normalizes
+/// `PermissionDenied` / `Unauthorized` / `Unauthenticated` to
+/// `codes.PermissionDenied` (`management/internals/shared/grpc/server.go:561-579`
+/// `mapError`, used for `CheckPeerMaySync` at :349-353), and an invalid setup
+/// key is `PermissionDenied` as well (`management/server/peer.go:756`, `:966`
+/// → the same `mapError`); the expiry verdicts themselves are internal
+/// `PermissionDenied`/`Unauthenticated` (`shared/management/status/error.go:155`,
+/// `:54`) and the unregistered peer on Sync is `codes.PermissionDenied`
+/// (`server.go:291`). So the code CANNOT separate "session expired / peer no
+/// longer registered" from "setup key invalid" — the AUTH MODE decides,
+/// exactly like [`login_sequence`] above:
+///
+/// * account/SSO mode (empty setup key, `NetBirdVpnExtensionAbility` sends
+///   `{}`): only the interactive login can register this peer again →
+///   [`ManagementError::NeedsLogin`] (`needs-login` token), so the shell paints
+///   the official 「需要登录」 label and offers the account-login entry;
+/// * setup-key mode: the key in the settings UI is the only fix, and that is
+///   what the shell's `auth` label says (「设备未注册或 Setup Key 无效，请到设置
+///   重新配置」, `NetBirdUiModel.ets` `lastErrorText`) → keep `Auth`.
+fn sync_terminal_error(err: ManagementError, setup_key_mode: bool) -> ManagementError {
+    if !setup_key_mode && is_login_needed(&err) {
+        needs_login(&err)
+    } else {
+        err
+    }
+}
+
 /// ONE device-log line per login attempt outcome (2026-10-11 A3). `attempt` is
 /// a fixed token (`login` / `login-keyless` / `register-setup-key`) and `result`
 /// the sanitized class token (`ok`, `needs-login`, `auth`, ...); the
@@ -7428,8 +7516,19 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
     // run_events never returns Ok(()) — its loop only exits through a fatal
     // error or backoff exhaustion (crate::sync).
     if let Err(e) = result {
+        // task A: the terminal Sync error is re-classed by the AUTH MODE — the
+        // server maps "session expired / peer not registered" AND "invalid
+        // setup key" onto the same `PermissionDenied` (server.go:561-579), so
+        // only the mode tells which recovery the user actually has.
+        let e = sync_terminal_error(e, !secrets.setup_key.is_empty());
         shared.record_error(&e);
-        if matches!(e, ManagementError::Auth { .. }) {
+        if matches!(e, ManagementError::NeedsLogin { .. }) {
+            shared.transition(ConnEvent::FatalError);
+            hilog::emit_evidence(&format!(
+                "connector: sync session needs-login, giving up ({})",
+                redacted_login_detail(&e, &secrets)
+            ));
+        } else if matches!(e, ManagementError::Auth { .. }) {
             shared.transition(ConnEvent::FatalError);
             hilog::emit("connector: sync session fatal (auth)");
         } else {
@@ -10306,6 +10405,64 @@ mod tests {
         );
         assert_eq!(needs_login(&ManagementError::NeedsLogin { status: 3, message: "x".into() }).status_code(), 3);
         assert_eq!(needs_login(&ManagementError::Timeout).status_code(), 0);
+    }
+
+    /// task A（2026-11-30）：Sync 阶段的终态 `PermissionDenied`(7) 必须按认证
+    /// 模式分类 —— 账号/SSO 模式是 `needs-login`（upstream `StatusNeedsLogin`，
+    /// connect.go:275-280/405-409/580-583；壳层据此显示「需要登录」并给出登录
+    /// 入口），setup-key 模式保持 `auth`（「无效 Setup Key」的既有提示，服务端
+    /// 给两种情形同一个 7，见 server.go:561-579 + peer.go:756）。
+    #[test]
+    fn sync_permission_denied_is_needs_login_only_in_account_mode() {
+        // ① 账号/SSO 模式（空 setup key）：会话过期的 7 → needs-login token。
+        let expired = ManagementError::Auth {
+            status: 7,
+            message: "peer login has expired, please log in once more".into(),
+        };
+        let class = ErrorClass::from_management(&sync_terminal_error(expired.clone(), false));
+        assert_eq!(class, ErrorClass::NeedsLogin { status: 7 }, "account mode: 需要登录");
+        assert_eq!(class.as_str(), "needs-login");
+        // the server message survives for the redacted DEVICE-LOG channel only
+        assert_eq!(
+            sync_terminal_error(expired.clone(), false),
+            ManagementError::NeedsLogin {
+                status: 7,
+                message: "peer login has expired, please log in once more".into(),
+            }
+        );
+
+        // ② setup-key 模式：同一个 7 仍是 auth —— 坏 key 的修复在设置页。
+        let kept = sync_terminal_error(expired, true);
+        assert_eq!(ErrorClass::from_management(&kept), ErrorClass::Auth { status: 7 });
+        assert_eq!(ErrorClass::from_management(&kept).as_str(), "auth");
+
+        // ③ setup-key 模式下 Login 第二步的 invalid setup key 原样保留。
+        let invalid_key = ManagementError::Auth {
+            status: 7,
+            message: "couldn't add peer: setup key is invalid".into(),
+        };
+        assert!(matches!(
+            sync_terminal_error(invalid_key, true),
+            ManagementError::Auth { status: 7, .. }
+        ));
+
+        // ④ 非 login-needed 的码不动：Unauthenticated(16) 是 token 判决，
+        //    不是「这个 peer 要重新登录」，两种模式都保持 auth。
+        let bad_token = ManagementError::Auth { status: 16, message: "bad jwt".into() };
+        assert!(matches!(
+            sync_terminal_error(bad_token.clone(), false),
+            ManagementError::Auth { status: 16, .. }
+        ));
+        assert!(matches!(
+            sync_terminal_error(bad_token, true),
+            ManagementError::Auth { status: 16, .. }
+        ));
+
+        // ⑤ 非 auth 类完全不受影响（Sync 的其它失败仍走重试/预算路径）。
+        assert_eq!(
+            sync_terminal_error(ManagementError::Timeout, false),
+            ManagementError::Timeout
+        );
     }
 
     /// 2026-10-12: the login-needed predicate is upstream's
@@ -17094,6 +17251,155 @@ mod tests {
             "the swept client must close gracefully (relay Close frame)"
         );
         assert_eq!(fx.carrier.stats().foreign_opened, 1);
+        assert_eq!(fx.carrier.stats().foreign_closed, 1);
+
+        fx.shared.stop_relay();
+        let RelayWiringFixture { home, foreign, .. } = fx;
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
+    /// #8605（v0.84.0 后半）：foreign relay 的复用判定必须看实例还活着没有。
+    /// 表项命中但客户端已到终态 `Dead` 时，异步 `foreign_ended` 可能还没跑到
+    /// —— 旧实现直接把死客户端交给车道，`open_conn` 只能失败一轮（上游
+    /// `onServerDisconnected` → `evictForeignRelay` 是异步的，`conn.go:661-667`）。
+    /// 现在命中死实例走 `close_foreign`（车道 fail-closed 摘除、client stop、
+    /// pump 收割）并新建一个带新身份（`next_foreign_gen`）的实例。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dead_foreign_entry_is_replaced_instead_of_reused() {
+        let fx = relay_wiring_fixture().await;
+        let url = crate::relay_client::RelayUrl::parse(&fx.foreign_canonical).expect("foreign url");
+        let canonical = url.config_string();
+        let ctx = fx
+            .carrier
+            .foreign_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("the fixture arms the foreign spawn context");
+
+        // the exact #8605 window: a TERMINAL client is still in the table
+        // because its pump's `foreign_ended` notice has not landed yet.
+        let old_id = fx.carrier.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+        let dead = RelayCarrier::start_relay_client(
+            &ctx.attach,
+            &[canonical.clone()],
+            ctx.token.clone(),
+        )
+        .expect("the terminal instance starts");
+        // let the worker really subscribe before stopping: a `stop()` that
+        // lands on a worker which has not yet subscribed is a dropped watch
+        // signal (not the state this test is about).
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || dead.state() == RelayState::Ready).await,
+            "premise: the terminal instance reached its session"
+        );
+        dead.stop();
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || dead.state() == RelayState::Dead).await,
+            "premise: the table entry is terminal"
+        );
+        fx.carrier
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: dead.clone(),
+                    // no live pump for this instance: the identity is what
+                    // the replacement guards on.
+                    pump: tokio::spawn(async {}),
+                    created: Instant::now(),
+                    id: old_id,
+                },
+            );
+        assert_eq!(fx.carrier.foreign_count(), 1);
+
+        let fresh = fx.carrier.foreign_client(&url).expect("a Dead hit must be re-dialed");
+        assert!(!fresh.same_client(&dead), "a Dead table entry must never be reused");
+        assert_eq!(fx.carrier.foreign_count(), 1, "the dead entry is replaced, not accumulated");
+        let (new_id, new_client) = {
+            let foreign = fx.carrier.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = foreign.get(&canonical).expect("the replacement entry");
+            (entry.id, entry.client.clone())
+        };
+        assert_ne!(new_id, old_id, "the replacement carries its own instance identity");
+        assert!(new_client.same_client(&fresh));
+        assert_eq!(fx.carrier.stats().foreign_opened, 1);
+        assert_eq!(fx.carrier.stats().foreign_closed, 1, "the dead instance is closed, not leaked");
+        assert_eq!(dead.state(), RelayState::Dead, "…and it stayed stopped");
+
+        // the OLD generation's pump exit is late: it must close NOTHING.
+        fx.carrier.foreign_ended(&canonical, old_id);
+        {
+            let foreign = fx.carrier.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = foreign.get(&canonical).expect("the late old notice kept the replacement");
+            assert!(entry.client.same_client(&fresh), "the replacement survived the stale notice");
+            assert_eq!(entry.id, new_id);
+        }
+        assert_ne!(fresh.state(), RelayState::Dead, "the replacement was never stopped");
+
+        // the matching identity still closes (the real pump-exit path)
+        fx.carrier.foreign_ended(&canonical, new_id);
+        assert_eq!(fx.carrier.foreign_count(), 0);
+        assert_eq!(fx.carrier.stats().foreign_closed, 2);
+
+        fx.shared.stop_relay();
+        let RelayWiringFixture { home, foreign, .. } = fx;
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
+    /// #8605：旧实例 pump 的退出通知一定可能**迟到**（它已不在表里，或表里
+    /// 已经是新实例）。通知按实例身份匹配：旧身份落在新表项上什么也不做，
+    /// 否则刚新建的连接会被立刻拆掉，下一轮车道又失败。匹配的身份仍然关闭
+    /// （真实 pump 退出路径）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_foreign_exit_notice_cannot_evict_the_replacement() {
+        let fx = relay_wiring_fixture().await;
+        let canonical = crate::relay_client::RelayUrl::parse(&fx.foreign_canonical)
+            .expect("foreign url")
+            .config_string();
+        let ctx = fx
+            .carrier
+            .foreign_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("the fixture arms the foreign spawn context");
+        // one tracked instance, dialed exactly like production (no pump: this
+        // test drives the identity match directly).
+        let id = fx.carrier.next_foreign_gen.fetch_add(1, Ordering::Relaxed);
+        let client = RelayCarrier::start_relay_client(
+            &ctx.attach,
+            &[canonical.clone()],
+            ctx.token.clone(),
+        )
+        .expect("instance starts");
+        fx.carrier
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                canonical.clone(),
+                ForeignRelayEntry {
+                    client: client.clone(),
+                    pump: tokio::spawn(async {}),
+                    created: Instant::now(),
+                    id,
+                },
+            );
+
+        // a superseded generation's notice: wrong identity → no-op
+        fx.carrier.foreign_ended(&canonical, id.wrapping_sub(1));
+        assert_eq!(fx.carrier.foreign_count(), 1, "a stale notice must not evict the entry");
+        assert_eq!(fx.carrier.stats().foreign_closed, 0);
+        assert_ne!(client.state(), RelayState::Dead, "…and must not stop the live client");
+
+        // the owning generation's notice: closed (the real pump exit)
+        fx.carrier.foreign_ended(&canonical, id);
+        assert_eq!(fx.carrier.foreign_count(), 0);
         assert_eq!(fx.carrier.stats().foreign_closed, 1);
 
         fx.shared.stop_relay();
