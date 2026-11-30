@@ -930,8 +930,9 @@ pub struct ConnectorConfig {
     pub relay_enabled: bool,
     /// Startup route selection (`route_selection`, optional, **decision B**):
     /// the per-NetID selection state applied to every NetworkMap route list of
-    /// THIS connector generation. Absent ⇒ [`RouteSelector::default`] =
-    /// everything selected (the pre-existing behavior, byte for byte).
+    /// THIS connector generation. Absent ⇒ [`RouteSelector::default`] = every
+    /// non-exit network selected; the exit-node reconciliation then activates
+    /// at most ONE auto-applicable exit (see the contract below).
     ///
     /// Parsed with the SAME reader/validator as the persisted state document
     /// ([`RouteSelector::from_value`]) — malformed values FAIL the whole config
@@ -944,10 +945,19 @@ pub struct ConnectorConfig {
     /// serialized with the map pipeline, so a toggle needs no restart. This
     /// field changes neither [`RECREATE_MAX`] nor the default-route gate.
     ///
-    /// v1 filters with [`RouteSelector::filter_selected`] EXACTLY: exit-node
-    /// reconciliation / `skip_auto_apply` / exclusive auto-selection are
-    /// deliberately NOT invoked, so a config without `route_selection` behaves
-    /// exactly as before this increment.
+    /// From this commit on, the connector filters through ONE effective entry,
+    /// [`effective_routes`] = [`RouteSelector::reconcile_exit_nodes`] THEN
+    /// [`RouteSelector::filter_selected_exit_nodes`]. That consumes
+    /// `skip_auto_apply` and enforces exit-node exclusivity exactly like
+    /// upstream v0.84.0 (`client/internal/routemanager/manager.go:724-846`,
+    /// `client/internal/routeselector/routeselector.go:229-256`): without a user
+    /// preference only the lexicographically first exit with at least one
+    /// auto-applicable row (`skip_auto_apply == false`) is activated; when every
+    /// exit is marked `skip_auto_apply` NONE is activated; an explicit user pick
+    /// (select or deselect) outranks the flag; `deselect_all` is never undone.
+    /// This INTENTIONALLY replaces the v1 "no exit semantics, all exits on"
+    /// contract — see `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md`
+    /// §7 step 1.
     pub route_selection: RouteSelector,
 }
 
@@ -1436,6 +1446,38 @@ fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
     desired != applied
 }
 
+/// The ONE effective-route entry for managed routes: reconcile the exit-node
+/// selection against this map, THEN filter with the selector's exit rule.
+///
+/// Order is the contract (upstream `DefaultManager.UpdateRoutes`,
+/// `client/internal/routemanager/manager.go:445-447` @v0.84.0): the reconcile
+/// REWRITES the selection state (`SetExclusiveExitNode`,
+/// `manager.go:838-846`), and only the rewritten state can express "at most one
+/// exit is active". [`RouteSelector::filter_selected_exit_nodes`] alone keeps
+/// EVERY non-deselected auto-applicable exit, so calling it without the
+/// reconcile would wire nothing.
+///
+/// Both production call sites come through here — the map pipeline
+/// ([`ConnectorShared::apply_update`]) and the LIVE setter
+/// ([`ConnectorShared::route_selection_set_at`]) — while
+/// [`AdvertisedRoutes`] keeps snapshotting the UNFILTERED map. Semantics
+/// (upstream v0.84.0, pinned commit
+/// `f5707c348532a4b15ea39fb53264339f6045932c`):
+/// no user preference ⇒ activate only the lexicographically first exit with at
+/// least one auto-applicable row (`skip_auto_apply == false`); every exit marked
+/// `skip_auto_apply` ⇒ activate none; an explicit user pick (select or
+/// deselect) overrides the flag; `deselect_all` is never undone by
+/// management. This is the intended replacement of the v1 "all exits on"
+/// contract — see `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md`
+/// §3 and §7 step 1.
+fn effective_routes(
+    selection: &mut RouteSelector,
+    routes: &[crate::network_map::ManagedRoute],
+) -> Vec<crate::network_map::ManagedRoute> {
+    selection.reconcile_exit_nodes(routes);
+    selection.filter_selected_exit_nodes(routes)
+}
+
 #[derive(Debug)]
 struct StateInner {
     machine: StateMachine,
@@ -1464,13 +1506,16 @@ struct StateInner {
     net_routes_all: Vec<ShellRouteEntry>,
     /// decision B: the route selection of THIS connector. Seeded from the
     /// start config (`route_selection`) before the first Sync and read at the
-    /// ONE filtering point in `apply_update`. T0 e15ac: the generation-fixed
+    /// ONE effective entry in `apply_update`. T0 e15ac: the generation-fixed
     /// rule is GONE — the live selection setter
     /// ([`ConnectorShared::route_selection_set_at`], reached from
     /// `connector_route_selection_set_json`) mutates it under `route_apply`,
     /// so a map apply and a preference change can never interleave. It stays
-    /// a single field read through the same `filter_selected` helper, so there
-    /// is exactly one filter semantics in the client.
+    /// a single field read through the same [`effective_routes`] helper
+    /// (exit reconcile ⇒ exit-aware filter), so there is exactly one selection
+    /// semantics in the client. Reconcile MUTATES this state (it is the single
+    /// exit's source of truth), which is why `routes_json` already reports the
+    /// reconciled verdict the shell persists.
     route_selection: RouteSelector,
     /// decision B: the UNFILTERED advertised route catalog of the last applied
     /// NetworkMap (`None` before the first map / after stop). Kept separate
@@ -2006,14 +2051,17 @@ impl ConnectorShared {
     /// section ([`ConnectorShared::route_apply`]), so a preference change can
     /// never interleave with a map apply — either the map ran with the old
     /// selection (and this call overwrites the WS/shell result) or it ran with
-    /// the new one. The filter itself is the same
-    /// [`RouteSelector::filter_selected`] helper the map path uses; there is no
-    /// second filter semantics to drift.
+    /// the new one. The effective route list is built by the same
+    /// [`effective_routes`] helper the map path uses (exit reconcile against the
+    /// UNFILTERED catalog, then the exit-aware filter), so a live toggle can
+    /// never resurrect a `skip_auto_apply` exit and there is no second exit
+    /// semantics to drift.
     ///
     /// Order of operations (the contract):
     /// 1. take `route_apply`, then `inner`; store the selection, remember
     ///    whether it actually changed;
-    /// 2. re-filter the UNFILTERED advertised catalog
+    /// 2. reconcile the exit-node selection against, then re-filter, the
+    ///    UNFILTERED advertised catalog
     ///    ([`AdvertisedRoutes::routes`] — it is never rewritten, so the public
     ///    catalog keeps showing disabled candidates), rebuild
     ///    `net_routes_all`, `route_count` and the gated `net_config.routes`
@@ -2036,10 +2084,12 @@ impl ConnectorShared {
         let mut g = self.lock();
         let changed = g.route_selection != selection;
         g.route_selection = selection;
-        let filtered = g
-            .advertised_routes
-            .as_ref()
-            .map(|adv| g.route_selection.filter_selected(&adv.routes));
+        // The advertised catalog is never rewritten, but the reconcile mutates
+        // the selection underneath it: take a local row copy (route lists are
+        // small) so the two borrows cannot alias.
+        let advertised = g.advertised_routes.as_ref().map(|adv| adv.routes.clone());
+        let filtered =
+            advertised.map(|routes| effective_routes(&mut g.route_selection, &routes));
         let mut outcome = RouteSelectionOutcome { available: false, changed, ..Default::default() };
         let mut wg_routes: Option<Vec<crate::network_map::ManagedRoute>> = None;
         if let Some(filtered) = filtered {
@@ -2972,14 +3022,18 @@ impl ConnectorShared {
         //      WG managed-route apply, and `host.apply` — sees the SAME
         //      filtered route list. Peer `allowed_ips` (the overlay /32s) are
         //      NOT filtered: the selection governs managed routes only.
-        // v1 calls `filter_selected` EXACTLY (default-on minus explicit
-        // deselections, `deselect_all` ⇒ none): exit-node reconciliation /
-        // `skip_auto_apply` / exclusive auto-selection are deliberately NOT
-        // invoked, so an absent `route_selection` is byte-identical to the
-        // pre-existing behavior.
+        // Since this commit the filter is the ONE [`effective_routes`] entry:
+        // exit-node reconciliation FIRST (it is what consumes `skip_auto_apply`
+        // and writes the single-exit state), then the exit-aware filter.
+        // Non-exit networks keep default-on minus explicit deselections; exits
+        // follow upstream v0.84.0 (`manager.go:445-447`:
+        // `updateRouteSelectorFromManagement` → `FilterSelectedExitNodes`).
+        // This is a DELIBERATE behavior change from the v1 contract ("all exits
+        // on", byte-identical to the pre-increment behavior) — see
+        // `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md` §7 step 1.
         let effective = {
             let mut g = self.lock();
-            let selected = g.route_selection.filter_selected(&map.routes);
+            let selected = effective_routes(&mut g.route_selection, &map.routes);
             g.advertised_routes =
                 Some(AdvertisedRoutes { serial: map.serial, routes: map.routes.clone() });
             let mut effective = map.clone();
@@ -11835,6 +11889,39 @@ mod tests {
         map
     }
 
+    /// The minimum multi-exit account shape: one `0.0.0.0/0` row per exit NetID,
+    /// each carrying management's `skip_auto_apply` flag (upstream
+    /// `route.Route.SkipAutoApply`; the audit field is `managed_route_line`).
+    /// The single-exit shape is already covered by `shell_test_map`; TWO exits are
+    /// what exercises the exit reconcile / filter pair.
+    fn exit_selection_test_map(serial: u64, exits: &[(&str, bool)]) -> NetworkMap {
+        use crate::network_map::ManagedRoute;
+        let mut map = shell_test_map();
+        map.serial = serial;
+        map.routes = exits
+            .iter()
+            .enumerate()
+            .map(|(index, (net_id, skip_auto_apply))| ManagedRoute {
+                id: format!("exit-{index}"),
+                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                domains: vec![],
+                net_id: (*net_id).to_string(),
+                network_type: 1,
+                peer: format!("peer-exit-{index}"),
+                metric: 100,
+                masquerade: true,
+                keep_route: true,
+                skip_auto_apply: *skip_auto_apply,
+            })
+            .collect();
+        map
+    }
+
+    /// NetIDs behind the last `apply_managed_routes` payload (map order).
+    fn wg_route_net_ids(wg: &WgPeerRegistry) -> Vec<String> {
+        wg.managed_routes().iter().map(|r| r.net_id.clone()).collect()
+    }
+
     fn selector_from(json: &str) -> RouteSelector {
         RouteSelector::from_json(json).expect("test selector state")
     }
@@ -12065,6 +12152,215 @@ mod tests {
         assert_eq!(
             conflicting.routes_json(),
             "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[\"HostInternal\"],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // exit-routing wiring (upstream v0.84.0 exit semantics; spec
+    // artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md §7 step 1)
+    //
+    // ONE effective entry: `effective_routes` = `reconcile_exit_nodes` then
+    // `filter_selected_exit_nodes`. The single active exit comes from reconcile
+    // WRITING the selection state, exactly like upstream
+    // `updateRouteSelectorFromManagement`
+    // (client/internal/routemanager/manager.go:724-846) before
+    // `FilterSelectedExitNodes`
+    // (client/internal/routeselector/routeselector.go:229-256). Filtering alone
+    // would keep every non-deselected auto-applicable exit.
+    // -----------------------------------------------------------------------
+
+    /// ① management's `skip_auto_apply` is consumed on the MAP path: without a
+    /// user preference exactly the auto-applicable exit is activated; the
+    /// management-disabled exit stays advertised in the catalog but is installed
+    /// nowhere (upstream `applyExitNodeFilter` / `collectSelected` parity).
+    #[test]
+    fn exit_auto_reconcile_activates_only_the_auto_applicable_exit() {
+        let _quiet = ring_quiet();
+        // force_default_route: the N3-7 gate is readiness-driven and would HOLD
+        // the default route on this seam (no WG handshake can exist here); these
+        // tests are about the SELECTION, so export it unconditionally.
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]),
+        );
+
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-auto".to_string()]);
+        assert_eq!(
+            wg_route_networks(&registry),
+            vec!["0.0.0.0/0".to_string()],
+            "at most one default route reaches the WG seam"
+        );
+        assert_eq!(host.routes(), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(shell_route_networks(&shared), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(shared.lock().route_count, 1);
+
+        // Reconcile REWROTE the state. `routes_document.selection` (the document
+        // the shell persists) reports the reconciled verdict while the advertised
+        // catalog keeps BOTH rows — the effective/raw split is intact.
+        assert_eq!(
+            shared.routes_json(),
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[\"exit-auto\"],\"deselected_routes\":[\"exit-manual\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":true},{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true}]}"
+        );
+    }
+
+    /// ② every exit carries `skip_auto_apply=true`: management requests no
+    /// automatic activation, so NO exit is selected (upstream
+    /// `TestUpdateRouteSelectorFromManagement_NoAutoApplySelectsNone`).
+    #[test]
+    fn exit_auto_reconcile_activates_none_when_every_exit_is_skip_auto_apply() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", true), ("exit-b", true)]),
+        );
+
+        assert!(registry.managed_routes().is_empty(), "no exit may be auto-activated");
+        assert!(host.routes().is_empty());
+        assert!(shell_route_networks(&shared).is_empty());
+        assert_eq!(shared.lock().route_count, 0);
+        assert_eq!(
+            shared.routes_json(),
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-a\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true},{\"net_id\":\"exit-b\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true}]}"
+        );
+    }
+
+    /// ③ an explicit user pick overrides `skip_auto_apply` (upstream
+    /// `applyExitNodeFilter`: "has user selection ⇒ ignore SkipAutoApply"), on
+    /// the LIVE setter — the second `effective_routes` call site, which filters
+    /// the UNFILTERED advertised catalog.
+    #[test]
+    fn explicit_user_pick_activates_the_skip_auto_apply_exit_on_the_live_path() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-auto".to_string()]);
+
+        let out = shared.route_selection_set_at(
+            selector_from("{\"selected_routes\":[\"exit-manual\"]}"),
+            registry.as_ref(),
+        );
+        assert!(out.available && out.changed);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            wg_route_net_ids(&registry),
+            vec!["exit-manual".to_string()],
+            "the explicit pick wins over skip_auto_apply and turns the sibling off"
+        );
+        assert_eq!(shell_route_networks(&shared), vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[\"exit-manual\"],\"deselected_routes\":[\"exit-auto\"],\"deselect_all\":false}"
+        );
+    }
+
+    /// ④ exit A→B is PREFIX-SET-neutral: the platform keeps exactly one
+    /// `0.0.0.0/0`, so neither the setter nor the automatic gate may ask for a
+    /// VPN recreate — only the WG overlay is re-applied. [`recreate_needed_for`]
+    /// compares deduplicated, sorted prefix sets, so a switch that only moves
+    /// which peer owns the same default prefix stays silent.
+    #[test]
+    fn switching_the_active_exit_keeps_the_prefix_set_and_needs_no_recreate() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-a".to_string()]);
+        let t = crate::sys::mono_ms();
+        shared.ack_applied_route_set(vec!["0.0.0.0/0".to_string()], false, t);
+
+        let out = shared.route_selection_set_at(
+            selector_from("{\"selected_routes\":[\"exit-b\"]}"),
+            registry.as_ref(),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-b".to_string()]);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert!(
+            !out.recreate_needed,
+            "A→B only moves which peer owns the SAME default prefix"
+        );
+        shared.refresh_net_gate_at(registry.as_ref(), t + 1);
+        assert!(!shared.lock().recreate.required, "the automatic gate agrees: no recreate");
+    }
+
+    /// ⑤ turning every exit off one by one (no `deselect_all`) stays off: the
+    /// first user deselect does not block management's auto-apply pick of the
+    /// sibling (upstream parity), but once EVERY exit carries an explicit user
+    /// verdict `pickPreferredExitNode` returns "" and a later map cannot
+    /// resurrect one.
+    #[test]
+    fn turning_every_exit_off_keeps_them_off_across_maps() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(9, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-a".to_string()]);
+
+        // exit-a off: management still marks exit-b for auto-apply, so the
+        // reconcile moves the single active exit to it.
+        let out = shared.route_selection_set_at(
+            selector_from("{\"deselected_routes\":[\"exit-a\"]}"),
+            registry.as_ref(),
+        );
+        assert_eq!(wg_route_net_ids(&registry), vec!["exit-b".to_string()]);
+        assert_eq!(out.desired_routes, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[\"exit-b\"],\"deselected_routes\":[\"exit-a\"],\"deselect_all\":false}",
+            "reconcile recorded the management pick as the explicit state"
+        );
+
+        // exit-b off too: every exit now carries a user verdict, so nothing is
+        // left for management to auto-apply.
+        let out = shared.route_selection_set_at(
+            selector_from("{\"deselected_routes\":[\"exit-a\",\"exit-b\"]}"),
+            registry.as_ref(),
+        );
+        assert!(out.desired_routes.is_empty());
+        assert!(wg_route_networks(&registry).is_empty());
+        assert_eq!(shared.lock().route_count, 0);
+
+        // A LATER map (new serial) with both exits auto-applicable must keep them
+        // off: an explicit deselection outranks management's flag in this state.
+        apply_selected_map(
+            &shared,
+            registry.as_ref(),
+            &host,
+            exit_selection_test_map(10, &[("exit-a", false), ("exit-b", false)]),
+        );
+        assert!(wg_route_networks(&registry).is_empty(), "all-off stays off");
+        assert_eq!(shared.lock().route_count, 0);
+        assert_eq!(
+            shared.lock().route_selection.to_json(),
+            "{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false}"
         );
     }
 
