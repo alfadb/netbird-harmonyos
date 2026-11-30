@@ -40,7 +40,8 @@
 //   T  the row switch over the REAL onChange body: a re-emitted value changes
 //      nothing, a real change flips exactly once, a programmatic duplicate
 //      callback is idempotent.
-//   A  全部启用 / 全部停用 write through at once and keep their GLOBAL meaning.
+//   A  全部启用 / 全部停用 write through at once and keep their GLOBAL meaning;
+//      全部启用 mirrors core's immediate exit reconciliation (one auto exit).
 //   N  no stop / start / re-login path anywhere in the route page, the retired
 //      save/stop/ACK machinery is gone, no second timer, and the page never
 //      touches the IPC paths directly.
@@ -173,7 +174,8 @@ try {
     'hilog', 'DOMAIN', 'TAG', 'getContext', 'saveRouteSelection', 'writeRouteApplyRequest',
     'readRouteApplyResult', 'loadRouteSelection', 'routeSelectionToggle',
     'routeSelectionKnownNetIds', 'routeSelectionIsEnabled', 'routeSelectionDefault',
-    'routeSelectionClone', 'routeSelectionSelectAll', 'routeSelectionDeselectAll',
+    'routeSelectionClone', 'routeSelectionSelectAll', 'routeSelectionSelectAllReconciled',
+    'routeSelectionDeselectAll',
     'RoutePreferencesError', 'REASON_UNKNOWN_ROUTE', 'routeSelectionRows',
     'routeApplyRequestId', 'routeApplyStatus', 'routeApplyStatusText',
     'routeApplyStatusTone', 'routeApplyResultIsApplied', 'ROUTE_TONE_ERROR',
@@ -230,7 +232,12 @@ try {
         '    this.routeNotifyFailed = false;\n    this.loadRouteSelection();');
     }
     if (m.indexOf('loadRouteSelection(): void {') === 0) {
-      return dropFix(m, 'this.routeSelectionLoading || this.routeWriteBusy',
+      // The pre-fix page also had no `routeWriteBusy` clause in the read's own
+      // settle guard — only the user-edit flag.
+      return dropFix(dropFix(m,
+        'if (this.routeUserEdited || this.routeWriteBusy) {',
+        'if (this.routeUserEdited) {'),
+        'this.routeSelectionLoading || this.routeWriteBusy',
         'this.routeSelectionLoading');
     }
     return m;
@@ -327,6 +334,7 @@ try {
     routeSelectionDefault: prefs.routeSelectionDefault,
     routeSelectionClone: prefs.routeSelectionClone,
     routeSelectionSelectAll: prefs.routeSelectionSelectAll,
+    routeSelectionSelectAllReconciled: prefs.routeSelectionSelectAllReconciled,
     routeSelectionDeselectAll: prefs.routeSelectionDeselectAll,
     RoutePreferencesError: prefs.RoutePreferencesError,
     REASON_UNKNOWN_ROUTE: prefs.REASON_UNKNOWN_ROUTE,
@@ -361,9 +369,31 @@ try {
     selection: { selected_routes: [], deselected_routes: [], deselect_all: false },
     networks: [
       { net_id: 'HostInternal', networks: ['192.168.50.0/24'], candidate_count: 2,
-        enabled: true, is_exit: false },
+        enabled: true, is_exit: false, auto_apply: true },
       { net_id: 'exit-node', networks: ['0.0.0.0/0'], candidate_count: 1,
-        enabled: true, is_exit: true }
+        enabled: true, is_exit: true, auto_apply: true }
+    ]
+  };
+  // Core's verdict after a select-all on THIS catalog: the single
+  // auto-applicable exit is the one that comes back on.
+  const ALL_ON_RECONCILED: any = {
+    selected_routes: ['exit-node'], deselected_routes: [], deselect_all: false
+  };
+  // Two exits, one management-disabled: select-all must activate only the
+  // auto-applicable one instead of leaving both on.
+  const twoExitCatalog: any = {
+    available: true,
+    serial: 8,
+    // What core publishes after reconciling THIS map: auto exit on, manual off.
+    selection: { selected_routes: ['exit-auto'], deselected_routes: ['exit-manual'],
+      deselect_all: false },
+    networks: [
+      { net_id: 'HostInternal', networks: ['192.168.50.0/24'], candidate_count: 2,
+        enabled: true, is_exit: false, auto_apply: true },
+      { net_id: 'exit-auto', networks: ['0.0.0.0/0'], candidate_count: 1,
+        enabled: true, is_exit: true, auto_apply: true },
+      { net_id: 'exit-manual', networks: ['0.0.0.0/0'], candidate_count: 1,
+        enabled: false, is_exit: true, auto_apply: false }
     ]
   };
   const prefText = (): string | null => {
@@ -496,7 +526,7 @@ try {
 
   check('S1 never more than ONE preference write is in flight, and the last wish is the one on disk',
     maxInFlight === 1 && writeCalls >= 1 && writeCalls <= 3 &&
-    deepEq(storedSelection(), prefs.routeSelectionDefault()));
+    deepEq(storedSelection(), ALL_ON_RECONCILED));
   check('S2 a superseded wish is never announced: exactly one request for the settled burst, carrying the newest id',
     requestCalls === 1 && (await requestStore.readRouteApplyRequest(filesDir)).id === stub.routeRequestId);
   check('S3 the rapid burst leaves no `.tmp` sibling and no half-written preference',
@@ -628,7 +658,7 @@ try {
   check('L3 a saved preference whose doorbell could not be written is reported as such, never as 已生效',
     requestCalls === 1 && stub.routeNotifyFailed === true &&
     stub.routeStatusText() === '已保存；未能通知当前连接，将在下次连接时生效。' &&
-    deepEq(storedSelection(), prefs.routeSelectionDefault()));
+    deepEq(storedSelection(), ALL_ON_RECONCILED));
   notifyFail = false;
 
   // ---- T: the row switch over the REAL onChange body ---------------------
@@ -685,8 +715,21 @@ try {
   requestCalls = 0;
   stub.routeEnableAll();
   await settle();
-  check('A2 全部启用 writes through at once and clears the flag so future routes are on again',
-    deepEq(storedSelection(), prefs.routeSelectionDefault()) && requestCalls === 1);
+  check('A2 全部启用 writes through at once and clears the flag so future routes are on again ' +
+    '(the auto-applicable exit comes back alone)',
+    deepEq(storedSelection(), ALL_ON_RECONCILED) && requestCalls === 1 &&
+    prefs.routeSelectionIsEnabled(storedSelection(), 'future-route'));
+
+  writeCalls = 0;
+  requestCalls = 0;
+  stub.routeCatalog = twoExitCatalog;
+  stub.routeEnableAll();
+  await settle();
+  check('A2b 全部启用 mirrors core reconciliation: only the auto-applicable exit is written',
+    deepEq(storedSelection(), { selected_routes: ['exit-auto'],
+      deselected_routes: ['exit-manual'], deselect_all: false }) && requestCalls === 1 &&
+    !prefs.routeSelectionIsEnabled(storedSelection(), 'exit-manual'));
+  stub.routeCatalog = catalog;
 
   const routeView = sliceFrom(PAGE, '@Builder\n  routeSelectionView() {',
     'private openRouteSelection(): void');
@@ -724,11 +767,36 @@ try {
     routePage.includes('this.configuredUrl') && sliceFrom(PAGE,
       'private loadRouteSelection(): void', 'private refreshRouteApplyResult(): void')
       .split('this.urlInput').length === 1 && routePage.indexOf('urlInput') < 0);
-  check('N7 a catalog refresh never touches the latest desired selection (a refresh cannot discard a change)',
-    sliceFrom(PAGE, 'private refreshRouteCatalog(): void', 'private refreshRouteApplyResult(): void')
-      .indexOf('this.routeDraft') < 0 &&
+  const refreshText: string = sliceFrom(PAGE, 'private refreshRouteCatalog(): void',
+    'private refreshRouteApplyResult(): void');
+  check('N7 a catalog refresh re-seats the shown selection ONLY while the user has not edited and no write is in flight',
+    refreshText.indexOf('this.routeDraft') >= 0 &&
+    refreshText.includes('!this.routeUserEdited && !this.routeWriteBusy') &&
     sliceFrom(PAGE, 'private refreshRouteApplyResult(): void', 'private routeRows(): RouteNetworkEntry[]')
       .indexOf('this.routeDraft') < 0);
+  stub.configuredUrl = MGMT;
+  stub.routeUserEdited = false;
+  stub.routeWriteBusy = false;
+  stub.routeLoadError = false;
+  stub.routeDraft = prefs.routeSelectionDefault();
+  stub.routeCatalog = null;
+  await store.writeRouteCatalog(filesDir, MGMT, twoExitCatalog, 'req-n7', 1700000000000);
+  stub.refreshRouteCatalog();
+  await settle();
+  check('N8 an unedited refresh adopts core\'s post-reconcile selection (one exit on, the other off)',
+    deepEq(stub.routeDraft, twoExitCatalog.selection) &&
+    prefs.routeSelectionIsEnabled(stub.routeDraft, 'exit-auto') &&
+    !prefs.routeSelectionIsEnabled(stub.routeDraft, 'exit-manual'));
+  stub.routeUserEdited = true;
+  stub.routeDraft = prefs.routeSelectionDeselectAll();
+  stub.refreshRouteCatalog();
+  await settle();
+  check('N9 a refresh never discards a draft the user already moved',
+    deepEq(stub.routeDraft, prefs.routeSelectionDeselectAll()));
+  stub.routeUserEdited = false;
+  // Leave no catalog behind: the re-entry sequences below are about the
+  // PERSISTED selection document, not about a live catalog on disk.
+  rmSync(join(filesDir, 'netbird-routes.json'), { force: true });
 
   // ---- W: wording, back and theme ----------------------------------------
   check('W1 the page states the change is immediate and that switching can briefly interrupt data (no zero-gap claim)',

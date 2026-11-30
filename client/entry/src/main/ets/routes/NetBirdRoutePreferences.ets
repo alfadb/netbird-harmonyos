@@ -41,10 +41,14 @@
 //   and sets the flag (so it also covers future routes).
 //
 // Deliberately NOT implemented in this v1 increment (see the increment scope):
-// no DNS, no IPv6, and no exit-node manager behaviour — no automatic exit
-// exclusivity, no `skip_auto_apply` reconciliation. An explicit 0.0.0.0/0 exit
-// route is toggled by its NetID like any other IPv4 route; `is_exit` is only
-// metadata so a later UI can put exits in a separate section.
+// no DNS and no IPv6. Exit-node management belongs to core: it reconciles the
+// single active exit against `skip_auto_apply` on every applied map and exposes
+// the reconciled verdict in `selection`. This module consumes that state (plus
+// the per-network `auto_apply` aggregate) and mirrors ONLY the one action core
+// also reconciles immediately — `routeSelectionSelectAllReconciled` for 全部启用.
+// It never reconciles on its own and never persists a reconcile result: an
+// explicit 0.0.0.0/0 exit route is toggled by its NetID like any other IPv4
+// route; `is_exit` / `auto_apply` are catalog metadata (a separate UI section).
 //
 // ## Exact NetID strings
 //
@@ -69,7 +73,10 @@
 //  "catalog":<native getter contract>} where the catalog is exactly
 // {available:boolean, serial:number, selection:{...},
 //  networks:[{net_id:string,networks:string[],candidate_count:number,
-//             enabled:boolean,is_exit:boolean}]}
+//             enabled:boolean,is_exit:boolean,auto_apply:boolean}]}
+// `selection` is core's CURRENT state (after its exit-node reconciliation), not
+// the raw startup preference. `auto_apply` is additive: an old core document
+// that omits it is read as `true` (management auto-apply allowed).
 // It is a plain public snapshot (route ids/prefixes are not secrets) written by
 // the VPE later; the UI reads it offline (no native process calls) and uses
 // updated_at_ms to mark a stale cache. Nothing here carries a token, a private
@@ -111,6 +118,9 @@ export interface RouteNetworkEntry {
   candidate_count: number;
   enabled: boolean;
   is_exit: boolean;
+  // Additive `!skip_auto_apply` aggregate (ANY HA candidate row), the predicate
+  // core's `reconcile_exit_nodes` uses. Missing in an old core document ⇒ true.
+  auto_apply: boolean;
 }
 
 // The native getter contract itself, as stored under the wrapper's `catalog`.
@@ -186,6 +196,7 @@ interface RawRouteNetworkEntry {
   candidate_count?: number;
   enabled?: boolean;
   is_exit?: boolean;
+  auto_apply?: boolean;
 }
 
 interface RawRouteCatalog {
@@ -332,8 +343,51 @@ export function routeSelectionHasUserSelection(selection: RouteSelection, netId:
 // Global all-on: clears both lists and the flag, so later networks are on too.
 // The UI label must say the switch includes future routes (a batch of the
 // currently visible NetIDs is a different action: use the per-NetID mutators).
+// A live page with a catalog must call `routeSelectionSelectAllReconciled`
+// instead: core reconciles the exit selection immediately after a select-all,
+// so wiping the state cannot leave two auto-applicable exits active.
 export function routeSelectionSelectAll(): RouteSelection {
   return routeSelectionDefault();
+}
+
+// 全部启用 with core's immediate exit-node reconciliation (upstream
+// `DefaultManager.selectAllRoutes` → `RouteSelector.select_all_reconciled`):
+// the explicit state is wiped, then management's auto-applicable exits
+// (`auto_apply`, i.e. SOME candidate without `skip_auto_apply`) compete and the
+// lexicographically smallest NetID becomes the active one; when every exit is
+// management-disabled NONE is selected. Non-exit networks stay default-on, and
+// the result is exactly what core would compute — the shell never guesses.
+// The caller persists it only because this IS a user action.
+export function routeSelectionSelectAllReconciled(catalog: RouteCatalog): RouteSelection {
+  const next: RouteSelection = routeSelectionSelectAll();
+  const exitIds: string[] = [];
+  const autoIds: string[] = [];
+  for (const entry of catalog.networks) {
+    if (entry.is_exit) {
+      exitIds.push(entry.net_id);
+      if (entry.auto_apply) {
+        autoIds.push(entry.net_id);
+      }
+    }
+  }
+  const exits: string[] = sortedUnique(exitIds);
+  if (exits.length === 0) {
+    // No exit in the catalog: reconcile has nothing to decide.
+    return next;
+  }
+  const autoExits: string[] = sortedUnique(autoIds);
+  const preferred: string | null = autoExits.length > 0 ? autoExits[0] : null;
+  for (const netId of exits) {
+    if (netId === preferred) {
+      continue;
+    }
+    next.deselected_routes = sortedUnique(next.deselected_routes.concat([netId]));
+    next.selected_routes = withoutId(next.selected_routes, netId);
+  }
+  if (preferred !== null) {
+    next.selected_routes = sortedUnique(next.selected_routes.concat([preferred]));
+  }
+  return next;
 }
 
 // Global all-off: clears both lists and sets the flag, so it also covers
@@ -409,7 +463,8 @@ export function routeSelectionRows(selection: RouteSelection,
       networks: entry.networks.slice(),
       candidate_count: entry.candidate_count,
       enabled: routeSelectionIsEnabled(selection, entry.net_id),
-      is_exit: entry.is_exit
+      is_exit: entry.is_exit,
+      auto_apply: entry.auto_apply
     });
   }
   return rows;
@@ -442,6 +497,19 @@ function parseNetIdArray(value: string[] | null | undefined): string[] {
 function parseOptionalBoolean(value: boolean | undefined): boolean {
   if (value === undefined) {
     return false;
+  }
+  if (typeof value !== 'boolean') {
+    throw malformed();
+  }
+  return value;
+}
+
+// Additive `auto_apply`: an ABSENT field is the safe default `true` (an old
+// core document never meant "management disabled it"), while a present
+// non-boolean is a loud malformed shape like every other catalog field.
+function parseAutoApply(value: boolean | undefined): boolean {
+  if (value === undefined) {
+    return true;
   }
   if (typeof value !== 'boolean') {
     throw malformed();
@@ -613,7 +681,8 @@ function parseRouteCatalog(value: RawRouteCatalog | null | undefined): RouteCata
       networks: parsePrefixArray(entry.networks),
       candidate_count: parseCandidateCount(entry.candidate_count),
       enabled: entry.enabled,
-      is_exit: entry.is_exit
+      is_exit: entry.is_exit,
+      auto_apply: parseAutoApply(entry.auto_apply)
     });
   }
   return {
@@ -658,7 +727,8 @@ function canonicalRouteCatalog(catalog: RouteCatalog | null | undefined): RouteC
       networks: uniquePreservingOrder(checkedPrefixList(entry.networks)),
       candidate_count: parseCandidateCount(entry.candidate_count),
       enabled: entry.enabled,
-      is_exit: entry.is_exit
+      is_exit: entry.is_exit,
+      auto_apply: parseAutoApply(entry.auto_apply)
     });
   }
   return {
@@ -686,7 +756,8 @@ export function serializeRouteCatalogDocument(managementUrl: string, catalog: Ro
       networks: entry.networks,
       candidate_count: entry.candidate_count,
       enabled: entry.enabled,
-      is_exit: entry.is_exit
+      is_exit: entry.is_exit,
+      auto_apply: entry.auto_apply
     });
   }
   const nestedSelection: RouteSelection = {

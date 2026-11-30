@@ -13,13 +13,16 @@
 //   S  state: default all-on incl. future NetIDs, one HA group toggles off/on
 //      by NetID, per-NetID isolation, fresh-state/no-mutation, unknown NetID
 //      rejected atomically, all-off mode (incl. the explicit enable exception
-//      and the disable no-op), select-all/deselect-all, deselected-wins
-//      conflict, clone/equals draft helpers
+//      and the disable no-op), select-all/deselect-all, the reconciled
+//      select-all (one auto-applicable exit, none when all are flagged,
+//      lexicographic tie-break), deselected-wins conflict, clone/equals draft
+//      helpers
 //   D  documents: exact bytes, order-independent canonical bytes, dedupe,
 //      missing keys, unknown keys, version errors, malformed shapes, NetID
 //      preserved verbatim (empty NetID stays its own key)
 //   C  catalog: native getter contract roundtrip, serial/candidate/exit
-//      metadata, scope, stale timing, malformed shapes
+//      metadata, the additive auto_apply field (incl. old documents without it
+//      reading as true), scope, stale timing, malformed shapes
 //   F  file IO: missing file, roundtrip, other-server scope, malformed
 //      existing file (stable error, file untouched), save validation before
 //      write, read failure != missing, atomic failure retains the old file,
@@ -93,16 +96,18 @@ interface NetEntry {
   candidate_count: number;
   enabled: boolean;
   is_exit: boolean;
+  auto_apply: boolean;
 }
 
 function entry(netId: string, prefixes: string[], candidates: number,
-  enabled: boolean, isExit: boolean): NetEntry {
+  enabled: boolean, isExit: boolean, autoApply: boolean = true): NetEntry {
   return {
     net_id: netId,
     networks: prefixes,
     candidate_count: candidates,
     enabled: enabled,
-    is_exit: isExit
+    is_exit: isExit,
+    auto_apply: autoApply
   };
 }
 
@@ -145,7 +150,8 @@ try {
   // ---- exported contract ---------------------------------------------------
   const stateFns = ['routeSelectionDefault', 'routeSelectionClone', 'routeSelectionEquals',
     'routeSelectionIsEnabled', 'routeSelectionHasUserSelection', 'routeSelectionSelectAll',
-    'routeSelectionDeselectAll', 'routeSelectionEnable', 'routeSelectionDisable',
+    'routeSelectionSelectAllReconciled', 'routeSelectionDeselectAll',
+    'routeSelectionEnable', 'routeSelectionDisable',
     'routeSelectionToggle', 'routeSelectionKnownNetIds', 'routeSelectionRows'];
   const documentFns = ['serializeRouteSelectionDocument', 'parseRouteSelectionDocument',
     'serializeRouteCatalogDocument', 'parseRouteCatalogDocument', 'routeCatalogIsStale'];
@@ -384,6 +390,7 @@ try {
     catalogDocText((doc: any) => { doc.catalog.networks[0].networks = 'x'; }),
     catalogDocText((doc: any) => { doc.catalog.networks[0].enabled = 'true'; }),
     catalogDocText((doc: any) => { doc.catalog.networks[0].is_exit = 1; }),
+    catalogDocText((doc: any) => { doc.catalog.networks[0].auto_apply = 'true'; }),
     catalogDocText((doc: any) => { doc.catalog.networks.push(doc.catalog.networks[0]); }),
     catalogDocText((doc: any) => { doc.catalog.networks.push(null); }),
     catalogDocText((doc: any) => { delete doc.updated_at_ms; }),
@@ -393,6 +400,86 @@ try {
   check('every malformed catalog document is a stable malformed error',
     malformedCatalogDocs.every((text) =>
       reasonOf(() => prefs.parseRouteCatalogDocument(text)) === 'malformed'));
+
+  // ---- reconciled select-all (core `select_all_reconciled` parity) ---------
+  // 全部启用 wipes the explicit state first, so management's `skip_auto_apply`
+  // decides the one exit that comes back: core does `select_all()` then
+  // `reconcile_exit_nodes`, and the shell must not leave two exits on.
+  const reconciledCatalog = {
+    available: true,
+    serial: 7,
+    selection: prefs.routeSelectionDefault(),
+    networks: [
+      entry(HOST, ['192.168.50.0/24'], 1, true, false),
+      entry('exit-b', ['0.0.0.0/0'], 1, false, true, false),
+      entry('exit-a', ['0.0.0.0/0'], 1, true, true, true)
+    ]
+  };
+  const reconciled = prefs.routeSelectionSelectAllReconciled(reconciledCatalog);
+  check('reconciled select-all keeps exactly the auto-applicable exit',
+    deepEq(reconciled.selected_routes, ['exit-a']) &&
+    deepEq(reconciled.deselected_routes, ['exit-b']) &&
+    reconciled.deselect_all === false);
+  check('reconciled select-all leaves non-exit networks default-on',
+    prefs.routeSelectionIsEnabled(reconciled, HOST) &&
+    prefs.routeSelectionIsEnabled(reconciled, 'appears-later') &&
+    prefs.routeSelectionIsEnabled(reconciled, 'exit-a') &&
+    !prefs.routeSelectionIsEnabled(reconciled, 'exit-b'));
+  check('reconciled select-all never mutates the catalog it reads',
+    deepEq(reconciledCatalog.networks[2].enabled, true) &&
+    reconciledCatalog.networks[2].auto_apply === true);
+
+  const manualOnlyCatalog = {
+    available: true,
+    serial: 8,
+    selection: prefs.routeSelectionDefault(),
+    networks: [
+      entry('exit-b', ['0.0.0.0/0'], 1, false, true, false),
+      entry('exit-a', ['0.0.0.0/0'], 1, false, true, false)
+    ]
+  };
+  const noAutoExit = prefs.routeSelectionSelectAllReconciled(manualOnlyCatalog);
+  check('reconciled select-all activates NO exit when every exit is skip_auto_apply',
+    noAutoExit.selected_routes.length === 0 &&
+    deepEq(noAutoExit.deselected_routes, ['exit-a', 'exit-b']) &&
+    noAutoExit.deselect_all === false &&
+    !prefs.routeSelectionIsEnabled(noAutoExit, 'exit-a') &&
+    !prefs.routeSelectionIsEnabled(noAutoExit, 'exit-b'));
+
+  const noExitCatalog = {
+    available: true,
+    serial: 9,
+    selection: prefs.routeSelectionDefault(),
+    networks: [entry(HOST, ['192.168.50.0/24'], 1, true, false)]
+  };
+  check('reconciled select-all with no exit is the plain global all-on',
+    deepEq(prefs.routeSelectionSelectAllReconciled(noExitCatalog),
+      prefs.routeSelectionSelectAll()));
+  check('reconciled select-all is deterministic on a tie (lexicographic NetID)',
+    deepEq(prefs.routeSelectionSelectAllReconciled({
+      available: true, serial: 10, selection: prefs.routeSelectionDefault(),
+      networks: [entry('exit-z', ['0.0.0.0/0'], 1, true, true, true),
+        entry('exit-m', ['0.0.0.0/0'], 1, true, true, true)]
+    }).selected_routes, ['exit-m']));
+
+  // Additive `auto_apply`: an OLD core document has no field; the shell must
+  // read it as `true` (management auto-apply allowed), not as "disabled".
+  const oldCatalogText = '{"v":1,"management_url":"' + MGMT +
+    '","updated_at_ms":1,"request_id":"r","catalog":{"available":true,"serial":1,' +
+    '"selection":{"selected_routes":[],"deselected_routes":[],"deselect_all":false},' +
+    '"networks":[{"net_id":"exit-old","networks":["0.0.0.0/0"],' +
+    '"candidate_count":1,"enabled":true,"is_exit":true}]}}';
+  const oldCatalog = prefs.parseRouteCatalogDocument(oldCatalogText).catalog;
+  check('a catalog without the additive auto_apply field defaults it to true',
+    oldCatalog.networks[0].auto_apply === true);
+  check('an old-format exit is still auto-selected by reconciled select-all',
+    deepEq(prefs.routeSelectionSelectAllReconciled(oldCatalog).selected_routes, ['exit-old']));
+  check('rows expose auto_apply for the reconciled select-all',
+    prefs.routeSelectionRows(fresh, reconciledCatalog)[2].auto_apply === true &&
+    prefs.routeSelectionRows(fresh, reconciledCatalog)[1].auto_apply === false);
+  check('auto_apply:false survives the catalog document roundtrip',
+    prefs.parseRouteCatalogDocument(prefs.serializeRouteCatalogDocument(MGMT,
+      manualOnlyCatalog, 'r', 11)).catalog.networks[0].auto_apply === false);
 
   const rows = prefs.routeSelectionRows(fresh, catalogFixture());
   check('rows recompute enabled from the selection, not from the catalog snapshot',
@@ -536,9 +623,9 @@ try {
   check('the catalog wrapper has exactly the five contract keys',
     deepEq(Object.keys(JSON.parse(writtenCatalogText)),
       ['v', 'management_url', 'updated_at_ms', 'request_id', 'catalog']));
-  check('the catalog entry has exactly the five native-contract keys',
+  check('the catalog entry has exactly the six native-contract keys',
     deepEq(Object.keys(JSON.parse(writtenCatalogText).catalog.networks[0]),
-      ['net_id', 'networks', 'candidate_count', 'enabled', 'is_exit']));
+      ['net_id', 'networks', 'candidate_count', 'enabled', 'is_exit', 'auto_apply']));
   check('neither document carries a credential-shaped field',
     !/token|jwt|secret|private_key|password|bearer/i.test(writtenSelectionText + writtenCatalogText));
 } finally {

@@ -1992,13 +1992,18 @@ export function connectorLogout(): ConnectorLogoutResult {
 //
 // ADDITIVE and READ-ONLY: a SEPARATE document from `connector_status()` /
 // `connector_network_config()` (their frozen JSON and key order are NOT
-// touched). It is the generation's startup selection verbatim plus the
+// touched). It is the generation's CURRENT route-selection state plus the
 // UNFILTERED advertised network catalog of the last applied NetworkMap — a
 // user-disabled network (and every HA candidate behind it) stays visible with
-// `enabled:false`. `available:false` + `serial:0` + `networks:[]` is the
-// native "no route catalog" state (no connector, before the first map, after
-// stop): the wrapper keeps it as such and never turns that honest state into
-// the unreadable `null`, and never fabricates an empty-but-active catalog.
+// `enabled:false`. The selection is NOT the raw startup preference: core
+// reconciles the single active exit node (`skip_auto_apply`) as part of every
+// applied map, so `selection` already reflects that reconciliation. The
+// additive per-row `auto_apply` is its input (`ANY` candidate row without
+// `skip_auto_apply`) and lets the shell mirror core's reconciled select-all.
+// `available:false` + `serial:0` + `networks:[]` is the native "no route
+// catalog" state (no connector, before the first map, after stop): the wrapper
+// keeps it as such and never turns that honest state into the unreadable
+// `null`, and never fabricates an empty-but-active catalog.
 //
 // EXACT native schema (copied field for field; public routing material only —
 // NetIDs, prefixes and counts, never a key, an fd or a secret):
@@ -2006,7 +2011,11 @@ export function connectorLogout(): ConnectorLogoutResult {
 //    "selection":{"selected_routes":[..],"deselected_routes":[..],
 //                 "deselect_all":bool},
 //    "networks":[{"net_id":"..","networks":["a.b.c.d/len"],
-//                 "candidate_count":n,"enabled":bool,"is_exit":bool}]}
+//                 "candidate_count":n,"enabled":bool,"is_exit":bool,
+//                 "auto_apply":bool}]}
+//
+// `auto_apply` is additive: an OLD core document omits it and the projection
+// defaults it to `true` (management auto-apply allowed), never to `false`.
 //
 // DEFENSIVE BY CONTRACT (the `connector_resource_status` pattern): the wrapper
 // answers `null` — never a throw — on a missing export, a platform throw, an
@@ -2035,6 +2044,7 @@ interface RawRouteNetworkRow {
   candidate_count?: number;
   enabled?: boolean;
   is_exit?: boolean;
+  auto_apply?: boolean;
 }
 
 interface RawRouteCatalogDoc {
@@ -2124,12 +2134,23 @@ function projectRouteCatalog(doc: RawRouteCatalogDoc): RouteCatalog | null {
     if (typeof row.enabled !== 'boolean' || typeof row.is_exit !== 'boolean') {
       return null;
     }
+    // Additive field: absent means an old core document, whose semantics were
+    // "management auto-apply allowed" ⇒ default true. A PRESENT wrong type is
+    // still a structural anomaly and refuses the document.
+    let autoApply: boolean = true;
+    if (row.auto_apply !== undefined) {
+      if (typeof row.auto_apply !== 'boolean') {
+        return null;
+      }
+      autoApply = row.auto_apply;
+    }
     networks.push({
       net_id: row.net_id,
       networks: prefixes,
       candidate_count: row.candidate_count,
       enabled: row.enabled,
-      is_exit: row.is_exit
+      is_exit: row.is_exit,
+      auto_apply: autoApply
     });
   }
   return {

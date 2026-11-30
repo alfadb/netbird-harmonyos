@@ -5336,10 +5336,16 @@ fn route_network_string(route: &config::Route) -> String {
 ///   "selection": {"selected_routes":[],"deselected_routes":["HostInternal"],"deselect_all":false},
 ///   "networks": [
 ///     {"net_id":"HostInternal","networks":["192.168.50.0/24"],
-///      "candidate_count":2,"enabled":false,"is_exit":false}
+///      "candidate_count":2,"enabled":false,"is_exit":false,"auto_apply":true}
 ///   ]
 /// }
 /// ```
+///
+/// `auto_apply` is the ADDITIVE per-network `!skip_auto_apply` aggregate (any
+/// candidate row, exactly `reconcile_exit_nodes`' predicate): the shell's
+/// reconciled select-all needs it to pick the same single auto-applicable exit
+/// without reading the raw rows. A shell built before this field defaults it
+/// to `true`; the existing keys and their order are untouched.
 ///
 /// `available` means "a NetworkMap was APPLIED" (the map-seen state), NOT
 /// "the applied map advertised routes": it is false only before the first map,
@@ -5391,6 +5397,8 @@ fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRout
         out.push_str(&jbool("enabled", net.enabled));
         out.push(',');
         out.push_str(&jbool("is_exit", net.is_exit));
+        out.push(',');
+        out.push_str(&jbool("auto_apply", net.auto_apply));
         out.push('}');
     }
     out.push_str("]}");
@@ -9023,7 +9031,7 @@ pub fn connector_network_config_json() -> String {
 ///   "selection": {"selected_routes":[],"deselected_routes":["HostInternal"],"deselect_all":false},
 ///   "networks": [
 ///     {"net_id":"HostInternal","networks":["192.168.50.0/24"],
-///      "candidate_count":2,"enabled":false,"is_exit":false}
+///      "candidate_count":2,"enabled":false,"is_exit":false,"auto_apply":true}
 ///   ]
 /// }
 /// ```
@@ -11971,7 +11979,7 @@ mod tests {
         assert!(shell.contains("192.168.50.0/24") && shell.contains("172.16.0.0/12"), "{shell}");
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":true,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
         );
     }
 
@@ -12019,7 +12027,7 @@ mod tests {
         // `enabled:false` for the disabled network only.
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
         );
     }
 
@@ -12062,7 +12070,7 @@ mod tests {
         assert!(
             shared
                 .routes_json()
-                .contains("{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"),
+                .contains("{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"),
             "{}",
             shared.routes_json()
         );
@@ -12151,7 +12159,7 @@ mod tests {
         assert_eq!(ids, vec!["corp"], "deselected wins");
         assert_eq!(
             conflicting.routes_json(),
-            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[\"HostInternal\"],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false}]}"
+            "{\"available\":true,\"serial\":7,\"selection\":{\"selected_routes\":[\"HostInternal\"],\"deselected_routes\":[\"HostInternal\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true},{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}]}"
         );
     }
 
@@ -12204,7 +12212,7 @@ mod tests {
         // catalog keeps BOTH rows — the effective/raw split is intact.
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[\"exit-auto\"],\"deselected_routes\":[\"exit-manual\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":true},{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true}]}"
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[\"exit-auto\"],\"deselected_routes\":[\"exit-manual\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":true,\"is_exit\":true,\"auto_apply\":true},{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}]}"
         );
     }
 
@@ -12230,7 +12238,62 @@ mod tests {
         assert_eq!(shared.lock().route_count, 0);
         assert_eq!(
             shared.routes_json(),
-            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-a\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true},{\"net_id\":\"exit-b\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true}]}"
+            "{\"available\":true,\"serial\":9,\"selection\":{\"selected_routes\":[],\"deselected_routes\":[\"exit-a\",\"exit-b\"],\"deselect_all\":false},\"networks\":[{\"net_id\":\"exit-a\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false},{\"net_id\":\"exit-b\",\"networks\":[\"0.0.0.0/0\"],\"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}]}"
+        );
+    }
+
+    /// The catalog row carries management's `skip_auto_apply` as the additive
+    /// `auto_apply` field the shell needs to mirror `select_all_reconciled`
+    /// without a second opinion: an exit group is auto-applicable when ANY
+    /// candidate row is (`reconcile_exit_nodes`' exact predicate, not the first
+    /// row), and a group whose rows are all flagged reports `auto_apply:false`.
+    #[test]
+    fn routes_document_exposes_auto_apply_per_logical_network() {
+        let _quiet = ring_quiet();
+        let shared = ConnectorShared::new_selected(true, None, RouteSelector::new());
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        let mut map = exit_selection_test_map(9, &[("exit-auto", false), ("exit-manual", true)]);
+        use crate::network_map::ManagedRoute;
+        // A third exit group with MIXED candidates: the group must report
+        // `auto_apply:true` because the second row is auto-applicable.
+        for (id, skip_auto_apply) in [("exit-mixed-ha", true), ("exit-mixed-ha-2", false)] {
+            map.routes.push(ManagedRoute {
+                id: id.into(),
+                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                domains: vec![],
+                net_id: "exit-mixed".into(),
+                network_type: 1,
+                peer: id.into(),
+                metric: 100,
+                masquerade: true,
+                keep_route: true,
+                skip_auto_apply,
+            });
+        }
+        apply_selected_map(&shared, registry.as_ref(), &host, map);
+
+        let catalog = shared.routes_json();
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-auto\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":true,\"auto_apply\":true}"
+            ),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-manual\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":1,\"enabled\":false,\"is_exit\":true,\"auto_apply\":false}"
+            ),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains(
+                "{\"net_id\":\"exit-mixed\",\"networks\":[\"0.0.0.0/0\"],\
+                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":true,\"auto_apply\":true}"
+            ),
+            "{catalog}"
         );
     }
 
@@ -12461,14 +12524,14 @@ mod tests {
         assert!(
             catalog.contains(
                 "{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\
-                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":false}"
+                 \"candidate_count\":2,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
         assert!(
             catalog.contains(
                 "{\"net_id\":\"corp\",\"networks\":[\"172.16.0.0/12\"],\
-                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
@@ -12726,14 +12789,14 @@ mod tests {
         assert!(
             catalog.contains(
                 "{\"net_id\":\"HostInternal\",\"networks\":[\"192.168.50.0/24\"],\
-                 \"candidate_count\":3,\"enabled\":false,\"is_exit\":false}"
+                 \"candidate_count\":3,\"enabled\":false,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
         assert!(
             catalog.contains(
                 "{\"net_id\":\"new-net\",\"networks\":[\"10.20.0.0/16\"],\
-                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false}"
+                 \"candidate_count\":1,\"enabled\":true,\"is_exit\":false,\"auto_apply\":true}"
             ),
             "{catalog}"
         );
