@@ -127,6 +127,40 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/management.rs"));
 }
 
+/// Maximum size of a DECODED incoming management gRPC message: 16 MiB.
+///
+/// Upstream raises the gRPC receive limit for the management client to
+/// `1024 * 1024 * 16` via `grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize
+/// (maxSize))` (`shared/management/client/grpc.go:38-45` — `EnvMaxRecvMsgSize`
+/// / `defaultMaxRecvMsgSize`, applied at :148-152 @ v0.84.0; already so in
+/// v0.81.4), overriding the gRPC library default of 4 MB. Only the RECV
+/// direction is raised upstream: `MaxCallSendMsgSize` is never set.
+///
+/// Why it matters here: tonic's client default is 4 MiB. A large account's
+/// legacy `NetworkMap` snapshot arrives as ONE `SyncResponse` frame; past
+/// 4 MiB tonic fails the frame with `OutOfRange`, which the sync loop treats
+/// as a stream break — it reconnects forever and never applies a snapshot.
+///
+/// tonic 0.14 exposes the limit on the GENERATED client
+/// (`ManagementServiceClient::max_decoding_message_size`), not on
+/// `Endpoint`; see [`management_stub`]. The signal client does NOT need it:
+/// upstream's `shared/signal/client/grpc.go` sets no `MaxCallRecvMsgSize`
+/// (v0.84.0), so its 4 MiB library default is intentional parity.
+pub const MAX_DECODING_MESSAGE_SIZE: usize = 1024 * 1024 * 16;
+
+/// Build the management stub with upstream's receive limit applied
+/// ([`MAX_DECODING_MESSAGE_SIZE`]). Both dial paths
+/// ([`ManagementGrpcClient::connect`],
+/// [`ManagementGrpcClient::connect_with_socket_source`]) go through this so
+/// the `Sync` stream — where the oversized frames actually show up — is
+/// covered too.
+fn management_stub(
+    channel: Channel,
+) -> proto::management_service_client::ManagementServiceClient<Channel> {
+    proto::management_service_client::ManagementServiceClient::new(channel)
+        .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
+}
+
 // ---------------------------------------------------------------------------
 // TLS configuration (injectable trust root)
 // ---------------------------------------------------------------------------
@@ -416,7 +450,7 @@ impl ManagementGrpcClient {
             map_transport_error("connect", e)
         })?;
         Ok(ManagementGrpcClient {
-            stub: proto::management_service_client::ManagementServiceClient::new(channel),
+            stub: management_stub(channel),
             envelope_keys,
             request_timeout,
         })
@@ -451,7 +485,7 @@ impl ManagementGrpcClient {
             map_transport_error("connect(protected mgmt socket)", e)
         })?;
         Ok(ManagementGrpcClient {
-            stub: proto::management_service_client::ManagementServiceClient::new(channel),
+            stub: management_stub(channel),
             envelope_keys,
             request_timeout,
         })
