@@ -223,6 +223,33 @@ try {
   check('secret-labelled key names are redacted regardless of value',
     m.looksSecret('setup_key', 'plain') === true && m.looksSecret('auth_token', 'x') === true &&
     m.looksSecret('credential', 'x') === true && m.looksSecret('password', 'x') === true);
+  // L5 peer-auth leaves: the four names contain auth/key/token but the core
+  // constructs them as booleans + `v1|v2|null` (client/core/src/connector.rs
+  // `peer_auth_json`), so the exact-key allowlist must let the safe shapes
+  // through and redact everything else.
+  check('the four L5 peer-auth leaves keep their true/false/na/v1/v2 text',
+    m.normalizeValue('peer_auth_enabled', 'false') === 'false' &&
+    m.normalizeValue('peer_auth_has_key', 'false') === 'false' &&
+    m.normalizeValue('peer_auth_bound_token', 'false') === 'false' &&
+    m.normalizeValue('peer_auth_relay_protocol', 'v1') === 'v1' &&
+    m.normalizeValue('peer_auth_enabled', 'true') === 'true' &&
+    m.normalizeValue('peer_auth_has_key', 'true') === 'true' &&
+    m.normalizeValue('peer_auth_bound_token', 'true') === 'true' &&
+    m.normalizeValue('peer_auth_relay_protocol', 'v2') === 'v2' &&
+    m.normalizeValue('peer_auth_bound_token', 'na') === 'na' &&
+    m.normalizeValue('peer_auth_relay_protocol', 'null') === 'null',
+    ['peer_auth_enabled', 'peer_auth_has_key', 'peer_auth_bound_token',
+      'peer_auth_relay_protocol'].map((k: string): string =>
+      `${k}=${m.normalizeValue(k, k.endsWith('protocol') ? 'v1' : 'false')}`).join(','));
+  check('an allowlisted peer-auth key carrying key material is still redacted',
+    m.normalizeValue('peer_auth_enabled', '-----BEGIN') === 'redacted' &&
+    m.normalizeValue('peer_auth_relay_protocol', wgKey) === 'redacted');
+  check('the peer-auth allowlist is exact (no prefix pass): siblings stay redacted',
+    m.looksSecret('peer_auth_key', 'plain') === true &&
+    m.looksSecret('peer_auth_token', 'true') === true &&
+    m.looksSecret('authToken', 'true') === true &&
+    m.normalizeValue('peer_auth_key', 'v1') === 'redacted' &&
+    m.normalizeValue('peer_auth_token', 'v1') === 'redacted');
   check('a readable value survives sanitising',
     m.normalizeValue('detail', 'vpn-tun up') === 'vpn-tun_up' &&
     m.normalizeValue('peer', 'peer-a.netbird.cloud') === 'peer-a.netbird.cloud');
