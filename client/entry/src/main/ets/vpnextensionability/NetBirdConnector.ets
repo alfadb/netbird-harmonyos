@@ -2367,6 +2367,8 @@ export function pollStatusOrNull(): ConnectorStatusResult | null {
 //    "relay_carrier":{"available":bool,"attached_lanes":n|null,
 //                     "pending_opens":n|null,"foreign_clients":n|null},
 //    "dns_lookups":{"pending_receivers":n|null},
+//    "peer_auth":{"enabled":bool|null,"has_key":bool|null,
+//                 "bound_token_present":bool|null,"relay_protocol":"v1"|"v2"|null},
 //    "wg":{"available":false,"reason":"not-collected"}}
 //
 // DEFENSIVE BY CONTRACT — a diagnostics probe must never be able to break the
@@ -2376,6 +2378,11 @@ export function pollStatusOrNull(): ConnectorStatusResult | null {
 // fields, so an arbitrary extra field the native document may add is dropped
 // rather than carried through. `wg` is deliberately not declared: that native
 // section is the constant "not-collected" marker, not a resource count.
+// `peer_auth` (L5) is declared and is the ONE section whose key set is
+// pinned EXACTLY: it carries booleans plus one enum token only, so a missing
+// or extra key is a different schema and refuses the whole snapshot. A
+// pre-L5 core that omits the key entirely is allowed — every leaf is then
+// the explicit UNKNOWN (null), never a fabricated switch-off.
 // ---------------------------------------------------------------------------
 
 export interface NativeConnectorCounts {
@@ -2434,6 +2441,23 @@ export interface NativeDnsLookupCounts {
   pending_receivers: number | null;
 }
 
+// L5 peer-auth diagnostics: booleans and ONE enum token only — never the
+// identity key, the bound token or any signature material.
+export interface NativePeerAuthCounts {
+  // The start config's `peer_auth_enabled` switch (fixed per generation);
+  // null = the leaf could not be read (unknown).
+  enabled: boolean | null;
+  // The generation really holds an identity key (switch on + key present).
+  has_key: boolean | null;
+  // The last advertised relay config carried a bound `authToken`; null =
+  // the relay leaf was busy (unknown).
+  bound_token_present: boolean | null;
+  // The protocol the installed relay credential advertises: 'v1' (legacy) or
+  // 'v2' (bound token); null = no relay client / stopped / slot busy. A
+  // future token is kept verbatim rather than flattened to `na`.
+  relay_protocol: string | null;
+}
+
 // The validated snapshot this side hands to callers: every section present,
 // every leaf of the schema's type (or null = UNKNOWN, rendered `na`).
 export interface ConnectorResourceStatus {
@@ -2444,6 +2468,8 @@ export interface ConnectorResourceStatus {
   socket_supply: NativeSocketSupplyCounts;
   relay_carrier: NativeRelayCarrierCounts;
   dns_lookups: NativeDnsLookupCounts;
+  // Absent in a pre-L5 core document: all four leaves are then null.
+  peer_auth: NativePeerAuthCounts;
 }
 
 // The un-validated parse shape: a malformed document may omit any section, so
@@ -2456,6 +2482,7 @@ interface RawConnectorResourceStatus {
   socket_supply?: NativeSocketSupplyCounts;
   relay_carrier?: NativeRelayCarrierCounts;
   dns_lookups?: NativeDnsLookupCounts;
+  peer_auth?: NativePeerAuthCounts | null;
 }
 
 // A type-valid leaf kept as-is; a JSON null / absent / type-anomalous leaf is
@@ -2475,6 +2502,17 @@ function nativeStateOrNull(value: string | null | undefined): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+// The L5 section's key set is pinned EXACTLY (four leaves, nothing else): an
+// extra or missing key means the document does not match the declared schema,
+// so the whole snapshot is refused instead of half-believed. The leaf TYPES
+// keep the usual leniency — a wrong type degrades that leaf to UNKNOWN.
+function isExactPeerAuthSection(value: NativePeerAuthCounts): boolean {
+  const keys: string[] = Object.keys(value);
+  return keys.length === 4 &&
+    keys.indexOf('enabled') >= 0 && keys.indexOf('has_key') >= 0 &&
+    keys.indexOf('bound_token_present') >= 0 && keys.indexOf('relay_protocol') >= 0;
+}
+
 function projectConnectorResourceStatus(doc: RawConnectorResourceStatus):
   ConnectorResourceStatus | null {
   // The document identity itself is refused when it is not a boolean: without
@@ -2488,6 +2526,7 @@ function projectConnectorResourceStatus(doc: RawConnectorResourceStatus):
   const supply: NativeSocketSupplyCounts | undefined = doc.socket_supply;
   const relay: NativeRelayCarrierCounts | undefined = doc.relay_carrier;
   const dns: NativeDnsLookupCounts | undefined = doc.dns_lookups;
+  const peerAuthRaw: NativePeerAuthCounts | null | undefined = doc.peer_auth;
   // A missing / non-object section is a structurally malformed document:
   // refuse the whole snapshot instead of half-believing it.
   if (connector === undefined || connector === null || typeof connector !== 'object' ||
@@ -2498,6 +2537,24 @@ function projectConnectorResourceStatus(doc: RawConnectorResourceStatus):
     dns === undefined || dns === null || typeof dns !== 'object') {
     return null;
   }
+  // `peer_auth` is OPTIONAL (a pre-L5 core omits the key entirely) but strict
+  // when present: an object with exactly the four declared keys. A JSON null
+  // is NOT the pre-L5 shape (that key is absent), so it is malformed too.
+  if (peerAuthRaw !== undefined && (peerAuthRaw === null ||
+    typeof peerAuthRaw !== 'object' || !isExactPeerAuthSection(peerAuthRaw))) {
+    return null;
+  }
+  const peerAuth: NativePeerAuthCounts =
+    peerAuthRaw === undefined || peerAuthRaw === null
+      ? {
+        enabled: null, has_key: null, bound_token_present: null, relay_protocol: null
+      }
+      : {
+        enabled: nativeFlagOrNull(peerAuthRaw.enabled),
+        has_key: nativeFlagOrNull(peerAuthRaw.has_key),
+        bound_token_present: nativeFlagOrNull(peerAuthRaw.bound_token_present),
+        relay_protocol: nativeStateOrNull(peerAuthRaw.relay_protocol)
+      };
   return {
     ok: doc.ok,
     connector: {
@@ -2533,7 +2590,8 @@ function projectConnectorResourceStatus(doc: RawConnectorResourceStatus):
     },
     dns_lookups: {
       pending_receivers: nativeCountOrNull(dns.pending_receivers)
-    }
+    },
+    peer_auth: peerAuth
   };
 }
 
@@ -2550,10 +2608,11 @@ export function connectorResourceStatus(): ConnectorResourceStatus | null {
   }
 }
 
-// The 22 scalar leaves of `connector_resource_status()`, each already rendered
-// as a diagnostics-safe token: a finite non-negative number keeps its decimal
-// value, `true`/`false` keep their boolean meaning, and a JSON null (the native
-// "busy leaf = unknown") renders `na` — never a fabricated 0 or false.
+// The 22 scalar leaves of `connector_resource_status()` plus the 4 L5
+// peer-auth leaves, each already rendered as a diagnostics-safe token: a
+// finite non-negative number keeps its decimal value, `true`/`false` keep
+// their boolean meaning, and a JSON null (the native "busy leaf = unknown")
+// renders `na` — never a fabricated 0 or false.
 export interface NativeResourceSample {
   conn_present: string;
   conn_gen: string;
@@ -2577,6 +2636,11 @@ export interface NativeResourceSample {
   relay_opens: string;
   relay_foreign: string;
   dns_pending: string;
+  // L5 peer-auth: booleans and the relay protocol token; NO key/token material.
+  peer_auth_enabled: string;
+  peer_auth_has_key: string;
+  peer_auth_bound_token: string;
+  peer_auth_relay_protocol: string;
 }
 
 const NATIVE_RESOURCE_NA: string = 'na';
@@ -2629,7 +2693,11 @@ export function nativeResourceSample(status: ConnectorResourceStatus | null): Na
     relay_lanes: NATIVE_RESOURCE_NA,
     relay_opens: NATIVE_RESOURCE_NA,
     relay_foreign: NATIVE_RESOURCE_NA,
-    dns_pending: NATIVE_RESOURCE_NA
+    dns_pending: NATIVE_RESOURCE_NA,
+    peer_auth_enabled: NATIVE_RESOURCE_NA,
+    peer_auth_has_key: NATIVE_RESOURCE_NA,
+    peer_auth_bound_token: NATIVE_RESOURCE_NA,
+    peer_auth_relay_protocol: NATIVE_RESOURCE_NA
   };
   if (status === null || status === undefined) {
     return sample;
@@ -2640,6 +2708,7 @@ export function nativeResourceSample(status: ConnectorResourceStatus | null): Na
   const supply: NativeSocketSupplyCounts = status.socket_supply;
   const relay: NativeRelayCarrierCounts = status.relay_carrier;
   const dns: NativeDnsLookupCounts = status.dns_lookups;
+  const peerAuth: NativePeerAuthCounts = status.peer_auth;
   sample.conn_present = nativeFlagText(c.present);
   sample.conn_gen = nativeCountText(c.generation);
   sample.conn_running = nativeFlagText(c.running);
@@ -2662,6 +2731,10 @@ export function nativeResourceSample(status: ConnectorResourceStatus | null): Na
   sample.relay_opens = nativeCountText(relay.pending_opens);
   sample.relay_foreign = nativeCountText(relay.foreign_clients);
   sample.dns_pending = nativeCountText(dns.pending_receivers);
+  sample.peer_auth_enabled = nativeFlagText(peerAuth.enabled);
+  sample.peer_auth_has_key = nativeFlagText(peerAuth.has_key);
+  sample.peer_auth_bound_token = nativeFlagText(peerAuth.bound_token_present);
+  sample.peer_auth_relay_protocol = nativeStateText(peerAuth.relay_protocol);
   return sample;
 }
 

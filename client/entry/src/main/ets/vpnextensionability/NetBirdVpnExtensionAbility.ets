@@ -1676,10 +1676,11 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // leaf then renders the explicit `na` — the probe can neither invent a zero
   // nor break the watcher.
   //
-  // TWO records, not one: the 22 scalar leaves do not fit one bounded
-  // (< MAX_LINE_CHARS) line, and the record builder would SILENTLY cut the
-  // tail. `stage` labels the group and `seq` its order, so no leaf is dropped;
-  // an extra interval or a per-5 s write is deliberately NOT added.
+  // THREE records, not one: the 22 scalar leaves plus the 4 L5 peer-auth
+  // leaves do not fit one bounded (< MAX_LINE_CHARS) line, and the record
+  // builder would SILENTLY cut the tail. `stage` labels the group and `seq`
+  // its order, so no leaf is dropped; an extra interval or a per-5 s write is
+  // deliberately NOT added.
   private sampleNativeResourceStatus(): void {
     const sample: NativeResourceSample = nativeResourceSample(connectorResourceStatus());
     const connectorFields: DiagFields = {
@@ -1702,6 +1703,18 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       'dns_pending': sample.dns_pending
     };
     this.diagMilestone('native_resource_sample', transportFields);
+    // L5 peer-auth: booleans + the relay protocol token, never the key or the
+    // bound token. Its own record because the two parts above are already at
+    // the 16-key bound; `stage=peer_auth|seq=3` keeps one 60 s tick readable
+    // as one sample.
+    const peerAuthFields: DiagFields = {
+      'stage': 'peer_auth', 'seq': 3,
+      'peer_auth_enabled': sample.peer_auth_enabled,
+      'peer_auth_has_key': sample.peer_auth_has_key,
+      'peer_auth_bound_token': sample.peer_auth_bound_token,
+      'peer_auth_relay_protocol': sample.peer_auth_relay_protocol
+    };
+    this.diagMilestone('native_resource_sample', peerAuthFields);
   }
 
   // F4 (REPORT.md §5, upstream android-client NetworkChangeDetector.java:211-230
