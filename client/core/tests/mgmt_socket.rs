@@ -613,7 +613,7 @@ async fn failing_provider_fails_closed_to_terminal_error() {
         Arc::new(factory),
         Arc::new(WgPeerRegistry::new()),
         Arc::new(NoopHost),
-        ConnectorSecrets { setup_key: "SETUP-KEY-SOCKET".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-SOCKET".into(), ..Default::default() },
         netbird_core::grpc::PeerMeta {
             hostname: "ohos-socket".into(),
             os_name: "harmonyos".into(),
@@ -687,7 +687,7 @@ async fn every_redial_takes_a_fresh_fd_matching_attempts() {
         Arc::new(factory),
         Arc::new(WgPeerRegistry::new()),
         host.clone(),
-        ConnectorSecrets { setup_key: "SETUP-KEY-SOCKET".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-SOCKET".into(), ..Default::default() },
         netbird_core::grpc::PeerMeta {
             hostname: "ohos-socket".into(),
             os_name: "harmonyos".into(),

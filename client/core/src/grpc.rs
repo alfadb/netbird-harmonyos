@@ -23,6 +23,7 @@
 //! | `LoginParams::jwt_token` | `LoginRequest.jwtToken` (3) | management.proto L181 |
 //! | `LoginParams::peer_keys.wg_pub_key` | `PeerKeys.wgPubKey: bytes` (2) | management.proto L190-196 |
 //! | `LoginParams::peer_keys.ssh_pub_key` | `PeerKeys.sshPubKey: bytes` (1) | management.proto L190-196 |
+//! | `LoginParams::peer_keys.auth_pub_key` | `PeerKeys.authPubKey: bytes` (3) | management.proto L196-197 (v0.84.0); 32 raw bytes, base64 only server-side (`peer_auth.go:25`) |
 //! | envelope `wgPubKey` | `EncryptedMessage.wgPubKey: string` (1) | `shared/management/client/grpc.go` `login()` (`c.key.PublicKey().String()`, i.e. base64) |
 //!
 //! Upstream quirk reproduced on purpose: `EncryptedMessage.wgPubKey` is the
@@ -230,6 +231,12 @@ pub struct PeerKeySet {
     pub wg_pub_key: Vec<u8>,
     /// SSH public key (optional). Empty = omit.
     pub ssh_pub_key: Vec<u8>,
+    /// L2 peer-auth Ed25519 public key: **32 raw bytes**, NOT base64
+    /// (`PeerKeys.authPubKey`, management.proto field 3; management does the
+    /// base64 encoding server-side, `peer_auth.go:25`). Empty = omit (legacy
+    /// login). Whether it is populated is the connector's
+    /// `peer_auth_enabled` decision — this module only maps the field.
+    pub auth_pub_key: Vec<u8>,
 }
 
 /// Minimal peer system metadata (`PeerSystemMeta` subset,
@@ -683,9 +690,9 @@ impl ManagementGrpcClient {
             peer_keys: Some(proto::PeerKeys {
                 ssh_pub_key: params.peer_keys.ssh_pub_key.clone(),
                 wg_pub_key: params.peer_keys.wg_pub_key.clone(),
-                // peer-auth is NOT implemented here: the v0.84.0 field is left
-                // empty and login stays on the legacy key path.
-                auth_pub_key: Vec::new(),
+                // L2: caller-decided (empty = legacy login; 32 raw bytes =
+                // peer-auth enabled with an identity key). NOT base64 here.
+                auth_pub_key: params.peer_keys.auth_pub_key.clone(),
             }),
             meta: Some(build_peer_system_meta(&params.meta)),
             dns_labels: Vec::new(),
@@ -944,6 +951,7 @@ mod tests {
             peer_keys: PeerKeySet {
                 wg_pub_key: b"BASE64WGKEY".to_vec(),
                 ssh_pub_key: b"SSHPUB".to_vec(),
+                auth_pub_key: Vec::new(),
             },
             meta: PeerMeta {
                 hostname: "ohos-dev".into(),
@@ -958,6 +966,7 @@ mod tests {
         let keys = req.peer_keys.as_ref().expect("peer keys set");
         assert_eq!(keys.wg_pub_key, b"BASE64WGKEY".to_vec());
         assert_eq!(keys.ssh_pub_key, b"SSHPUB".to_vec());
+        assert!(keys.auth_pub_key.is_empty(), "authPubKey stays absent when not set");
         let meta = req.meta.as_ref().expect("meta set");
         assert_eq!(meta.hostname, "ohos-dev");
         assert_eq!(meta.go_os, "harmonyos");
@@ -973,6 +982,31 @@ mod tests {
         let bytes = req.encode_to_vec();
         let decoded = proto::LoginRequest::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded.setup_key, "SETUP-KEY-1");
+    }
+
+    // L2: `PeerKeys.authPubKey` 是公钥的 **32 字节原始字节**（management 侧才
+    // base64，peer_auth.go:25）；不设置时保持空（legacy）。
+    #[test]
+    fn login_request_carries_raw_auth_pub_key() {
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pubkey = key.public_key();
+        assert_eq!(pubkey.len(), crate::peer_auth::AUTH_PUB_KEY_LEN);
+        let params = LoginParams {
+            peer_keys: PeerKeySet {
+                auth_pub_key: pubkey.to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let req = ManagementGrpcClient::build_login_request(&params);
+        let keys = req.peer_keys.as_ref().expect("peer keys set");
+        assert_eq!(keys.auth_pub_key.len(), 32, "32 raw bytes, not base64");
+        assert_eq!(keys.auth_pub_key, pubkey.to_vec());
+        assert_eq!(keys.auth_pub_key, key.public_key().to_vec());
+
+        // switch OFF path: no key set on the request
+        let off = ManagementGrpcClient::build_login_request(&LoginParams::default());
+        assert!(off.peer_keys.expect("peer keys set").auth_pub_key.is_empty());
     }
 
     #[test]

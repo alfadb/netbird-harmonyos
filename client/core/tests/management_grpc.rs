@@ -51,6 +51,7 @@ use netbird_core::grpc::{
 use netbird_core::management::{
     decode_pem_certificates, Credential, ManagementClient, ManagementError,
 };
+use netbird_core::peer_auth::PeerAuthKey;
 use prost::Message as _;
 use prost_types::Timestamp;
 use rcgen::{
@@ -221,6 +222,7 @@ struct CapturedLogin {
     setup_key: String,
     jwt_token: String,
     peer_keys_wg_pub_key: Vec<u8>,
+    peer_keys_auth_pub_key: Vec<u8>,
     meta_hostname: String,
 }
 
@@ -340,6 +342,7 @@ impl ManagementService for MockManagement {
                     setup_key: req.setup_key.clone(),
                     jwt_token: req.jwt_token.clone(),
                     peer_keys_wg_pub_key: req.peer_keys.as_ref().map(|k| k.wg_pub_key.clone()).unwrap_or_default(),
+                    peer_keys_auth_pub_key: req.peer_keys.as_ref().map(|k| k.auth_pub_key.clone()).unwrap_or_default(),
                     meta_hostname: req.meta.as_ref().map(|m| m.hostname.clone()).unwrap_or_default(),
                 });
                 response.encode_to_vec()
@@ -358,6 +361,7 @@ impl ManagementService for MockManagement {
                     setup_key: req.setup_key.clone(),
                     jwt_token: req.jwt_token.clone(),
                     peer_keys_wg_pub_key: req.peer_keys.as_ref().map(|k| k.wg_pub_key.clone()).unwrap_or_default(),
+                    peer_keys_auth_pub_key: req.peer_keys.as_ref().map(|k| k.auth_pub_key.clone()).unwrap_or_default(),
                     meta_hostname: req.meta.as_ref().map(|m| m.hostname.clone()).unwrap_or_default(),
                 });
                 let reply_peer = server.reply_for.clone().unwrap_or(client_pk);
@@ -463,6 +467,7 @@ fn login_params(setup_key: &str) -> LoginParams {
         peer_keys: PeerKeySet {
             wg_pub_key: b"BASE64WGKEY-IGNORED-BY-LOGIN".to_vec(),
             ssh_pub_key: Vec::new(),
+            auth_pub_key: Vec::new(),
         },
         meta: PeerMeta {
             hostname: "ohos-device".into(),
@@ -517,6 +522,33 @@ async fn login_encrypted_envelope_server_really_decrypts_and_replies() {
     );
     assert_eq!(seen.meta_hostname, "ohos-device");
     assert_eq!(seen.jwt_token, "");
+    assert!(seen.peer_keys_auth_pub_key.is_empty(), "legacy login carries no authPubKey");
+}
+
+/// L2: the peer-auth public key rides `PeerKeys.authPubKey` as the RAW 32
+/// bytes (management base64-encodes it server-side, `peer_auth.go:25`), as
+/// really decrypted by the mock server.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_reports_raw_auth_pub_key_on_the_wire() {
+    let ca = make_test_ca("n3-3 test CA");
+    let keys = client_keys();
+    let auth = PeerAuthKey::generate().expect("peer auth key");
+    let svc = MockManagement::encrypted(LoginResponse::default());
+    let captured = svc.clone();
+    let addr = spawn_tls_management(&ca, svc).await;
+
+    let mut client = connect_tls_with(&ca, addr, keys).await;
+    let mut params = login_params("l2-setup-key");
+    params.peer_keys.auth_pub_key = auth.public_key().to_vec();
+    client.login(params).await.expect("login ok");
+
+    let seen = captured.captured_login();
+    assert_eq!(
+        seen.peer_keys_auth_pub_key,
+        auth.public_key().to_vec(),
+        "authPubKey = raw Ed25519 public key bytes"
+    );
+    assert_eq!(seen.peer_keys_auth_pub_key.len(), 32);
 }
 
 /// The default body mode must be the ENCRYPTED path: against a mock that
