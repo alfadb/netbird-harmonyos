@@ -1035,7 +1035,7 @@ fn spawn_connector(
         )),
         wg,
         host.clone(),
-        ConnectorSecrets { setup_key: "SETUP-KEY-TEST-OK".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-TEST-OK".into(), ..Default::default() },
         PeerMeta {
             hostname: "ohos-n13-test".into(),
             os_name: "harmonyos".into(),

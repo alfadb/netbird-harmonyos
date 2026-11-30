@@ -217,6 +217,13 @@ pub struct NetbirdServers {
     pub signal: Option<String>,
     /// Relay servers (`relay`, consumed upstream at engine.go:1144).
     pub relay: Option<RelayServers>,
+    /// Bound peer-auth token (`NetbirdConfig.authToken`, v0.84.0 field 7,
+    /// proto L347-349): opaque bytes issued by management, **empty = none**.
+    /// Kept next to the signal URI so L3 can read it from the SAME config the
+    /// signal link is armed from (L2 only carries it; it injects no metadata).
+    /// When set it replaces the legacy relay token fields — the priority is
+    /// decided by the connector's `peer_auth_enabled` switch, not here.
+    pub auth_token: Vec<u8>,
 }
 
 /// One TURN server (`ProtectedHostConfig`).
@@ -239,6 +246,11 @@ pub struct RelayServers {
     pub token_payload: String,
     /// Auth token signature (`tokenSignature`, field 3).
     pub token_signature: String,
+    /// Bound peer-auth token copied from `NetbirdConfig.authToken` (the
+    /// `RelayConfig` message itself has no such field). Empty = none. Both
+    /// forms may be retained at once (defensive: upstream never double-sends,
+    /// `peer_auth.go:39-46`); the connector picks one by its switch.
+    pub auth_token: Vec<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +447,11 @@ impl NetbirdServers {
                 urls: r.urls.clone(),
                 token_payload: r.token_payload.clone(),
                 token_signature: r.token_signature.clone(),
+                // field 7 of NetbirdConfig, NOT of RelayConfig — carried on the
+                // relay seam so `relay_apply` can see both forms at once.
+                auth_token: cfg.auth_token.clone(),
             }),
+            auth_token: cfg.auth_token.clone(),
         }
     }
 }
@@ -733,7 +749,7 @@ mod tests {
             }),
             flow: None,
             metrics: None,
-            // v0.84.0 field; peer-auth is not implemented, so it stays empty.
+            // v0.84.0 field: empty = no bound token (legacy)
             auth_token: Vec::new(),
         };
         let servers = NetbirdServers::from_proto(&cfg);
@@ -745,7 +761,53 @@ mod tests {
         let relay = servers.relay.expect("relay");
         assert_eq!(relay.urls, vec!["rels://relay.netbird.io:443"]);
         assert_eq!(relay.token_payload, "payload");
+        assert!(relay.auth_token.is_empty(), "no bound token in this config");
+        assert!(servers.auth_token.is_empty(), "no bound token in this config");
         // default has no servers at all
         assert_eq!(NetbirdServers::from_proto(&proto::NetbirdConfig::default()), NetbirdServers::default());
+    }
+
+    // L2: `NetbirdConfig.authToken`（v0.84.0 field 7）原样解码成不透明字节；
+    // legacy relay 两字段缺失时它们保持空（由 connector 决定走绑定路径）。
+    #[test]
+    fn auth_token_is_decoded_without_legacy_token_fields() {
+        let token: Vec<u8> = (0..crate::peer_auth::AUTH_TOKEN_SIZE as u8).collect();
+        let cfg = proto::NetbirdConfig {
+            relay: Some(proto::RelayConfig {
+                urls: vec!["rels://relay.netbird.io:443".into()],
+                ..Default::default()
+            }),
+            auth_token: token.clone(),
+            ..Default::default()
+        };
+        let servers = NetbirdServers::from_proto(&cfg);
+        assert_eq!(servers.auth_token, token, "NetbirdConfig.authToken decoded verbatim");
+        let relay = servers.relay.expect("relay");
+        assert_eq!(relay.urls, vec!["rels://relay.netbird.io:443"]);
+        assert!(relay.token_payload.is_empty(), "legacy payload absent");
+        assert!(relay.token_signature.is_empty(), "legacy signature absent");
+        assert_eq!(relay.auth_token, token, "relay seam carries the bound token");
+    }
+
+    // L2: 上游永不双发（peer_auth.go:39-46），但本仓防御性定义：两者同现时
+    // 都保留在结构里，由 connector 按开关决定优先级。
+    #[test]
+    fn auth_token_and_legacy_token_fields_are_both_retained() {
+        let token = vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        let cfg = proto::NetbirdConfig {
+            relay: Some(proto::RelayConfig {
+                urls: vec!["rels://relay.netbird.io:443".into()],
+                token_payload: "legacy-payload".into(),
+                token_signature: "legacy-signature".into(),
+            }),
+            auth_token: token.clone(),
+            ..Default::default()
+        };
+        let servers = NetbirdServers::from_proto(&cfg);
+        assert_eq!(servers.auth_token, token);
+        let relay = servers.relay.expect("relay");
+        assert_eq!(relay.token_payload, "legacy-payload");
+        assert_eq!(relay.token_signature, "legacy-signature");
+        assert_eq!(relay.auth_token, token);
     }
 }

@@ -683,7 +683,7 @@ async fn lifecycle_login_updates_apply_to_data_plane() {
     let host = Arc::new(RecordingHost::default());
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into(), ..Default::default() },
         None,
         wg.clone(),
         host.clone(),
@@ -793,7 +793,7 @@ async fn stream_break_reconnects_and_continues() {
     let host = Arc::new(RecordingHost::default());
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into(), ..Default::default() },
         None,
         wg.clone(),
         host.clone(),
@@ -829,7 +829,7 @@ async fn permission_denied_on_login_is_terminal() {
 
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         Some(Duration::from_secs(60)), // a REAL budget: retries would be visible
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1075,7 +1075,7 @@ async fn setup_key_mode_registers_with_the_setup_key_after_a_keyless_login() {
 
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         None,
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1111,7 +1111,7 @@ async fn setup_key_mode_skips_register_when_the_keyless_login_succeeds() {
 
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         None,
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1422,7 +1422,7 @@ async fn account_extend_validates_input_and_never_leaks_server_text() {
 async fn retry_budget_exhaustion_is_bounded_and_sanitized() {
     let handle = spawn_connector(
         std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
-        ConnectorSecrets { setup_key: "SETUP-KEY-X".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-X".into(), ..Default::default() },
         Some(Duration::ZERO), // spent immediately → exactly one attempt
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1474,7 +1474,7 @@ async fn stop_is_idempotent_cleans_up_and_never_logs_out() {
         let host = Arc::new(RecordingHost::default());
         let handle = spawn_connector(
             addr,
-            ConnectorSecrets { setup_key: "SETUP-KEY-OK".into() },
+            ConnectorSecrets { setup_key: "SETUP-KEY-OK".into(), ..Default::default() },
             None,
             wg.clone(),
             host.clone(),
@@ -1545,7 +1545,7 @@ async fn explicit_logout_fires_once_and_stop_after_it_stays_silent() {
 
         let handle = spawn_connector(
             addr,
-            ConnectorSecrets { setup_key: "SETUP-KEY-OK".into() },
+            ConnectorSecrets { setup_key: "SETUP-KEY-OK".into(), ..Default::default() },
             None,
             Arc::new(WgPeerRegistry::new()),
             Arc::new(RecordingHost::default()),
@@ -1602,7 +1602,7 @@ async fn failing_wg_applier_is_reported_not_fatal() {
     let host = Arc::new(RecordingHost::default());
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into() },
+        ConnectorSecrets { setup_key: "SETUP-KEY-OK".into(), ..Default::default() },
         None,
         Arc::new(FailingWgApplier),
         host.clone(),
@@ -1643,7 +1643,7 @@ async fn secrets_never_leak_into_status_errors_or_debug() {
     let addr = spawn_mock(mock.clone()).await;
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         Some(Duration::ZERO),
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1674,7 +1674,7 @@ async fn secrets_never_leak_into_status_errors_or_debug() {
         .push_back(Ok(login_response(Some(1_700_000_000))));
     let handle2 = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         None,
         Arc::new(WgPeerRegistry::new()),
         Arc::new(RecordingHost::default()),
@@ -1730,7 +1730,7 @@ async fn secrets_never_leak_into_status_errors_or_debug() {
     let wg = Arc::new(WgPeerRegistry::new());
     let handle = spawn_connector(
         addr,
-        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into() },
+        ConnectorSecrets { setup_key: SENTINEL_SETUP_KEY.into(), ..Default::default() },
         None,
         wg.clone(),
         Arc::new(RecordingHost::default()),

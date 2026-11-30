@@ -24,7 +24,9 @@
 //!   "mtu":            1280 (optional, 576..=1500, default 1280),
 //!   "listen_port":    51820 | null (optional, 0 = ephemeral),
 //!   "peer_auth_key":  "-----BEGIN PRIVATE KEY-----\n... (optional,
-//!                      PKCS#8 Ed25519 PEM, L1 peer-auth identity key)"
+//!                      PKCS#8 Ed25519 PEM, L1 peer-auth identity key)",
+//!   "peer_auth_enabled": false (optional, default false; true requires
+//!                      peer_auth_key — see the field docs)
 //! }
 //! ```
 //!
@@ -91,9 +93,28 @@ pub struct ClientConfig {
     pub listen_port: Option<u16>,
     /// L1 peer-auth 身份私钥（可选）：PKCS#8 Ed25519 PEM **原文**（与
     /// `private_key` 同一 JSON 文档，由 ArkTS 持久化）。`None` = 未配置。
-    /// 解析期就用 [`crate::peer_auth::PeerAuthKey::from_pkcs8`] 校验形状；
-    /// 是否真的启用对端认证是 L5 的开关，本字段不决定任何行为。
+    /// 解析期就用 [`crate::peer_auth::PeerAuthKey::from_pkcs8`] 校验形状。
+    /// 是否真的启用由 [`ClientConfig::peer_auth_enabled`] 决定。
     pub peer_auth_key: Option<String>,
+    /// L2 peer-auth 开关（JSON 键 `peer_auth_enabled`，默认 **false**）。
+    ///
+    /// 语义严格二态、**不可混用**：
+    /// - **开（true）**：登录上报 `PeerKeys.authPubKey`（Ed25519 公钥的
+    ///   32 字节**原始字节**，base64 由 management 侧做），并消费
+    ///   Management 下发的 `NetbirdConfig.authToken` 作为绑定的 Signal/Relay
+    ///   身份（L3/L4 接线）。**前提**：服务端是 NetBird **0.84.0+** 且已配
+    ///   好 `peerAuth.signingKeyFile`（否则签不出 token），并且每个
+    ///   Signal/Relay 都已用 `--peer-auth-public-keys` 配好该 Management
+    ///   公钥（否则验签失败、被拒连）。
+    /// - **关（false，默认）**：完全 legacy —— 不上报公钥、不消费
+    ///   `authToken`（即使服务端意外下发也不读），relay 只走
+    ///   `tokenPayload`/`tokenSignature` 两字段的 v1 通道。
+    ///
+    /// 开 = true 时 `peer_auth_key` **必须存在**（解析期强制拒绝缺失）；
+    /// 关时即使配置了密钥也不会上报。服务端一旦打开
+    /// `--peer-auth-required`，关开关会同时失去 signal 与 relay（flag
+    /// day），只能作为回退手段。
+    pub peer_auth_enabled: bool,
 }
 
 /// Default tunnel MTU when the document omits `mtu`: the OFFICIAL client's
@@ -195,6 +216,7 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
     let mut mtu: Option<u16> = None;
     let mut listen_port: Option<Option<u16>> = None;
     let mut peer_auth_key: Option<String> = None;
+    let mut peer_auth_enabled: Option<bool> = None;
 
     for (key, val) in entries {
         macro_rules! dup {
@@ -303,6 +325,12 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
                 })?;
                 peer_auth_key = Some(s.to_string());
             }
+            "peer_auth_enabled" => {
+                if peer_auth_enabled.is_some() {
+                    dup!("peer_auth_enabled")
+                }
+                peer_auth_enabled = Some(field_bool(val, "peer_auth_enabled")?);
+            }
             other => {
                 return Err(ConfigError::Field {
                     field: "(root)",
@@ -316,6 +344,18 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
         field: f,
         reason: "missing required field".into(),
     };
+    let peer_auth_enabled = peer_auth_enabled.unwrap_or(false);
+    // L2: 二态不可混 —— 开但缺身份密钥就无法上报 authPubKey，而服务端一旦
+    // 要求认证就会同时失去 signal 与 relay；在解析期就拒绝，别让连接期才炸。
+    if peer_auth_enabled && peer_auth_key.is_none() {
+        return Err(ConfigError::Field {
+            field: "peer_auth_enabled",
+            reason: "requires 'peer_auth_key' (PKCS#8 Ed25519 private key): enabling \
+                     peer-auth reports authPubKey and consumes authToken, so the identity \
+                     key must be configured in the same document"
+                .into(),
+        });
+    }
     Ok(ClientConfig {
         private_key: private_key.ok_or_else(|| missing("private_key"))?,
         peer_public_key: peer_public_key.ok_or_else(|| missing("peer_public_key"))?,
@@ -326,6 +366,7 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
         mtu: mtu.unwrap_or(DEFAULT_MTU),
         listen_port: listen_port.unwrap_or(None),
         peer_auth_key,
+        peer_auth_enabled,
     })
 }
 
@@ -353,6 +394,10 @@ fn field_num(val: &Json, field: &'static str) -> Result<u64, ConfigError> {
     val.as_uint_ok(field)
 }
 
+fn field_bool(val: &Json, field: &'static str) -> Result<bool, ConfigError> {
+    val.as_bool_ok(field)
+}
+
 fn field_arr<'a>(val: &'a Json, field: &'static str) -> Result<&'a [Json], ConfigError> {
     val.as_arr_ok(field)
 }
@@ -373,6 +418,15 @@ impl Json {
             _ => Err(ConfigError::Field {
                 field,
                 reason: "expected a non-negative integer".into(),
+            }),
+        }
+    }
+    fn as_bool_ok(&self, field: &'static str) -> Result<bool, ConfigError> {
+        match self {
+            Json::Bool(b) => Ok(*b),
+            _ => Err(ConfigError::Field {
+                field,
+                reason: "expected a JSON boolean".into(),
             }),
         }
     }
@@ -1099,6 +1153,56 @@ mod tests {
         );
         let err = ClientConfig::from_json(&bad).unwrap_err();
         assert!(matches!(err, ConfigError::Field { field: "peer_auth_key", .. }), "{err}");
+    }
+
+    // L2: peer-auth 开关（默认 false；true 必须同时给密钥；重复键拒绝）
+    #[test]
+    fn peer_auth_enabled_defaults_false_and_requires_key() {
+        let cfg = ClientConfig::from_json(&valid_doc()).expect("valid doc");
+        assert!(!cfg.peer_auth_enabled, "开关默认 false");
+
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let pem = crate::util::json_escape(&key.to_pkcs8_pem());
+        let mk = |enabled: &str, key_field: &str| {
+            format!(
+                "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+                  \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+                  \"peer_auth_enabled\":{enabled}{key_field}}}",
+                key_text(1),
+                key_text(2),
+            )
+        };
+
+        // true + 缺 key → 解析期拒绝，错误指向开关并要求密钥
+        let err = ClientConfig::from_json(&mk("true", "")).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "peer_auth_enabled", .. }), "{err}");
+        assert!(err.to_string().contains("peer_auth_key"), "{err}");
+
+        let key_field = format!(",\"peer_auth_key\":\"{pem}\"");
+        // true + 合法 key → 通过
+        let cfg = ClientConfig::from_json(&mk("true", &key_field)).expect("enabled with key");
+        assert!(cfg.peer_auth_enabled);
+        assert!(cfg.peer_auth_key.is_some());
+
+        // false + key 仍合法（密钥已配但开关关闭 = 纯 legacy）
+        let cfg = ClientConfig::from_json(&mk("false", &key_field)).expect("disabled with key");
+        assert!(!cfg.peer_auth_enabled);
+        assert!(cfg.peer_auth_key.is_some());
+
+        // 重复键拒绝
+        let doc = format!(
+            "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+              \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+              \"peer_auth_enabled\":true,\"peer_auth_enabled\":false{key_field}}}",
+            key_text(1),
+            key_text(2),
+        );
+        let err = ClientConfig::from_json(&doc).unwrap_err();
+        assert!(err.to_string().contains("duplicate field"), "{err}");
+
+        // 非布尔拒绝
+        let err = ClientConfig::from_json(&mk("\"yes\"", &key_field)).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "peer_auth_enabled", .. }), "{err}");
     }
 
     #[test]

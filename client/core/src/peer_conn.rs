@@ -952,6 +952,9 @@ pub struct SignalLinkConfig {
     pub keys: EnvelopeKeyPair,
     pub sockets: Arc<dyn ManagementSocketProvider>,
     pub connect_addr: SocketAddr,
+    /// L3 peer-auth: the shared token/proof handler. `None` = legacy (not one
+    /// `x-netbird-auth-*` metadata is attached).
+    pub auth: Option<Arc<crate::signal::SignalAuth>>,
 }
 
 /// signal worker 事件（connector 侧消费：状态暴露 + 编排路由）。
@@ -1035,6 +1038,12 @@ pub fn spawn_signal_link_shared(
                     }
                 }
             }
+        };
+        // L3: attach the peer-auth handler to every RPC this link makes
+        // (ConnectStream + unary Send); legacy links keep the exact old shape.
+        let client = match cfg.auth.clone() {
+            Some(auth) => client.with_signal_auth(auth),
+            None => client,
         };
         let registered = exchange.registered.clone();
         let sink = on_event.clone();

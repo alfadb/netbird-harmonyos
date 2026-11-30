@@ -57,7 +57,10 @@ use netbird_core::grpc::{GrpcTlsConfig, GrpcTransport};
 use netbird_core::mgmtsock::{mgmt_socket_open, ManagementSocketProvider, ProtectedSocketFdSource};
 use netbird_core::signal::proto::signal_exchange_server::{SignalExchange, SignalExchangeServer};
 use netbird_core::signal::proto::{Body, EncryptedMessage};
-use netbird_core::signal::{HEADER_ID, HEADER_REGISTERED};
+use netbird_core::signal::{
+    HEADER_ID, HEADER_REGISTERED, METADATA_HOSTNAME, METADATA_SIGNATURE, METADATA_TIMESTAMP,
+    METADATA_TOKEN,
+};
 use netbird_core::signal::SignalClient;
 
 // Host-test link surface (same as the other integration tests): the
@@ -351,6 +354,44 @@ pub struct SignalMock {
     /// The decrypting sink peer (optionally also registered as a
     /// forwarding destination under its public key).
     pub sink: Arc<Mutex<Option<SinkPeer>>>,
+    /// L3: simulate a `--peer-auth-required` Signal server: any RPC without
+    /// the complete 4-metadata credential is refused with `Unauthenticated`.
+    pub require_peer_auth: Arc<AtomicBool>,
+    /// L3: when set, the mock verifies `x-netbird-auth-sig-bin` with this
+    /// Ed25519 public key over the upstream proof message (a REAL server
+    /// check, not just presence).
+    pub peer_auth_pubkey: Arc<Mutex<Option<[u8; 32]>>>,
+    /// L3: peer-auth metadata observed on `ConnectStream` registrations, in
+    /// order (one entry per registration attempt).
+    peer_auth_seen: Arc<Mutex<Vec<SeenPeerAuth>>>,
+    /// L3: peer-auth metadata observed on unary `Send` calls, in order.
+    send_peer_auth_seen: Arc<Mutex<Vec<SeenPeerAuth>>>,
+}
+
+/// The 4 peer-auth metadata values as seen by the server (`wire.go:12-18`);
+/// each field is `None` when the key was absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeenPeerAuth {
+    pub token: Option<Vec<u8>>,
+    pub timestamp: Option<String>,
+    pub hostname: Option<String>,
+    pub signature: Option<Vec<u8>>,
+}
+
+impl SeenPeerAuth {
+    /// How many of the 4 keys were present (0 = legacy, 4 = complete,
+    /// anything else = malformed, `verifier.go:44-57`).
+    fn present(&self) -> usize {
+        [
+            self.token.is_some(),
+            self.timestamp.is_some(),
+            self.hostname.is_some(),
+            self.signature.is_some(),
+        ]
+        .iter()
+        .filter(|p| **p)
+        .count()
+    }
 }
 
 impl Default for SignalMock {
@@ -371,6 +412,10 @@ impl Default for SignalMock {
             hung_registrations: Arc::new(AtomicU64::new(0)),
             self_addressed: Arc::new(AtomicU64::new(0)),
             sink: Arc::new(Mutex::new(None)),
+            require_peer_auth: Arc::new(AtomicBool::new(false)),
+            peer_auth_pubkey: Arc::new(Mutex::new(None)),
+            peer_auth_seen: Arc::new(Mutex::new(Vec::new())),
+            send_peer_auth_seen: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -401,6 +446,92 @@ impl SignalMock {
     /// [`Self::hang_first_registration`].
     pub fn hung_registrations(&self) -> u64 {
         self.hung_registrations.load(Ordering::Acquire)
+    }
+
+    /// L3: peer-auth metadata seen on each `ConnectStream` registration.
+    pub fn peer_auth_seen(&self) -> Vec<SeenPeerAuth> {
+        self.peer_auth_seen.lock().expect("peer_auth_seen").clone()
+    }
+
+    /// L3: peer-auth metadata seen on each unary `Send`.
+    pub fn send_peer_auth_seen(&self) -> Vec<SeenPeerAuth> {
+        self.send_peer_auth_seen
+            .lock()
+            .expect("send_peer_auth_seen")
+            .clone()
+    }
+
+    /// L3: extract + validate the 4 peer-auth metadata values the way
+    /// `signal/server/peer_auth.go:103-126` does: all absent = legacy (only
+    /// allowed when not required); partially present = MALFORMED, always
+    /// refused; complete = parse the ts and verify the proof signature when
+    /// the test supplied the peer's auth public key.
+    fn observe_peer_auth(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        into: &Arc<Mutex<Vec<SeenPeerAuth>>>,
+    ) -> Result<SeenPeerAuth, Status> {
+        let seen = SeenPeerAuth {
+            token: metadata
+                .get_bin(METADATA_TOKEN)
+                .and_then(|v| v.to_bytes().ok())
+                .map(|b| b.to_vec()),
+            timestamp: metadata
+                .get(METADATA_TIMESTAMP)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            hostname: metadata
+                .get(METADATA_HOSTNAME)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            signature: metadata
+                .get_bin(METADATA_SIGNATURE)
+                .and_then(|v| v.to_bytes().ok())
+                .map(|b| b.to_vec()),
+        };
+        into.lock().expect("peer auth seen").push(seen.clone());
+
+        match seen.present() {
+            0 => {
+                if self.require_peer_auth.load(Ordering::SeqCst) {
+                    return Err(Status::unauthenticated(
+                        "peer-auth-required: no peer-auth metadata",
+                    ));
+                }
+                Ok(seen)
+            }
+            4 => {
+                let token = seen.token.as_deref().expect("present");
+                let host = seen.hostname.as_deref().expect("present");
+                let sig = seen.signature.as_deref().expect("present");
+                let ts: u64 = seen
+                    .timestamp
+                    .as_deref()
+                    .expect("present")
+                    .parse()
+                    .map_err(|_| Status::unauthenticated("malformed peer-auth timestamp"))?;
+                if host.is_empty() || host.len() > u8::MAX as usize || sig.len() != 64 {
+                    return Err(Status::unauthenticated("malformed peer-auth metadata"));
+                }
+                if let Some(pubkey) = *self.peer_auth_pubkey.lock().expect("peer auth pubkey") {
+                    let msg = netbird_core::peer_auth::build_proof_message(
+                        netbird_core::peer_auth::SERVICE_SIGNAL,
+                        token,
+                        ts,
+                        host,
+                    );
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pubkey)
+                        .verify(&msg, sig)
+                        .map_err(|_| {
+                            Status::unauthenticated("peer-auth: proof signature rejected")
+                        })?;
+                }
+                Ok(seen)
+            }
+            _ => Err(Status::unauthenticated(
+                "malformed peer-auth metadata (partial credential)",
+            )),
+        }
     }
 
     fn record_if_sink(&self, env: &EncryptedMessage) {
@@ -455,6 +586,9 @@ impl SignalExchange for SignalMock {
         &self,
         request: Request<EncryptedMessage>,
     ) -> Result<Response<EncryptedMessage>, Status> {
+        // L3: every unary Send must carry the same 4 metadata (auth.go
+        // metadataPairs is attached to ConnectStream AND Send).
+        self.observe_peer_auth(request.metadata(), &self.send_peer_auth_seen)?;
         let env = request.into_inner();
         self.unary_sends.fetch_add(1, Ordering::AcqRel);
         if env.remote_key == env.key {
@@ -481,6 +615,9 @@ impl SignalExchange for SignalMock {
         if self.fail_registration_unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("signal service down (test)"));
         }
+        // L3: required/malformed credential check BEFORE the identity header
+        // (upstream `authenticate` runs before `RegisterPeer`).
+        self.observe_peer_auth(request.metadata(), &self.peer_auth_seen)?;
         // registration = the identity header (upstream RegisterPeer,
         // signal.go:134-140; missing header → FailedPrecondition)
         let id = match request.metadata().get(HEADER_ID) {

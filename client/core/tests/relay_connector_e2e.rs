@@ -457,6 +457,7 @@ fn spawn_connector(
         host.clone(),
         netbird_core::connector::ConnectorSecrets {
             setup_key: "SETUP-KEY-TEST-OK".into(),
+            ..Default::default()
         },
         PeerMeta {
             hostname: "ohos-connector-test".into(),
