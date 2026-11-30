@@ -519,7 +519,8 @@ impl SignalMock {
                         token,
                         ts,
                         host,
-                    );
+                    )
+                    .map_err(|_| Status::unauthenticated("malformed peer-auth proof host"))?;
                     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pubkey)
                         .verify(&msg, sig)
                         .map_err(|_| {

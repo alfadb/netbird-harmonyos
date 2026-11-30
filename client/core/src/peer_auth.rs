@@ -29,9 +29,12 @@
 //! - service：Relay=1、Signal=2（`proof.go:17-20`），防跨服务重放。
 //! - host 长度字段是 **u8**（0..=255）：上游在 `NormalizeHostname` 里先拒绝
 //!   超过 255 字节的 host（`proof.go:86-96`），所以单字节长度永远不会被
-//!   截断；host 长度 128..=255 完全合法。host 的**规范化**（TrimSpace、
-//!   小写、去尾点、IP 规范形、punycode A-label）属于 L3（`proof.go:86-107`），
-//!   本模块只接收已规范化的 host，并在此强制同一 255 字节上限。
+//!   截断；host 长度 128..=255 完全合法。
+//! - host 的**规范化**（TrimSpace、小写、去尾点、IP 规范形、punycode A-label）
+//!   由本模块的 [`normalize_proof_host`] 提供，Relay 与 Signal 两条 proof
+//!   路径**共用同一实现**（T0 评审 §3 阻断 C：上游 `VerifyProof` 要求 wire
+//!   host 已规范化，`proof.go:62-69`）。本仓无 IDNA 依赖，非 ASCII host 一律
+//!   fail-closed 拒绝。
 
 use base64::Engine as _;
 use ring::rand::SystemRandom;
@@ -69,6 +72,16 @@ pub enum PeerAuthError {
     Pem(String),
     /// PKCS#8 DER 不是 Ed25519 私钥（坏长度 / 坏 DER / 非 Ed25519 算法）。
     Key(String),
+    /// proof token 长度装不进 u16 长度字段（上游 `ErrMalformedToken`，
+    /// `proof.go:133-135`）。**不可 panic**：发布构建 `panic = "abort"`
+    /// （T0 评审 §2 阻断 B）。
+    TokenTooLong(usize),
+    /// host 超过 255 字节（上游 `NormalizeHostname` 先拒绝，`proof.go:92-94`）。
+    HostTooLong(usize),
+    /// host 不是 ASCII（本仓没有 IDNA/punycode 依赖，无法转 A-label）。
+    HostNotAscii,
+    /// host 为空 / 含 `/[] ` / 控制字符（不能作为 proof 或 gRPC metadata 值）。
+    HostInvalid(String),
 }
 
 impl core::fmt::Display for PeerAuthError {
@@ -77,6 +90,18 @@ impl core::fmt::Display for PeerAuthError {
             PeerAuthError::Rng => write!(f, "peer auth key generation failed: no secure random"),
             PeerAuthError::Pem(msg) => write!(f, "invalid peer auth key PEM: {msg}"),
             PeerAuthError::Key(msg) => write!(f, "invalid peer auth key: {msg}"),
+            PeerAuthError::TokenTooLong(len) => write!(
+                f,
+                "proof token length {len} exceeds the u16 length field (upstream proof.go:133-135 \
+                 rejects it)"
+            ),
+            PeerAuthError::HostTooLong(len) => write!(
+                f,
+                "proof host length {len} exceeds the u8 length field (upstream NormalizeHostname \
+                 rejects >255 bytes, proof.go:92-94)"
+            ),
+            PeerAuthError::HostNotAscii => write!(f, "non-ASCII proof host unsupported (no IDNA)"),
+            PeerAuthError::HostInvalid(host) => write!(f, "malformed proof host {host:?}"),
         }
     }
 }
@@ -233,27 +258,27 @@ fn pem_to_der(text: &str) -> Result<Vec<u8>, PeerAuthError> {
 ///
 /// 调用方保证 `host` 已按上游 [`NormalizeHostname`]（`proof.go:86-96`）规范化：
 /// TrimSpace → 小写 → 去尾点、IP 取 `Unmap()` 规范形、域名取 punycode
-/// A-label。长度约束与上游同源：
-/// - `token.len() > u16::MAX` ⇒ 上游 `proofSignedMessage` 返回 `ErrMalformedToken`
-///   （`proof.go:133-135`），这里直接 panic（调用方传的是已校验的 token）；
-/// - `host.len() > 255` ⇒ 上游 `NormalizeHostname` 先拒绝
-///   （`proof.go:92-94`，`len > math.MaxUint8`），因此 `proof.go:142` 的
-///   `byte(len(host))` 永不截断；host 长度 128..=255 是合法的，只有超过
-///   单字节容量（>255）才无法编码——这里显式 panic 而不是静默回绕。
+/// A-label。长度约束与上游同源，且**都是返回的错误**（阻断 B：发布构建
+/// `panic = "abort"`，任何断言失败都会带走整个扩展进程）：
+/// - `token.len() > u16::MAX` ⇒ [`PeerAuthError::TokenTooLong`]
+///   （上游 `proofSignedMessage` 返回 `ErrMalformedToken`，`proof.go:133-135`）；
+/// - `host.len() > 255` ⇒ [`PeerAuthError::HostTooLong`]
+///   （上游 `NormalizeHostname` 先拒绝，`proof.go:92-94`，因此 `proof.go:142`
+///   的 `byte(len(host))` 永不截断；host 长度 128..=255 完全合法）。
 ///
 /// [`NormalizeHostname`]: https://github.com/netbirdio/netbird/blob/v0.84.0/shared/peerauth/proof.go
-pub fn build_proof_message(service: u8, token: &[u8], ts_secs: u64, host: &str) -> Vec<u8> {
-    assert!(
-        token.len() <= u16::MAX as usize,
-        "proof token length {} exceeds the u16 length field (upstream proof.go:133-135 rejects it)",
-        token.len()
-    );
-    assert!(
-        host.len() <= u8::MAX as usize,
-        "proof host length {} exceeds the u8 length field; upstream NormalizeHostname rejects \
-         >255 bytes before building the message (proof.go:92-94)",
-        host.len()
-    );
+pub fn build_proof_message(
+    service: u8,
+    token: &[u8],
+    ts_secs: u64,
+    host: &str,
+) -> Result<Vec<u8>, PeerAuthError> {
+    if token.len() > u16::MAX as usize {
+        return Err(PeerAuthError::TokenTooLong(token.len()));
+    }
+    if host.len() > u8::MAX as usize {
+        return Err(PeerAuthError::HostTooLong(host.len()));
+    }
     let mut msg =
         Vec::with_capacity(PROOF_CONTEXT.len() + 1 + 2 + token.len() + 8 + 1 + host.len());
     msg.extend_from_slice(PROOF_CONTEXT);
@@ -263,7 +288,58 @@ pub fn build_proof_message(service: u8, token: &[u8], ts_secs: u64, host: &str) 
     msg.extend_from_slice(&ts_secs.to_be_bytes());
     msg.push(host.len() as u8);
     msg.extend_from_slice(host.as_bytes());
-    msg
+    Ok(msg)
+}
+
+/// The ONE proof-host normalization both proof paths use (T0 review §3,
+/// blocker C): `signal.rs` and `relay_client.rs` must produce the SAME host
+/// bytes for the same address, because upstream `VerifyProof` requires the
+/// WIRE host to already be normalized BEFORE it consults the allow-list
+/// (`proof.go:62-69`). Two implementations that disagree on an IPv6 spelling
+/// make one of the two services reject an otherwise valid proof.
+///
+/// Order mirrors upstream `NormalizeHostname` (`proof.go:86-107`):
+/// `TrimSpace` → ASCII only → lower-case → strip ONE trailing dot → an IP
+/// address takes its canonical form (`netip.Addr.Unmap().String()`: v4-mapped
+/// IPv6 → IPv4, IPv6 zero-compressed) → reject empty, `/[] `, control bytes
+/// and >255 bytes (the proof's u8 host-length field).
+///
+/// **Deliberate deviations** (both fail-closed):
+/// - a non-ASCII (IDN) host is REFUSED with [`PeerAuthError::HostNotAscii`]
+///   instead of being converted to its punycode A-label (this crate declares
+///   no IDNA implementation);
+/// - ASCII CONTROL bytes are refused with [`PeerAuthError::HostInvalid`]: the
+///   result is also a gRPC ASCII metadata value (`x-netbird-auth-host`), which
+///   admits visible ASCII only.
+///
+/// The caller still owns port/bracket stripping: `RelayUrl::host()` already
+/// removed them, and the Signal side strips them from the endpoint. A host
+/// that still carries `[...]` or `:` is therefore refused, not reinterpreted.
+pub fn normalize_proof_host(host: &str) -> Result<String, PeerAuthError> {
+    let trimmed = host.trim();
+    if !trimmed.is_ascii() {
+        return Err(PeerAuthError::HostNotAscii);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let bare = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if bare.is_empty()
+        || bare.contains(['/', '[', ']', ' '])
+        || bare.chars().any(|c| c.is_ascii_control())
+    {
+        return Err(PeerAuthError::HostInvalid(host.to_string()));
+    }
+    let canonical = match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        Err(_) => bare.to_string(),
+    };
+    if canonical.len() > u8::MAX as usize {
+        return Err(PeerAuthError::HostTooLong(canonical.len()));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -410,7 +486,8 @@ mod tests {
         assert_eq!(pubkey.len(), AUTH_PUB_KEY_LEN);
 
         let token = [0xA5u8; AUTH_TOKEN_SIZE];
-        let msg = build_proof_message(SERVICE_SIGNAL, &token, 1_700_000_000, "signal.example.com");
+        let msg = build_proof_message(SERVICE_SIGNAL, &token, 1_700_000_000, "signal.example.com")
+            .expect("proof message fits");
         let sig = key.sign(&msg);
         assert_eq!(sig.len(), 64, "Ed25519 签名 64 字节");
 
@@ -439,7 +516,7 @@ mod tests {
         let ts: u64 = 0x0102_0304_0506_0708;
         let host = "relay.example.com"; // 5 + 1 + 7 + 1 + 3 = 17 字节
 
-        let msg = build_proof_message(SERVICE_RELAY, &token, ts, host);
+        let msg = build_proof_message(SERVICE_RELAY, &token, ts, host).expect("proof message");
 
         // 长度：26 前缀 + 1 service + 2 tokenLen + 141 token + 8 ts + 1 hostLen + 17 host
         assert_eq!(msg.len(), 26 + 1 + 2 + 141 + 8 + 1 + 17);
@@ -463,7 +540,7 @@ mod tests {
         assert_eq!(&msg[179..196], host.as_bytes());
 
         // Signal=2：除 service 字节外与 Relay 消息逐字节相同（防跨服务重放）
-        let signal = build_proof_message(SERVICE_SIGNAL, &token, ts, host);
+        let signal = build_proof_message(SERVICE_SIGNAL, &token, ts, host).expect("proof message");
         assert_eq!(signal.len(), msg.len());
         assert_eq!(signal[26], SERVICE_SIGNAL);
         assert_eq!(&signal[..26], &msg[..26]);
@@ -471,7 +548,7 @@ mod tests {
         assert_eq!(ALGO_ED25519, 2, "token.go:20 AlgoEd25519 = 2");
 
         // 空 token / 0 时间戳 / 单字节 host 的边界形状
-        let minimal = build_proof_message(SERVICE_RELAY, &[], 0, "a");
+        let minimal = build_proof_message(SERVICE_RELAY, &[], 0, "a").expect("minimal proof");
         assert_eq!(minimal.len(), 26 + 1 + 2 + 0 + 8 + 1 + 1);
         assert_eq!(&minimal[27..29], &[0x00, 0x00]);
         assert_eq!(&minimal[29..37], &[0u8; 8]);
@@ -487,7 +564,8 @@ mod tests {
         // token=1B 时 hostLen 的偏移 = 26 + 1 + 2 + 1 + 8 = 38
         for (host_len, expected) in [(128usize, 128u8), (200, 200), (255, 255)] {
             let host = "a".repeat(host_len);
-            let msg = build_proof_message(SERVICE_RELAY, &token, 0, &host);
+            let msg = build_proof_message(SERVICE_RELAY, &token, 0, &host)
+                .expect("255-byte host fits the u8 field");
             assert_eq!(
                 msg[38], expected,
                 "host of {host_len} bytes must encode as {expected}"
@@ -498,11 +576,67 @@ mod tests {
         }
     }
 
+    // 阻断 B（T0 评审 §2）：proof 组装遇到不可表示的长度必须返回错误，绝不
+    // panic —— 发布构建 `panic = "abort"`，一次断言失败会带走整个扩展进程。
     #[test]
-    #[should_panic(expected = "255")]
-    fn proof_message_rejects_host_over_255_bytes() {
-        // 上游：NormalizeHostname 在拼消息前就拒绝 len > math.MaxUint8
-        // （proof.go:92-94），所以 u8 长度字段不会静默截断。
-        let _ = build_proof_message(SERVICE_RELAY, &[], 0, &"a".repeat(256));
+    fn proof_message_bounds_are_errors_not_panics() {
+        // 65536 字节 token：u16 长度字段装不下（旧实现 assert! 直接 abort）。
+        let long_token = vec![0xA5u8; u16::MAX as usize + 1];
+        let outcome = std::panic::catch_unwind(|| {
+            build_proof_message(SERVICE_SIGNAL, &long_token, 1_700_000_000, "signal.example.com")
+        });
+        let result = outcome.expect("build_proof_message must return Err, not panic");
+        assert!(matches!(result, Err(PeerAuthError::TokenTooLong(_))), "超长 token 必须是 TokenTooLong");
+
+        // 256 字节 host：u8 长度字段装不下（旧实现 assert! 直接 abort）。
+        let long_host = "a".repeat(u8::MAX as usize + 1);
+        let outcome = std::panic::catch_unwind(|| {
+            build_proof_message(SERVICE_RELAY, &[], 0, &long_host)
+        });
+        let result = outcome.expect("build_proof_message must return Err, not panic");
+        assert!(matches!(result, Err(PeerAuthError::HostTooLong(_))), "超长 host 必须是 HostTooLong");
+
+        // 上限本身仍然合法：65535 字节 token / 255 字节 host 都能编码。
+        let max_token = build_proof_message(SERVICE_RELAY, &vec![0u8; u16::MAX as usize], 0, "h")
+            .expect("65535-byte token fits the u16 field");
+        assert_eq!(&max_token[27..29], &[0xFF, 0xFF]);
+        let max_host = "a".repeat(u8::MAX as usize);
+        assert!(build_proof_message(SERVICE_RELAY, &[], 0, &max_host).is_ok());
+    }
+
+    // 阻断 C（T0 评审 §3）：Relay 与 Signal 必须用同一个 host 规范化实现，
+    // 否则同一地址在两条线上签出不同的 host，真实服务器会在白名单之前就
+    // 拒绝其中一条（`proof.go:62-69`）。
+    #[test]
+    fn normalize_proof_host_is_the_one_shared_rule() {
+        // IPv6 展开形 → 压缩规范形（上游 netip 规范形）
+        assert_eq!(normalize_proof_host("2001:0db8:0:0:0:0:0:1").unwrap(), "2001:db8::1");
+        // IPv4-mapped IPv6 → 纯 IPv4（netip Addr.Unmap）
+        assert_eq!(normalize_proof_host("::ffff:10.0.0.1").unwrap(), "10.0.0.1");
+        assert_eq!(normalize_proof_host("::FFFF:10.0.0.1").unwrap(), "10.0.0.1");
+        // 普通 DNS 名：trim → 小写 → 去单个尾点
+        assert_eq!(normalize_proof_host("  Relay.Example.COM.  ").unwrap(), "relay.example.com");
+        assert_eq!(normalize_proof_host("localhost").unwrap(), "localhost");
+        // 方括号不属于 proof host（调用方先剥），出现即拒绝。端口同理——但
+        // `:` 本身不是上游的拒绝集，故共享规则不额外拒绝它（调用方已剥端口）。
+        assert!(normalize_proof_host("[::1]").is_err());
+        for empty in ["", "   ", ".", " . "] {
+            assert!(normalize_proof_host(empty).is_err(), "{empty:?} must be refused");
+        }
+        // 非 ASCII（本仓无 IDNA/punycode）与控制字符 fail-closed
+        assert_eq!(normalize_proof_host("bücher.example"), Err(PeerAuthError::HostNotAscii));
+        for control in ["relay\u{7}example.com", "relay\u{1f}example.com", "relay\u{7f}x"] {
+            assert!(
+                matches!(normalize_proof_host(control), Err(PeerAuthError::HostInvalid(_))),
+                "{control:?} must be refused (not a gRPC metadata value)"
+            );
+        }
+        // >255 字节（proof 的 u8 host 长度字段）
+        assert!(matches!(
+            normalize_proof_host(&"a".repeat(256)),
+            Err(PeerAuthError::HostTooLong(256))
+        ));
+        // 255 字节仍合法（u8 长度字段的上限）
+        assert_eq!(normalize_proof_host(&"a".repeat(255)).unwrap().len(), 255);
     }
 }

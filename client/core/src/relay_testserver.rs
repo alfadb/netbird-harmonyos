@@ -125,7 +125,7 @@ use crate::relay::{
     decode_proof_extension, Frame, PeerId, ProtocolVersion, RelayError, MAX_MESSAGE_SIZE, MSG_AUTH,
     MSG_AUTH_RESPONSE, MSG_CLOSE, MSG_HEALTH_CHECK, MSG_PEERS_ONLINE, MSG_PEERS_WENT_OFFLINE,
     MSG_SUBSCRIBE_PEER_STATE, MSG_TRANSPORT, MSG_UNSUBSCRIBE_PEER_STATE, PROTOCOL_V1, PROTOCOL_V2,
-    TOKEN_SIGNATURE_LEN,
+    RelayProof, TOKEN_SIGNATURE_LEN,
 };
 use crate::ws::accept_key;
 
@@ -283,8 +283,13 @@ pub struct ServerStats {
     pub auth_rejected: u64,
     /// L4b: v2 handshakes that failed token/proof/peerID verification.
     pub v2_auth_rejected: u64,
-    /// L4b/L5: v2 handshakes that PASSED the full bound-token verification.
+    /// L4b/L5: v2 handshakes that PASSED the full bound-token verification
+    /// (proof that a reconnect/credential upgrade actually went through the
+    /// v2 path rather than being counted only as a TCP accept). Two names for
+    /// the same counter: `v2_auth_ok` is read by the L5 truth table,
+    /// `v2_auth_accepted` by the credential-withdrawal tests.
     pub v2_auth_ok: u64,
+    pub v2_auth_accepted: u64,
     /// L4b: static shape token naming the last v2 verification failure
     /// (no token or signature bytes, ever).
     pub last_peer_auth_error: Option<&'static str>,
@@ -912,20 +917,31 @@ pub fn issue_bound_token(
 }
 
 /// Verify a v2 bound-token handshake exactly like
-/// `relay/server/handshake.go:126-176` (spec §3.6): token signature with the
-/// Management key named by keyID, expiry, proof signature with the token's
-/// own `authPub`, hostname allow-list, optional ±10 min skew, and the
-/// `HashID(wgPub) == peerID` binding. On failure returns a static shape
-/// token — never any token/signature bytes.
+/// `relay/server/handshake.go:126-176` (spec §3.6): the Management key set
+/// itself (`keys.Validate()`), the token signature with the key named by keyID,
+/// expiry, then upstream `VerifyProof` in ORDER — skew, **the wire host must
+/// already be normalized**, allow-list (each entry normalized with the SAME
+/// rule), proof signature — plus the `HashID(wgPub) == peerID` binding. On
+/// failure returns a static shape token — never any token/signature bytes.
+///
+/// The caller has ALREADY parsed the extension area (upstream parses it before
+/// any token work, `handshake.go:126-134`); a frame with no proof never reaches
+/// this function, exactly like upstream's `ErrNoProof` → `validateLegacy` branch.
 fn verify_bound_auth(
     verifier: &PeerAuthVerifier,
     peer_id: &PeerId,
     token: &[u8],
-    ext: &[u8],
+    proof: &RelayProof,
     now_unix: u64,
 ) -> Result<(), &'static str> {
     use ring::signature::{UnparsedPublicKey, ED25519};
 
+    // `VerifyToken` starts with `keys.Validate()` (`token.go:126-129`): a
+    // verifier holding NO Management key is a configuration error
+    // (`ErrKeyConfig`), NOT an unknown-key-id verdict on this token.
+    if verifier.management_keys.is_empty() {
+        return Err("keys-not-configured");
+    }
     if token.len() < TOKEN_OFFSET_AUTH_PUB + 32 {
         return Err("token-short");
     }
@@ -957,26 +973,37 @@ fn verify_bound_auth(
     if now_unix >= expiry {
         return Err("token-expired");
     }
-    let proof = match decode_proof_extension(ext) {
-        Ok(Some(proof)) => proof,
-        // Upstream falls back to legacy only when it is NOT required and no
-        // verifier rejects it; a v2 frame carrying no proof fails here.
-        Ok(None) => return Err("no-proof"),
-        Err(_) => return Err("malformed-extension"),
-    };
-    if !verifier.hostnames.is_empty() && !verifier.hostnames.iter().any(|h| h == &proof.host) {
-        return Err("host-mismatch");
-    }
+    // Upstream `VerifyProof` order (`proof.go:57-79`): the ±10 min skew FIRST,
+    // then the "the wire host is already normalized" rule (`host != p.Hostname`
+    // ⇒ ErrMalformedHost), then the allow-list, then the signature.
     if verifier.check_time && now_unix.abs_diff(proof.timestamp_secs) > PEER_AUTH_MAX_SKEW_SECS {
         return Err("stale-proof");
     }
+    match crate::peer_auth::normalize_proof_host(&proof.host) {
+        Ok(host) if host == proof.host => {}
+        // A proof for a spelling the signer's own normalizer would rewrite is
+        // refused no matter what the allow-list says.
+        _ => return Err("host-not-normalized"),
+    }
+    // `containsHost` normalizes EVERY entry with the same rule before
+    // comparing (`proof.go:119-129`).
+    if !verifier.hostnames.is_empty()
+        && !verifier.hostnames.iter().any(|entry| {
+            crate::peer_auth::normalize_proof_host(entry).ok().as_deref() == Some(&proof.host)
+        })
+    {
+        return Err("host-mismatch");
+    }
     let auth_pub = &token[TOKEN_OFFSET_AUTH_PUB..TOKEN_OFFSET_AUTH_PUB + 32];
+    // A host that cannot be encoded (over 255 bytes) makes the proof message
+    // unassemblable: refuse the handshake instead of panicking (blocker B).
     let msg = crate::peer_auth::build_proof_message(
         crate::peer_auth::SERVICE_RELAY,
         token,
         proof.timestamp_secs,
         &proof.host,
-    );
+    )
+    .map_err(|_| "malformed-proof-host")?;
     UnparsedPublicKey::new(&ED25519, auth_pub)
         .verify(&msg, &proof.signature)
         .map_err(|_| "bad-proof-signature")?;
@@ -1108,9 +1135,46 @@ fn handle_relay_frame(
                 shared.bump_stats(|s| s.auth_rejected += 1);
                 return true;
             }
+            // Upstream parses the extension area FIRST and branches on
+            // `ErrNoProof` before it looks at the verifier at all
+            // (`handshake.go:126-146`).
+            let proof = match decode_proof_extension(&ext) {
+                Ok(Some(proof)) => proof,
+                // No proof entry = the "legacy client" signal. Upstream runs
+                // `validateLegacy`: `--peer-auth-required` refuses it, and
+                // otherwise the HMAC validator judges the (here: bound,
+                // algo=2) token — which it cannot accept. The DIAGNOSTIC names
+                // which policy decided, so this branch stays distinguishable
+                // from a damaged proof (`malformed-extension`).
+                Ok(None) => {
+                    let reason = if shared
+                        .config
+                        .peer_auth
+                        .as_ref()
+                        .is_some_and(|verifier| verifier.required)
+                    {
+                        "peer-auth-required"
+                    } else {
+                        "legacy-token-invalid"
+                    };
+                    shared.bump_stats(|s| {
+                        s.v2_auth_rejected += 1;
+                        s.last_peer_auth_error = Some(reason);
+                    });
+                    return true;
+                }
+                Err(_) => {
+                    shared.bump_stats(|s| {
+                        s.v2_auth_rejected += 1;
+                        s.last_peer_auth_error = Some("malformed-extension");
+                    });
+                    return true;
+                }
+            };
             let Some(verifier) = shared.config.peer_auth.as_ref() else {
                 // Upstream `errPeerAuthNotConfigured` (handshake.go:144-146):
-                // a bound-token client on a relay with no verifier keys.
+                // a bound-token client presenting a proof to a relay with no
+                // verifier keys.
                 shared.bump_stats(|s| {
                     s.v2_auth_rejected += 1;
                     s.last_peer_auth_error = Some("verifier-not-configured");
@@ -1124,7 +1188,7 @@ fn handle_relay_frame(
                     .unwrap_or(0)
             });
             if let Err(reason) =
-                verify_bound_auth(verifier, &peer_id, token.as_bytes(), &ext, now_unix)
+                verify_bound_auth(verifier, &peer_id, token.as_bytes(), &proof, now_unix)
             {
                 // §3.6: verification failure = NO response, close the socket.
                 shared.bump_stats(|s| {
@@ -1133,7 +1197,10 @@ fn handle_relay_frame(
                 });
                 return true;
             }
-            shared.bump_stats(|s| s.v2_auth_ok += 1);
+            shared.bump_stats(|s| {
+                s.v2_auth_ok += 1;
+                s.v2_auth_accepted += 1;
+            });
             {
                 let mut reg = shared.registry.lock().expect("registry lock");
                 reg.peer_conn.insert(peer_id.clone(), conn_id);

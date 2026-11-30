@@ -2977,11 +2977,13 @@ impl ConnectorShared {
     /// Apply one Sync's `RelayServers` (relay spec §6.1/§6.2): the first
     /// advertisement starts the client; the SAME URL set only refreshes the
     /// credential (`update_credential` — a live session is NOT reconnected,
-    /// the protocol has no in-band re-auth); a CHANGED URL set replaces the
-    /// client (old one stopped — its teardown is the relay Close frame +
-    /// socket close). Fail-closed: an unusable credential/URL set never
-    /// touches a live client and never starts one; every outcome is logged
-    /// (counts and url values only — never token material).
+    /// the protocol has no in-band re-auth) UNLESS the credential FORM
+    /// changes; a CHANGED URL set replaces the client (old one stopped — its
+    /// teardown is the relay Close frame + socket close). Fail-closed: an
+    /// unusable credential/URL set never starts a client and — blocker D —
+    /// WITHDRAWS the previous credential instead of leaving it in place;
+    /// every outcome is logged (counts and url values only — never token
+    /// material).
     fn relay_apply(&self, relay: &crate::network_map::RelayServers) {
         let Some(attach) = self.relay_attach.as_ref() else {
             return;
@@ -2993,10 +2995,47 @@ impl ConnectorShared {
             self.relay_drop("relay-urls-empty");
             return;
         }
-        let Some(credential) = self.relay_credential(attach, relay) else {
-            return;
-        };
-        self.relay_apply_credential(attach, relay, credential);
+        match self.relay_credential(attach, relay) {
+            Ok(credential) => self.relay_apply_credential(attach, relay, credential),
+            Err(reason) => self.relay_credential_withdrawn(reason),
+        }
+    }
+
+    /// Withdraw the CURRENT relay credential after this sync's credential was
+    /// refused (T0 review §5/§11, blocker D).
+    ///
+    /// The bug the review found: `relay_apply` used to `return` on an unusable
+    /// bound token, so the PREVIOUS (legacy) credential stayed installed and
+    /// the next home reconnect — or any newly created foreign client — could
+    /// still dial v1 before the old token expired, violating "never dial v1
+    /// when peer-auth is on". A refusal is now a REVOCATION on both paths:
+    ///
+    /// - home: [`ConnectorShared::relay_drop`] stops the live client (its
+    ///   existing teardown = relay Close + socket close) with the refused
+    ///   reason and forgets the url set, so nothing redials;
+    /// - foreign: every live foreign client is closed and the spawn context is
+    ///   cleared, so no lane can reuse the stale credential;
+    /// - a rendered status event carries the stable reason token (no
+    ///   material), and an evidence line records the outcome.
+    ///
+    /// Recovery is the EXISTING path: a later valid Sync resolves a credential,
+    /// finds the dead handle and restarts the client.
+    fn relay_credential_withdrawn(&self, reason: &'static str) {
+        // Home first: `relay_drop` logs only when a client actually existed.
+        self.relay_drop(reason);
+        // Then the foreign clients + their spawn context (no stale credential
+        // may be re-used by a later lane open on the same sync).
+        if let Some(carrier) = self.relay_carrier.get() {
+            carrier.stop_foreign_all(reason);
+            carrier.clear_foreign_ctx();
+        }
+        hilog::emit_evidence(&format!(
+            "relay:credential-withdrawn|reason={reason}|material=none"
+        ));
+        // The edge carries the REJECTION REASON itself (a stable token, no
+        // material): `bound-token-invalid`, `bound-token-no-key`,
+        // `legacy-token-invalid`, `no-bound-token`.
+        crate::status_events::edge(reason);
     }
 
     /// Resolve the ONE credential form of this sync's `RelayServers`
@@ -3011,12 +3050,15 @@ impl ConnectorShared {
     ///   read (one diagnostic line when it shows up).
     ///
     /// Every refusal is a logged, typed outcome — never a silent "unusable
-    /// token".
+    /// token". `Err(reason)` carries the stable reason token the caller uses to
+    /// WITHDRAW the previous credential (blocker D); the reason is also the
+    /// `relay_drop` label, so home/foreign and the status event all name the
+    /// same cause.
     fn relay_credential(
         &self,
         attach: &RelayAttach,
         relay: &crate::network_map::RelayServers,
-    ) -> Option<crate::relay_client::RelayCredential> {
+    ) -> Result<crate::relay_client::RelayCredential, &'static str> {
         use crate::relay_client::RelayCredential;
         let legacy_token_present =
             !relay.token_payload.is_empty() && !relay.token_signature.is_empty();
@@ -3025,12 +3067,13 @@ impl ConnectorShared {
                 &relay.token_payload,
                 &relay.token_signature,
             ) {
-                Ok(token) => Some(RelayCredential::Legacy(token)),
+                Ok(token) => Ok(RelayCredential::Legacy(token)),
                 Err(e) => {
                     hilog::emit(&format!(
-                        "connector: relay token unusable (reason token: {e:?}) — relay not updated"
+                        "connector: relay token unusable (reason token: {e:?}) — credential \
+                         withdrawn (fail-closed)"
                     ));
-                    None
+                    Err("legacy-token-invalid")
                 }
             }
         };
@@ -3041,38 +3084,41 @@ impl ConnectorShared {
                     Err(e) => {
                         hilog::emit(&format!(
                             "connector: bound auth token unusable (reason token: {e:?}) — \
-                             relay not updated (fail-closed)"
+                             credential withdrawn (fail-closed)"
                         ));
-                        return None;
+                        return Err("bound-token-invalid");
                     }
                 };
                 let Some(key) = attach.peer_auth_key.clone() else {
                     hilog::emit(
                         "connector: bound auth token present but no peer-auth identity key — \
-                         relay not updated (fail-closed)",
+                         credential withdrawn (fail-closed)",
                     );
-                    return None;
+                    return Err("bound-token-no-key");
                 };
                 // The stored host is the connector-observed one; every DIAL
-                // re-signs the proof for the host it actually dials.
+                // re-signs the proof for the host it actually dials. The
+                // normalization is the SAME shared rule the Signal proof uses
+                // (blocker C) — a diagnostic/stored identity, never a second
+                // spelling of the wire host.
                 let host = relay
                     .urls
                     .first()
                     .and_then(|url| crate::relay_client::RelayUrl::parse(url).ok())
-                    .and_then(|url| crate::relay_client::normalize_proof_host(url.host()))
+                    .and_then(|url| crate::peer_auth::normalize_proof_host(url.host()).ok())
                     .unwrap_or_default();
                 hilog::emit(&format!(
                     "connector: bound auth token drives relay protocol v2 (len={}, host={host})",
                     token.wire_len()
                 ));
-                return Some(RelayCredential::Bound(token, key, host));
+                return Ok(RelayCredential::Bound(token, key, host));
             }
             if !legacy_token_present {
                 hilog::emit(
                     "connector: peer_auth_enabled but server sent no bound token \
-                     (legacy relay token also absent) — relay not updated (fail-closed)",
+                     (legacy relay token also absent) — credential withdrawn (fail-closed)",
                 );
-                return None;
+                return Err("no-bound-token");
             }
             hilog::emit(PEER_AUTH_LEGACY_SERVER_DIAG);
         } else if !relay.auth_token.is_empty() {
@@ -3114,13 +3160,51 @@ impl ConnectorShared {
                     )),
                 }
             }
-            Some(client) if slot.urls == relay.urls => {
+            // Same URL set, same credential FORM: refresh ONLY (spec §6.1 — a
+            // fresh token never reconnects a live session).
+            Some(client)
+                if slot.urls == relay.urls
+                    && client.credential_is_bound() == Some(credential.is_bound()) =>
+            {
                 client.update_credential(credential);
                 slot.credential_protocol = Some(protocol);
                 hilog::emit(&format!(
                     "connector: relay token refreshed (urls={})",
                     slot.urls.len()
                 ));
+            }
+            // Same URL set but the credential FORM changed (legacy ⇄ bound):
+            // reconnect so the NEW form takes effect NOW (blocker D).
+            //
+            // Upstream reads the token store fresh on EVERY handshake
+            // (`shared/relay/client/client.go:487-513` `authMsg` +
+            // `shared/relay/auth/hmac/store.go` `UpdateAuthToken`/`Credentials`),
+            // so an established session keeps its old form until the next
+            // reconnect. That is exactly what the review flagged: a v1 session
+            // would keep presenting the legacy token to our own relay while the
+            // deployment moved to peer-auth. Forcing the reconnect here makes
+            // the mode upgrade take effect at BOTH release-gate moments (next
+            // dial AND the live session) while a same-form renewal stays
+            // reconnect-free like upstream.
+            Some(client) if slot.urls == relay.urls => {
+                client.stop();
+                hilog::emit(
+                    "connector: relay credential form changed — restarting relay client",
+                );
+                slot.client = None;
+                slot.urls = relay.urls.clone();
+                match Self::relay_start(attach, relay, credential) {
+                    Ok(new) => {
+                        slot.client = Some(new);
+                        hilog::emit(&format!(
+                            "connector: relay client restarted on a credential form change (urls={})",
+                            relay.urls.len()
+                        ));
+                    }
+                    Err(e) => hilog::emit(&format!(
+                        "connector: relay restart failed ({e:?}) — relay unavailable (fail-closed)"
+                    )),
+                }
             }
             Some(client) => {
                 // URL set changed (spec §6.2 step 1): replace the client.
@@ -3280,8 +3364,9 @@ impl ConnectorShared {
         // `relay_apply` — a bound token gives every foreign client a v2
         // credential (and its own per-host proof), a legacy server keeps the
         // legacy pair. [`ConnectorShared::relay_credential`] already logged
-        // this sync's refusal, so a `None` here is silent.
-        let Some(credential) = self.relay_credential(attach, relay) else {
+        // this sync's refusal (and blocker D's withdrawal ran there too), so an
+        // `Err` here is silent.
+        let Ok(credential) = self.relay_credential(attach, relay) else {
             return;
         };
         let mut urls = Vec::with_capacity(relay.urls.len());
@@ -4971,6 +5056,15 @@ impl RelayCarrier {
     /// Live foreign relay client count (observability / reuse assertions).
     pub fn foreign_count(&self) -> usize {
         self.foreign.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Withdraw the foreign spawn context (blocker D): after a refused
+    /// credential the live foreign clients were closed
+    /// ([`RelayCarrier::stop_foreign_all`]); dropping the context ALSO stops
+    /// the NEXT lane open from resurrecting the stale credential. A later
+    /// valid Sync re-arms it through [`RelayCarrier::set_foreign_ctx`].
+    pub fn clear_foreign_ctx(&self) {
+        *self.foreign_ctx.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Canonical URLs of the live foreign relay clients (observability).
@@ -6782,6 +6876,9 @@ fn signal_host_from_endpoint(endpoint: &str) -> &str {
 /// RPCs are untouched. An EMPTY token still builds the handler: Management
 /// pushes the token later, and the handler must exist first so that push can
 /// re-register the stream (upstream `UpdateAuthToken`, grpc.go:195-211).
+///
+/// The token is run through [`classify_signal_auth_token`] FIRST (blocker B):
+/// only the VALID form (141 bytes, `algo == 2`) is installed.
 fn signal_auth_for_link(
     key: Option<&crate::peer_auth::PeerAuthKey>,
     token: &[u8],
@@ -6790,9 +6887,57 @@ fn signal_auth_for_link(
     let Some(key) = key else {
         return Ok(None);
     };
+    let token = match classify_signal_auth_token(token) {
+        SignalTokenClass::Valid => token,
+        SignalTokenClass::Missing => &[],
+        SignalTokenClass::Invalid => {
+            hilog::emit(&signal_auth_invalid_line(token.len()));
+            &[]
+        }
+    };
     let auth =
         crate::signal::SignalAuth::new(token, key.clone(), signal_host_from_endpoint(endpoint))?;
     Ok(Some(Arc::new(auth)))
+}
+
+/// L3 credential classification (T0 review §2, blocker B). The Management
+/// `authToken` has exactly three fates at the ONE shared entrance (login
+/// `remember_login_signal` and Sync `apply_update` both call
+/// [`SignalRuntime::set_auth_token`]):
+///
+/// - [`SignalTokenClass::Missing`] — empty ⇒ pure legacy: no auth metadata at
+///   all, exactly the pre-peer-auth RPC shape.
+/// - [`SignalTokenClass::Valid`] — parses as [`crate::relay::BoundAuthToken`]
+///   (141 bytes, `algo == 2`, the one client-side check the L4 relay gate
+///   performs) ⇒ installed and signed into the 4 metadata.
+/// - [`SignalTokenClass::Invalid`] — anything else. It is NOT installed and a
+///   RECOVERABLE error is logged with a fixed text (length only, never bytes):
+///   the release build is `panic = "abort"`, so an over-long token must never
+///   reach an assertion. The client does NOT silently fall back to legacy: it
+///   simply presents no proof, the server decides, and a peer-auth-REQUIRED
+///   Signal answers `Auth{16}` through the existing
+///   [`note_peer_auth_rejection`] diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalTokenClass {
+    Missing,
+    Valid,
+    Invalid,
+}
+
+fn classify_signal_auth_token(token: &[u8]) -> SignalTokenClass {
+    if token.is_empty() {
+        return SignalTokenClass::Missing;
+    }
+    if crate::relay::BoundAuthToken::from_bytes(token).is_ok() {
+        return SignalTokenClass::Valid;
+    }
+    SignalTokenClass::Invalid
+}
+
+/// The FIXED diagnostic for an unusable bound token: length only, never any
+/// token byte. Matches the review's required text.
+fn signal_auth_invalid_line(len: usize) -> String {
+    format!("connector: signal auth token invalid (len={len}) — peer auth paused")
 }
 
 /// signal link 的静态启动材料（spawn 时一次性注入 [`SignalRuntime`]）。
@@ -6903,7 +7048,21 @@ impl SignalRuntime {
 
     /// L2: 记录/撤回绑定 token（空切片 = 撤回）。L3 读
     /// [`SignalRuntime::auth_token`] 使用。
+    ///
+    /// Blocker B: the value is classified HERE (the one entrance both the
+    /// login and the Sync delivery paths use). An ill-shaped or over-long
+    /// token is NOT installed — the installed credential becomes empty (a
+    /// withdrawal, so an already-registered stream re-registers without a
+    /// stale proof) and a recoverable fixed-text diagnostic is logged.
     fn set_auth_token(&self, token: &[u8]) {
+        let token: &[u8] = match classify_signal_auth_token(token) {
+            SignalTokenClass::Valid => token,
+            SignalTokenClass::Missing => &[],
+            SignalTokenClass::Invalid => {
+                hilog::emit(&signal_auth_invalid_line(token.len()));
+                &[]
+            }
+        };
         {
             let mut g = self.auth_token.lock_poison();
             if g.as_slice() == token {
@@ -11361,6 +11520,13 @@ mod tests {
         let debug = format!("{cfg:?}");
         assert!(debug.contains("PeerAuthKey"), "{debug}");
         assert!(!debug.contains("PRIVATE KEY"), "Debug leaked the key: {debug}");
+        let pem_body_line = pem.lines().nth(1).expect("PEM body line");
+        assert!(!debug.contains(pem_body_line), "Debug leaked the PEM body: {debug}");
+        // 阻断 A：同一入口的 WireGuard 私钥也不得经 Debug 泄漏
+        assert!(
+            !debug.contains(test_private_key_b64(1).as_str()),
+            "Debug leaked the WireGuard private key: {debug}"
+        );
 
         let bad_pem = "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n";
         let bad = format!(
@@ -16207,6 +16373,49 @@ mod tests {
         );
     }
 
+    /// 阻断 C（T0 评审 §3）：同一个中继地址在 Relay 与 Signal 两条 proof 线上
+    /// 必须规范化成**逐字节相同**的 host —— 上游 `VerifyProof` 在查白名单之前
+    /// 就要求 wire host 已规范化（`proof.go:62-69`），两条线签出不同的拼写会
+    /// 让其中一条被真实服务器拒绝。
+    #[test]
+    fn relay_and_signal_sign_the_same_normalized_proof_host() {
+        // 同一个地址：relay 侧从 `rels://` URL 取 host，signal 侧从 endpoint 取。
+        let relay_url = crate::relay_client::RelayUrl::parse("rels://[2001:0db8:0:0:0:0:0:1]:443")
+            .expect("relay url");
+        let signal_endpoint = "https://[2001:0db8:0:0:0:0:0:1]:443";
+
+        // The Relay side goes through the PRODUCTION entry point: the same
+        // shared rule `build_auth_frame` signs with.
+        let relay_host = crate::peer_auth::normalize_proof_host(relay_url.host())
+            .expect("relay host normalizes");
+        let signal_host =
+            crate::signal::normalize_signal_hostname(signal_host_from_endpoint(signal_endpoint))
+                .expect("signal host normalizes");
+        assert_eq!(
+            relay_host, signal_host,
+            "the relay and signal proofs must sign the SAME host bytes"
+        );
+        assert_eq!(relay_host, "2001:db8::1", "expanded IPv6 takes its canonical form");
+
+        // IPv4-mapped IPv6：两条线都必须落到纯 IPv4。
+        assert_eq!(
+            crate::peer_auth::normalize_proof_host("::ffff:10.0.0.1").expect("mapped"),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            crate::signal::normalize_signal_hostname("::ffff:10.0.0.1").expect("mapped"),
+            "10.0.0.1"
+        );
+
+        // 普通 DNS 名 + 尾点：两条线逐字节一致。
+        let dns_relay = crate::relay_client::RelayUrl::parse("rels://Relay.Example.COM.:443")
+            .expect("dns url");
+        assert_eq!(
+            crate::peer_auth::normalize_proof_host(dns_relay.host()).expect("dns"),
+            crate::signal::normalize_signal_hostname("Relay.Example.COM.").expect("dns")
+        );
+    }
+
     /// L3: the proof hostname is the endpoint HOST (scheme/port/trailing dot
     /// stripped), exactly like upstream `signalHostname`
     /// (`shared/signal/client/auth.go:68-79`). Normalization (case, IP form)
@@ -16306,7 +16515,12 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
             let _ = shared.signal.set(rt.clone());
             rt
         }
-        let token = vec![0x5Au8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        // A VALID shape is required since blocker B: 141 bytes with the bound
+        // algorithm byte (algo=2). An ill-shaped blob is classified Invalid at
+        // the shared entrance and is never retained
+        // (`invalid_signal_auth_token_is_not_installed`).
+        let mut token = vec![0x5Au8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        token[0] = crate::peer_auth::ALGO_ED25519;
         let update = || SyncUpdate {
             session_deadline_unix: None,
             netbird_config: Some(crate::network_map::NetbirdServers {
@@ -16333,6 +16547,106 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
             rt_off.auth_token.lock_poison().is_empty(),
             "switch off must not retain the bound token"
         );
+    }
+
+    /// 阻断 B（T0 评审 §2）：凭据的三态分类与固定文案（只含长度，绝不含
+    /// token 字节）。有效 = 能解析为 141B / algo=2 的 `BoundAuthToken`。
+    #[test]
+    fn signal_auth_token_classification_and_fixed_diagnostic() {
+        let mut valid = vec![0u8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        valid[0] = crate::peer_auth::ALGO_ED25519;
+        assert_eq!(classify_signal_auth_token(&valid), SignalTokenClass::Valid);
+
+        // 空 = 缺失（纯 legacy：不发任何 auth metadata）
+        assert_eq!(classify_signal_auth_token(&[]), SignalTokenClass::Missing);
+
+        // 超长（旧实现在签名处 assert!/abort）、短、错算法 = 非法
+        assert_eq!(
+            classify_signal_auth_token(&vec![crate::peer_auth::ALGO_ED25519; 65_536]),
+            SignalTokenClass::Invalid,
+            "a token that cannot fit the u16 proof length field is invalid"
+        );
+        assert_eq!(
+            classify_signal_auth_token(&valid[..140]),
+            SignalTokenClass::Invalid,
+            "a short blob is not a bound token"
+        );
+        let mut legacy_algo = valid.clone();
+        legacy_algo[0] = 1; // the legacy HMAC algorithm byte, never a bound token
+        assert_eq!(classify_signal_auth_token(&legacy_algo), SignalTokenClass::Invalid);
+
+        // 固定文案：可恢复错误，只带长度。
+        assert_eq!(
+            signal_auth_invalid_line(65_536),
+            "connector: signal auth token invalid (len=65536) — peer auth paused"
+        );
+        assert_eq!(
+            signal_auth_invalid_line(140),
+            "connector: signal auth token invalid (len=140) — peer auth paused"
+        );
+    }
+
+    /// 阻断 B（T0 评审 §2）：非法形状的 `authToken` 在共同入口（login 与 sync
+    /// 都走 `SignalRuntime::set_auth_token`）被分类为「非法」——不装 auth、
+    /// 记固定文案的可恢复错误，且**不**悄悄当作 legacy 去拨：服务端 required
+    /// 时会回 Auth{16}，走既有日志。合法形状的 token 正常安装。
+    #[tokio::test]
+    async fn invalid_signal_auth_token_is_not_installed() {
+        let (exchange, rx) = RealSignalExchange::new();
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let rt = Arc::new(SignalRuntime::new(
+            SignalLinkMaterials {
+                runtime: tokio::runtime::Handle::current(),
+                transport: GrpcTransport::Plaintext,
+                connect_timeout: Duration::from_secs(1),
+                request_timeout: Duration::from_secs(1),
+                keys: EnvelopeKeyPair::from_secret_bytes(&[9u8; 32]),
+                sockets: Arc::new(
+                    ProtectedSocketFdSource::new_with_fd(-1).expect("empty tcp source"),
+                ),
+                auth_key: Some(key.clone()),
+            },
+            exchange,
+            rx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(std::sync::OnceLock::new()),
+        ));
+        // The production wiring (`maybe_start` → `signal_auth_for_link`) creates
+        // the handler BEFORE the first token so a later push can re-register.
+        let auth = signal_auth_for_link(Some(&key), &[], "https://signal.example.com:10000")
+            .expect("valid host")
+            .expect("handler");
+        *rt.auth.lock_poison() = Some(auth.clone());
+
+        // 错算法（141B 但 algo≠2）：非法 ⇒ 不装、无 metadata。
+        rt.set_auth_token(&vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE]);
+        assert!(
+            rt.auth_token.lock_poison().is_empty(),
+            "an ill-shaped token must not be retained as the signal credential"
+        );
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("no token is not an error");
+        assert!(map.is_empty(), "peer auth paused: no metadata is attached");
+
+        // 超长 token 同样非法（阻断 B 的反例：旧实现在这里断言/abort）。
+        rt.set_auth_token(&vec![0u8; 65_536]);
+        assert!(rt.auth_token.lock_poison().is_empty(), "over-long token refused");
+
+        // 合法形状（141B, algo=2）：安装并签发 4 个 metadata。
+        let mut valid = vec![0x5Au8; crate::peer_auth::AUTH_TOKEN_SIZE];
+        valid[0] = crate::peer_auth::ALGO_ED25519;
+        rt.set_auth_token(&valid);
+        assert_eq!(*rt.auth_token.lock_poison(), valid);
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("proof");
+        assert_eq!(map.len(), 4, "exactly the 4 upstream auth metadata keys");
+
+        // 合法 → 非法：撤销已装的凭据（不继续出示旧字节）。
+        rt.set_auth_token(&vec![0u8; 140]);
+        assert!(rt.auth_token.lock_poison().is_empty(), "short token refused");
+        let mut map = tonic::metadata::MetadataMap::new();
+        auth.apply_metadata(&mut map, 1_700_000_000).expect("no token is not an error");
+        assert!(map.is_empty(), "the withdrawn token emits nothing");
     }
 
     /// N5d wiring through the REAL apply_update path: the sync-delivered
@@ -16861,6 +17175,226 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         server.shutdown().await;
     }
 
+    /// 阻断 D（T0 评审 §5/§11）：开关开 + bound token 形状非法时**撤销**旧
+    /// legacy 凭据（home 停客户端、foreign 关闭并清上下文、发出带原因的状态
+    /// 事件、拒绝新拨），而不是「relay not updated」后继续用旧 v1 凭据；随后
+    /// 有效 Sync 走现有路径恢复 v2。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_bound_token_withdraws_legacy_credentials_and_recovers() {
+        use crate::relay_client::RelayState;
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
+
+        // `required: false` on purpose: the INITIAL legacy v1 handshake must be
+        // accepted (the review's precondition "legacy 可用"), while a v2 frame
+        // is still fully verified.
+        let mut verifier = peer_auth_verifier(peer_auth_management_pub(&PEER_AUTH_MGMT_SEED));
+        verifier.required = false;
+        let home = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(verifier),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("home relay");
+        let foreign = RelayTestServer::start(TestServerConfig::default())
+            .await
+            .expect("foreign relay");
+
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        // Carrier seams exactly as the production spawn fills them.
+        let wg = Arc::new(CarrierProbeWg::default());
+        let _ = shared.relay_wg.set(wg.clone() as Arc<dyn WgPeerApplier>);
+        let _ = shared.relay_runtime.set(tokio::runtime::Handle::current());
+
+        let home_url = format!("rel://127.0.0.1:{}", home.addr().port());
+        let foreign_url = format!("rel://127.0.0.1:{}", foreign.addr().port());
+
+        // 1) legacy credential: the home v1 session is READY.
+        let legacy = relay_servers(vec![home_url.clone()], RELAY_TEST_EPOCH + 3_600);
+        shared.relay_apply(&legacy);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "legacy v1 session is up",
+        )
+        .await;
+        assert_eq!(home.stats().connections_accepted, 1);
+        assert_eq!(home.stats().v2_auth_accepted, 0, "the first dial is legacy");
+
+        // 2) a FOREIGN client is live too (the credential the revocation has to
+        //    kill on both paths).
+        let home_client = shared.relay_handle().expect("home client");
+        shared.relay_carrier_client_started(home_client, &legacy);
+        let carrier = shared.relay_carrier.get().expect("carrier armed").clone();
+        let foreign_parsed =
+            crate::relay_client::RelayUrl::parse(&foreign_url).expect("foreign url");
+        let foreign_client = carrier.foreign_client(&foreign_parsed).expect("foreign client");
+        assert!(
+            relay_wait_until(Duration::from_secs(5), || foreign_client.state() == RelayState::Ready)
+                .await,
+            "the foreign relay client reaches Ready"
+        );
+        assert_eq!(carrier.foreign_count(), 1);
+        assert_eq!(foreign.stats().connections_accepted, 1);
+
+        // 3) an ILL-SHAPED bound token arrives on the SAME url set: the old
+        //    legacy credential must be REVOKED, not silently kept.
+        let mut invalid = legacy.clone();
+        invalid.auth_token = vec![0xA5u8; crate::peer_auth::AUTH_TOKEN_SIZE]; // 141B, algo≠2
+        let home_before = home.stats().connections_accepted;
+        let foreign_before = foreign.stats().connections_accepted;
+        shared.relay_apply(&invalid);
+
+        let st = shared.relay_status();
+        assert!(st.urls.is_empty(), "the url record is withdrawn (no new dial): {:?}", st.urls);
+        assert_eq!(carrier.foreign_count(), 0, "every foreign client is closed");
+        assert!(
+            carrier.stats().foreign_closed >= 1,
+            "the foreign close is counted: {:?}",
+            carrier.stats()
+        );
+        assert_eq!(
+            crate::status_events::thread_last_reason(),
+            "bound-token-invalid",
+            "the refusal is a rendered status event carrying the rejection reason"
+        );
+        // `stop()` is a fuse the worker consumes, so the terminal state lands
+        // asynchronously — the WITHDRAWAL itself is already synchronous (urls
+        // cleared, foreign closed, event raised above).
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "dead",
+            "the withdrawn legacy home client reaches Dead",
+        )
+        .await;
+
+        // No stale-credential dial on either path, and no v1 fallback frame.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            home.stats().connections_accepted, home_before,
+            "no home redial with the withdrawn credential"
+        );
+        assert_eq!(
+            foreign.stats().connections_accepted, foreign_before,
+            "no foreign redial with the withdrawn credential"
+        );
+
+        // 4) a VALID bound token recovers through the existing path: v2 dial.
+        let mut bound = legacy.clone();
+        bound.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&bound);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "the valid bound token restores the relay over v2",
+        )
+        .await;
+        assert_eq!(
+            home.stats().connections_accepted,
+            home_before + 1,
+            "exactly one new dial"
+        );
+        assert_eq!(
+            home.stats().v2_auth_accepted, 1,
+            "the recovery dial is a verified v2 handshake: {:?}",
+            home.stats().last_peer_auth_error
+        );
+        assert_eq!(home.stats().v2_auth_rejected, 0);
+        shared.stop_relay();
+        home.shutdown().await;
+        foreign.shutdown().await;
+    }
+
+    /// 阻断 D（T0 评审 §5）：凭据**种类**变化（legacy → 有效 bound）且 URL
+    /// 不变时必须重连——已建立的 v1 会话不得延续到下一次重连；同种类续期
+    /// 仍然不重连（上游 §6.1）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_to_bound_on_the_same_url_reconnects_once() {
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
+
+        let mut verifier = peer_auth_verifier(peer_auth_management_pub(&PEER_AUTH_MGMT_SEED));
+        verifier.required = false; // the initial legacy v1 dial must be accepted
+        let server = RelayTestServer::start(TestServerConfig {
+            peer_auth: Some(verifier),
+            ..TestServerConfig::default()
+        })
+        .await
+        .expect("relay");
+        let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
+        let key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
+        let shared = Arc::new(ConnectorShared::new_with_peer_auth(
+            false,
+            Some(relay_test_attach_with_key(clock, key.clone())),
+            true,
+        ));
+        let relay = relay_servers(
+            vec![format!("rel://127.0.0.1:{}", server.addr().port())],
+            RELAY_TEST_EPOCH + 3_600,
+        );
+
+        // legacy session up
+        shared.relay_apply(&relay);
+        relay_wait(
+            Duration::from_secs(5),
+            || shared.relay_status().state == "ready",
+            "legacy v1 session is up",
+        )
+        .await;
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(server.stats().v2_auth_accepted, 0);
+
+        // SAME urls, credential FORM changes → reconnect ONCE, over v2.
+        let mut bound = relay.clone();
+        bound.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&bound);
+        relay_wait(
+            Duration::from_secs(5),
+            || server.stats().v2_auth_accepted == 1 && shared.relay_status().state == "ready",
+            "the credential upgrade reconnects over v2",
+        )
+        .await;
+        assert_eq!(
+            server.stats().connections_accepted, 2,
+            "a credential FORM change forces exactly one reconnect"
+        );
+        assert_eq!(server.stats().v2_auth_rejected, 0);
+        let st = shared.relay_status();
+        assert_eq!(st.frames_tx, 1, "the new session sent exactly one (v2) Auth frame");
+
+        // SAME form, fresh token → NO reconnect (upstream §6.1).
+        let mut renewed = bound.clone();
+        renewed.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 7_200,
+            &PEER_AUTH_WG_PUB,
+            &key.public_key(),
+        );
+        shared.relay_apply(&renewed);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            server.stats().connections_accepted, 2,
+            "a same-form renewal never reconnects"
+        );
+        assert_eq!(server.stats().v2_auth_accepted, 1);
+        shared.stop_relay();
+        server.shutdown().await;
+    }
+
     /// L4b negative: the relay's verifier holds a DIFFERENT Management public
     /// key ⇒ the token signature fails ⇒ silent close (no response). The
     /// client reports `auth-rejected` and never downgrades to v1.
@@ -16925,9 +17459,14 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
 
     /// L4b fail-closed guard: a bound token with no identity key on the
     /// attach never reaches the wire (nothing started, no URL recorded).
+    ///
+    /// Negative-case split (review §12 / item F③): the token here is a
+    /// WELL-SHAPED bound token (141 bytes, algo=2), so the refusal comes from
+    /// the missing CLIENT key — not from a token-shape check firing first
+    /// (the old fixture filled it with 0xA5 and exercised the algo branch).
     #[tokio::test(flavor = "multi_thread")]
     async fn peer_auth_bound_token_without_key_stays_fail_closed() {
-        use crate::relay_testserver::{RelayTestServer, TestServerConfig};
+        use crate::relay_testserver::{issue_bound_token, RelayTestServer, TestServerConfig};
 
         let server = RelayTestServer::start(TestServerConfig::default()).await.expect("fake relay");
         let clock = Arc::new(crate::relay_client::VirtualClock::new(RELAY_TEST_EPOCH));
@@ -16936,11 +17475,19 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
             Some(relay_test_attach(clock)),
             true,
         ));
+        // The token is valid in itself: its proof would be signed by the key
+        // this attach does NOT carry.
+        let signing_key = crate::peer_auth::PeerAuthKey::generate().expect("peer auth key");
         let mut relay = relay_servers(
             vec![format!("rel://127.0.0.1:{}", server.addr().port())],
             RELAY_TEST_EPOCH + 3_600,
         );
-        relay.auth_token = vec![0xA5; crate::peer_auth::AUTH_TOKEN_SIZE];
+        relay.auth_token = issue_bound_token(
+            &PEER_AUTH_MGMT_SEED,
+            RELAY_TEST_EPOCH + 3_600,
+            &PEER_AUTH_WG_PUB,
+            &signing_key.public_key(),
+        );
 
         shared.relay_apply(&relay);
 
@@ -16949,6 +17496,14 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
         assert!(st.urls.is_empty(), "relay slot not updated: {:?}", st.urls);
         assert_eq!(st.state, "disconnected");
         assert!(!st.token_valid);
+        // Blocker D's withdrawal ran for THIS reason (the missing identity
+        // key), i.e. the refusal came from the key check, not from a shape
+        // check on the token.
+        assert_eq!(
+            crate::status_events::thread_last_reason(),
+            "bound-token-no-key",
+            "a well-shaped token without a key is still a credential refusal"
+        );
         assert_eq!(server.stats().connections_accepted, 0, "no connection attempt");
         server.shutdown().await;
     }
