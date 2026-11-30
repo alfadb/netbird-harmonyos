@@ -28,6 +28,11 @@
 //!    taken == accepted at every step; every reconnect re-protects (a
 //!    fresh fd per re-dial); an exhausted provider fails closed with NO
 //!    unprotected connection reaching the server.
+//! 6. registration probe (upstream PR #8380, v0.83.0): while the confirm
+//!    header is awaited, a self-addressed HEARTBEAT is sent every 3 s; a
+//!    mock that withholds the header until the first message (AWS-ALB shape)
+//!    releases it, the probe stops on every exit (Ok / Err / Timeout), and a
+//!    10 s wait sends at most three.
 
 mod signal_mock;
 
@@ -233,6 +238,110 @@ async fn heartbeat_self_addressed_is_routed_back() {
     assert_eq!(msg.kind, body::Type::Heartbeat);
     assert_eq!(msg.from_key, keys.public_key_base64(), "self-addressed");
     assert_eq!(msg.remote_key, keys.public_key_base64());
+}
+
+/// Upstream PR #8380 (v0.83.0): an L7 proxy such as AWS ALB withholds gRPC
+/// response headers until the first message, so a passive wait for
+/// `x-wiretrustee-peer-registered` never completes. During the registration
+/// wait the client sends a self-addressed HEARTBEAT every 3 s
+/// (`REGISTRATION_PROBE_INTERVAL`, upstream `defaultRegistrationProbeInterval`,
+/// grpc.go:44-51); the server forwards it onto the stream and the proxy takes
+/// it as the first message. Before this probe the case could only end in the
+/// 10 s registration timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_probe_releases_a_header_held_by_an_l7_proxy() {
+    let mock = SignalMock::default();
+    mock.hold_headers_until_probe.store(true, Ordering::SeqCst);
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let keys = keys();
+    // The PRODUCTION registration bound (10 s, the connector's
+    // `DEFAULT_REQUEST_TIMEOUT`): the 3 s probe spacing releases the held
+    // header well inside it (`connect_client` pins a 5 s bound, so this case
+    // calls the one real constructor directly).
+    let mut client = SignalClient::connect_with_socket_source(
+        &format!("http://{addr}"),
+        GrpcTransport::Plaintext,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        keys,
+        socket_source(1),
+        addr,
+    )
+    .await
+    .expect("protected signal connect");
+
+    let started = std::time::Instant::now();
+    client
+        .register()
+        .await
+        .expect("the registration probe makes the proxy release the header");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "registration must succeed inside the bounded wait, took {elapsed:?}"
+    );
+    // Only the probes sent while registration was pending: the first one
+    // released the header, and the 3 s spacing bounds a 10 s window to three.
+    let probes = mock.self_addressed_sends();
+    assert!(probes >= 1, "the registration wait must actively probe, got {probes}");
+    assert!(
+        probes <= 3,
+        "a 10 s wait at 3 s spacing sends at most three probes, got {probes}"
+    );
+
+    // Registration is done → the probe task is gone (upstream
+    // `defer stopProbes()`, grpc.go:385-391): no probe frame may follow.
+    tokio::time::sleep(Duration::from_secs(3) + Duration::from_millis(500)).await;
+    assert_eq!(
+        mock.self_addressed_sends(),
+        probes,
+        "no registration probe may be sent after registration completed"
+    );
+}
+
+/// The registration probe is SPACED, not a flood: a stream whose header never
+/// arrives is probed at most three times during the 10 s wait (upstream
+/// `defaultRegistrationProbeInterval` comment, grpc.go:44-51), and the
+/// Timeout exit stops the probe with every other exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_probes_are_bounded_by_the_wait_window() {
+    let mock = SignalMock::default();
+    mock.hang_first_registration.store(true, Ordering::SeqCst);
+    let (addr, _counter) = spawn_signal_mock(mock.clone()).await;
+    let keys = keys();
+    let mut client = SignalClient::connect_with_socket_source(
+        &format!("http://{addr}"),
+        GrpcTransport::Plaintext,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        keys,
+        socket_source(1),
+        addr,
+    )
+    .await
+    .expect("protected signal connect");
+
+    let err = client.register().await.expect_err("a held registration must time out");
+    assert!(
+        matches!(err, ManagementError::Timeout),
+        "the bounded wait surfaces as the non-Auth Timeout class, got {err:?}"
+    );
+    assert_eq!(mock.hung_registrations(), 1, "the stream was accepted and held exactly once");
+
+    let probes = mock.self_addressed_sends();
+    assert!(probes >= 1, "the registration wait must actively probe, got {probes}");
+    assert!(
+        probes <= 3,
+        "a 10 s wait at 3 s spacing sends at most three probes, got {probes}"
+    );
+
+    // The Timeout exit drops the probe with the wait: no late probe frame.
+    tokio::time::sleep(Duration::from_secs(3) + Duration::from_millis(500)).await;
+    assert_eq!(
+        mock.self_addressed_sends(),
+        probes,
+        "no registration probe may be sent after the registration wait ended"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
