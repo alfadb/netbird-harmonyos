@@ -1436,6 +1436,52 @@ fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
     desired != applied
 }
 
+/// 证书姿态 S1（certificate posture）：management 下发的 certificate-posture
+/// challenge 的**存储**。
+///
+/// 上游把绑定 peer WG 公钥 + 12h 时间窗的 nonce 随 Login 响应、首个 Sync
+/// 响应与每次推送的 update 下发（@v0.84.0 `server.go:795`、`:1035`、
+/// `peer_update_handler.go:131`），客户端接受当前/前/后一窗
+/// （`challenge.go:137-140`）——所以这里同时保留 current 与 previous 两个。
+///
+/// 本类型只保存：S1 不签名、不发 proof（S2 用 `challenge` 签，S3 上送）。
+/// `received_at_ms` 由调用方注入（unix 毫秒），本类型自己绝不读时钟。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertPostureState {
+    /// 当前 challenge 的 nonce（`None` = 尚未收到）。
+    pub challenge: Option<Vec<u8>>,
+    /// 上一个收到过的 challenge（上游接受的「前一窗」）。
+    pub previous_challenge: Option<Vec<u8>>,
+    /// 最近一次 challenge 变化时的注入时钟（unix 毫秒）；0 = 尚未收到。
+    pub received_at_ms: u64,
+    /// challenge 变化次数：每收到一个**不同**的非空 nonce 才 +1，同一窗口内
+    /// 的重复下发不变。
+    pub generation: u64,
+}
+
+impl CertPostureState {
+    /// 喂入一次观察到的 challenge（`None` / 空 nonce = 本次响应没带，保持
+    /// 原状；重复的同一 nonce 也不算变化）。
+    ///
+    /// 变化时：previous ← current、current ← new、generation + 1，并返回要写入
+    /// hilog 的观测行。观测行只含 generation 与长度——challenge 内容绝不进
+    /// 日志（仓内红线，`docs/evidence-schema.md:137`）。
+    fn observe(&mut self, challenge: Option<Vec<u8>>, now_ms: u64) -> Option<String> {
+        let new = challenge.filter(|nonce| !nonce.is_empty())?;
+        if self.challenge.as_deref() == Some(new.as_slice()) {
+            return None;
+        }
+        self.previous_challenge = self.challenge.replace(new);
+        self.received_at_ms = now_ms;
+        self.generation = self.generation.saturating_add(1);
+        Some(format!(
+            "connector: cert-posture challenge generation={} len={} (contents redacted)",
+            self.generation,
+            self.challenge.as_ref().map_or(0, Vec::len),
+        ))
+    }
+}
+
 #[derive(Debug)]
 struct StateInner {
     machine: StateMachine,
@@ -1496,6 +1542,11 @@ struct StateInner {
 /// transitions.
 struct ConnectorShared {
     inner: Mutex<StateInner>,
+    /// 证书姿态 S1：management 下发的 certificate-posture challenge（Login 与
+    /// Sync 两处写入；见 [`CertPostureState`]）。独立叶子锁：只在
+    /// `apply_update` / Login 成功后短暂持有，emit 观测行在锁外完成，绝不与
+    /// `inner` 或数据面锁嵌套。
+    cert_posture: Mutex<CertPostureState>,
     running: AtomicBool,
     /// N5c: per-peer ICE orchestrator (set once at spawn; unit tests that
     /// build `ConnectorShared::new` directly simply run without ICE).
@@ -1810,6 +1861,7 @@ impl ConnectorShared {
                 last_recreate_ms: None,
                 recreate: RecreateStatus::default(),
             }),
+            cert_posture: Mutex::new(CertPostureState::default()),
             running: AtomicBool::new(false),
             ice: std::sync::OnceLock::new(),
             ice_sockets: std::sync::OnceLock::new(),
@@ -2746,6 +2798,34 @@ impl ConnectorShared {
         }
     }
 
+    /// 证书姿态 S1：写入一次 management 下发的 certificate-posture challenge。
+    ///
+    /// Login 与 Sync 两处共用（Sync 的推送 update 也走
+    /// [`ConnectorShared::apply_update`]）。时钟注入：`now_ms` 由调用方给出
+    /// （测试传固定值，生产传 [`unix_now_ms`]）。challenge 变化时回一条 hilog
+    /// 观测行——只含 generation 与长度，绝不记内容（`docs/evidence-schema.md:137`）。
+    fn observe_cert_posture(&self, challenge: Option<Vec<u8>>, now_ms: u64) {
+        let line = self.cert_posture.lock_poison().observe(challenge, now_ms);
+        if let Some(line) = line {
+            hilog::emit_evidence(&line);
+        }
+    }
+
+    /// 证书姿态 S1：把 Login 响应携带的 challenge 写入同一状态。
+    ///
+    /// nonce 由 `grpc.rs` 的 [`crate::grpc::certificate_challenge_nonce`] 在
+    /// Login 解码时提取（上游 Login 下发点 `server.go:795` @v0.84.0）。
+    fn observe_login_cert_posture(&self, outcome: &LoginOutcome, now_ms: u64) {
+        self.observe_cert_posture(outcome.certificate_challenge.clone(), now_ms);
+    }
+
+    /// 证书姿态 S1 只读 getter：S3 从这里取当前/上一窗 nonce（连同 generation
+    /// 与注入时钟）去挂 proof。克隆返回，调用方不持有锁。
+    #[allow(dead_code)] // S3 接入点；S1 只有单测调用。
+    fn cert_posture(&self) -> CertPostureState {
+        self.cert_posture.lock_poison().clone()
+    }
+
     /// R2: start the relay client from the LOGIN response's `netbird_config`
     /// instead of waiting for the first Sync. Upstream reads the SAME field
     /// (`parseRelayInfo(loginResp)`, connect.go:570-582) and serves the relay
@@ -2800,6 +2880,13 @@ impl ConnectorShared {
     /// NetworkMap with a serial STRICTLY BELOW the last applied one is
     /// ignored (an equal serial still applies).
     fn apply_update(&self, wg: &dyn WgPeerApplier, host: &dyn ConfigApplier, update: &SyncUpdate) {
+        // 证书姿态 S1: the certificate-posture challenge rides every
+        // snapshot's `Checks` — the first Sync response (`sendInitialSync`,
+        // server.go:1035 @v0.84.0) and every pushed update
+        // (`peer_update_handler.go:131`). Collection only: S1 never signs it.
+        // Applied BEFORE the map/deadline branches so a checks-only snapshot
+        // still stores it.
+        self.observe_cert_posture(update.certificate_challenge.clone(), unix_now_ms());
         if update.session_deadline_unix.is_some() {
             self.lock().deadline.apply_wire(update.session_deadline_unix);
         }
@@ -5027,6 +5114,16 @@ fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Wall-clock unix milliseconds for the injected certificate-posture clock
+/// (S1 `received_at_ms`). Kept next to [`unix_now`] so both time reads live in
+/// one place; the state type itself never reads a clock.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -7424,6 +7521,10 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
                 // (engine_authsession.go:17-62 semantics)
                 shared.lock().deadline.apply_wire(outcome.session_deadline_unix);
                 shared.remember_login_signal(&outcome.response);
+                // 证书姿态 S1: the login reply carries the same challenge as
+                // the first Sync (server.go:795 @v0.84.0). Store it before the
+                // Sync session starts, so a login challenge is never lost.
+                shared.observe_login_cert_posture(&outcome, unix_now_ms());
                 // R2: the login reply carries the relay server set
                 // (LoginResponse.netbird_config.relay) — start the relay
                 // client NOW, so it is dialing while ICE/signal come up
@@ -11687,6 +11788,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -11709,6 +11811,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let ready_json = shared.network_config_json();
@@ -11734,6 +11837,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let routes = registry.managed_routes();
@@ -11757,6 +11861,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(NetworkMap { routes: vec![], ..shell_test_map() }),
+                certificate_challenge: None,
             },
         );
         assert!(registry.managed_routes().is_empty(), "route set is full-snapshot");
@@ -11853,6 +11958,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(map),
+                certificate_challenge: None,
             },
         );
     }
@@ -12510,6 +12616,7 @@ mod tests {
                     session_deadline_unix: None,
                     netbird_config: None,
                     network_map: Some(map),
+                    certificate_challenge: None,
                 },
             );
         });
@@ -13026,6 +13133,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: None,
+                certificate_challenge: None,
             },
         );
         // exactly what the orchestrator gathers against: stun: URIs only
@@ -13088,7 +13196,136 @@ mod tests {
 
     fn native_dns_apply(shared: &ConnectorShared, map: NetworkMap) {
         shared.apply_update(&WgPeerRegistry::new(), &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: Some(map) });
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: Some(map),
+                certificate_challenge: None });
+    }
+
+    // -----------------------------------------------------------------------
+    // 证书姿态 S1（certificate posture）：收集并保存 management 下发的
+    // challenge —— 不签名、不发 proof（那是 S2/S3）。上游把 nonce 挂在
+    // `SyncResponse.Checks.certificateChallenge`（management.proto L149-150；
+    // 下发点 Login / 首个 Sync / 每次推送 update，@v0.84.0 server.go:795、
+    // :1035、peer_update_handler.go:131），上游接受当前/前/后一窗
+    // （challenge.go:137-140），所以这里保留 current 与 previous 两个。
+    // -----------------------------------------------------------------------
+
+    /// WG seam for the cert-posture snapshots (empty snapshots ⇒ nothing lands).
+    struct NoopCertWg;
+    impl WgPeerApplier for NoopCertWg {
+        fn apply_peers(&self, _: &[WgPeerEntry]) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self) {}
+    }
+
+    fn cert_challenge_checks(nonce: &[u8]) -> Vec<crate::grpc::proto::Checks> {
+        vec![crate::grpc::proto::Checks {
+            files: Vec::new(),
+            certificate_challenge: Some(crate::grpc::proto::CertificateChallenge {
+                nonce: nonce.to_vec(),
+                ca_certificates: vec![
+                    "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".into(),
+                ],
+            }),
+        }]
+    }
+
+    fn apply_cert_checks(shared: &ConnectorShared, checks: Vec<crate::grpc::proto::Checks>) {
+        let response = crate::grpc::proto::SyncResponse { checks, ..Default::default() };
+        let update = SyncUpdate::from_response(response).expect("checks-only SyncResponse");
+        shared.apply_update(&NoopCertWg, &NoopHost, &update);
+    }
+
+    /// S1 ①: a SyncResponse carrying `Checks.certificateChallenge` puts the
+    /// raw nonce into the stored state — generation 1, nothing previous.
+    #[test]
+    fn cert_posture_sync_challenge_reaches_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x11u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&nonce));
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.previous_challenge, None);
+        assert_eq!(state.generation, 1);
+    }
+
+    /// S1 ②: re-seeing the SAME nonce (every push in a window) is not a
+    /// change; a DIFFERENT nonce rotates current → previous and bumps the
+    /// generation exactly once.
+    #[test]
+    fn cert_posture_new_challenge_rotates_previous() {
+        let shared = ConnectorShared::new(false, None);
+        let first = vec![0x22u8; 40];
+        let second = vec![0x33u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&first));
+        apply_cert_checks(&shared, cert_challenge_checks(&first));
+        assert_eq!(shared.cert_posture().generation, 1, "same nonce is not a new challenge");
+        apply_cert_checks(&shared, cert_challenge_checks(&second));
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(second.as_slice()));
+        assert_eq!(state.previous_challenge.as_deref(), Some(first.as_slice()));
+        assert_eq!(state.generation, 2);
+    }
+
+    /// S1 ③: a snapshot WITHOUT a challenge (empty `Checks`) leaves the stored
+    /// state untouched — absence is "no info", not a revocation.
+    #[test]
+    fn cert_posture_absent_challenge_keeps_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x44u8; 40];
+        apply_cert_checks(&shared, cert_challenge_checks(&nonce));
+        let before = shared.cert_posture();
+        apply_cert_checks(&shared, Vec::new());
+        assert_eq!(shared.cert_posture(), before);
+    }
+
+    /// S1 ④: the Login response carries the same challenge
+    /// (`server.go:795` @v0.84.0). The connector consumes the
+    /// `LoginOutcome.certificate_challenge` that `grpc.rs` extracted, through
+    /// the SAME state and the injected clock.
+    #[test]
+    fn cert_posture_login_challenge_reaches_state() {
+        let shared = ConnectorShared::new(false, None);
+        let nonce = vec![0x55u8; 40];
+        let outcome = LoginOutcome {
+            response: crate::grpc::proto::LoginResponse {
+                checks: cert_challenge_checks(&nonce),
+                ..Default::default()
+            },
+            session_deadline_unix: None,
+            peer_address: None,
+            certificate_challenge: Some(nonce.clone()),
+        };
+        shared.observe_login_cert_posture(&outcome, 1_234);
+        let state = shared.cert_posture();
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.previous_challenge, None);
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.received_at_ms, 1_234);
+    }
+
+    /// S1 ⑤: the observation line names ONLY `generation` and the nonce
+    /// length — never the challenge bytes（仓内红线：凭据/密钥不进日志，
+    /// docs/evidence-schema.md:137）. `observe` returns exactly the line the
+    /// connector emits to hilog.
+    #[test]
+    fn cert_posture_observation_line_never_carries_the_nonce() {
+        let mut state = CertPostureState::default();
+        let nonce = vec![0xde, 0xad, 0xbe, 0xef];
+        let line = state.observe(Some(nonce.clone()), 5_000).expect("a new challenge is observed");
+        assert_eq!(state.challenge.as_deref(), Some(nonce.as_slice()));
+        assert_eq!(state.received_at_ms, 5_000, "the clock is injected, not read");
+        assert!(line.contains("generation=1"), "{line}");
+        assert!(line.contains("len=4"), "{line}");
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !lower.contains("deadbeef") && !lower.contains("de ad be ef"),
+            "nonce bytes leaked into the observation line: {line}"
+        );
+        assert!(
+            state.observe(Some(nonce), 5_001).is_none(),
+            "the same nonce re-announced must not produce another observation line"
+        );
     }
 
     fn native_dns_frame(ip: &str, id: u16, name: &str) -> Vec<u8> {
@@ -13488,7 +13725,8 @@ mod tests {
         crate::config::parse_document(&status).unwrap();
         assert_eq!(native_dns_query(&handle, &original.local_resolver_ip, 20, "host.bücher.example").answers()[0].data().to_string(), "192.0.2.2");
         shared.apply_update(&WgPeerRegistry::new(), &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None });
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None,
+                certificate_challenge: None });
         assert_eq!(shared.lock().net_config.as_ref().unwrap().local_dns, original);
         let mut old = native_dns_map();
         old.serial = 1;
@@ -13910,6 +14148,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -13930,6 +14169,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -13940,7 +14180,8 @@ mod tests {
         shared.apply_update(
             &WgPeerRegistry::new(),
             &NoopHost,
-            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None },
+            &SyncUpdate { session_deadline_unix: None, netbird_config: None, network_map: None,
+                certificate_challenge: None },
         );
         assert!(shared.network_config_json().contains("\"serial\":42"));
         // the global export path answers no-network-map with no connector
@@ -13971,6 +14212,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -14003,6 +14245,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         assert!(shared.network_config_json().contains(&format!(
@@ -14021,6 +14264,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let cleared = shared.network_config_json();
@@ -14067,6 +14311,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         // the shell applied the HELD set at create() (no default route) and
@@ -14139,6 +14384,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         // initial create applied the FULL (allowed) set
@@ -14332,6 +14578,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         assert!(
@@ -14355,6 +14602,7 @@ mod tests {
                     ..Default::default()
                 }),
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let json = shared.network_config_json();
@@ -14445,6 +14693,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let held = shared.network_config_json();
@@ -14828,6 +15077,7 @@ mod tests {
             session_deadline_unix: None,
             netbird_config: relay,
             network_map: None,
+            certificate_challenge: None,
         }
     }
 
@@ -17437,6 +17687,7 @@ mod tests {
                 session_deadline_unix: None,
                 netbird_config: None,
                 network_map: Some(shell_test_map()),
+                certificate_challenge: None,
             },
         );
         let ads = shared.relay_ads.lock().unwrap_or_else(PoisonError::into_inner);
