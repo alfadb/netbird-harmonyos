@@ -283,6 +283,8 @@ pub struct ServerStats {
     pub auth_rejected: u64,
     /// L4b: v2 handshakes that failed token/proof/peerID verification.
     pub v2_auth_rejected: u64,
+    /// L4b/L5: v2 handshakes that PASSED the full bound-token verification.
+    pub v2_auth_ok: u64,
     /// L4b: static shape token naming the last v2 verification failure
     /// (no token or signature bytes, ever).
     pub last_peer_auth_error: Option<&'static str>,
@@ -1131,6 +1133,7 @@ fn handle_relay_frame(
                 });
                 return true;
             }
+            shared.bump_stats(|s| s.v2_auth_ok += 1);
             {
                 let mut reg = shared.registry.lock().expect("registry lock");
                 reg.peer_conn.insert(peer_id.clone(), conn_id);

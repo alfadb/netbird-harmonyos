@@ -1476,6 +1476,16 @@ impl Shared {
     }
 }
 
+/// L5 diagnostic text — bound-token handshake refused by the relay.
+pub const PEER_AUTH_REJECTED_BOUND_DIAG: &str = "relay: peer-auth rejected — server closed \
+     on the v2 bound-token handshake (token signature, proof, hostname or peerID binding); \
+     check the relay's --peer-auth-public-keys / --peer-auth-hostnames";
+/// L5 diagnostic text — legacy v1 handshake refused (a relay with
+/// `--peer-auth-required` refuses every proof-less client).
+pub const PEER_AUTH_REJECTED_LEGACY_DIAG: &str = "relay: peer-auth rejected — server closed \
+     the legacy v1 handshake with no proof; a relay started with --peer-auth-required \
+     refuses every client that has no bound token (the peer-auth flag day is server-driven)";
+
 /// The credential a relay client presents, in exactly ONE form (upstream
 /// `auth/hmac/store.go:17-60`: one store holds either the legacy HMAC token
 /// or the Management bound token, never both).
@@ -2383,13 +2393,16 @@ async fn run_session(
     // §3.6: a failed handshake is a SILENT close. On the peer-auth path that
     // silence is unhelpful, so name the mechanism in the log (no token or
     // signature bytes — the class alone is the diagnostic).
+    //
+    // L5: the LEGACY form gets the same treatment. A relay started with
+    // `--peer-auth-required` refuses every client that presents no proof — a
+    // silent close that is indistinguishable from a bad HMAC on the wire, so
+    // the two most likely operational causes are named in the log.
     let auth_rejected = || {
         if credential.is_bound() {
-            emit(
-                "relay: peer-auth rejected — server closed on the v2 bound-token handshake \
-                 (token signature, proof, hostname or peerID binding); check the relay's \
-                 --peer-auth-public-keys / --peer-auth-hostnames",
-            );
+            emit(PEER_AUTH_REJECTED_BOUND_DIAG);
+        } else {
+            emit(PEER_AUTH_REJECTED_LEGACY_DIAG);
         }
         RelayErrorClass::AuthRejected
     };
@@ -2914,6 +2927,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     // Trait-scope imports for poll-method syntax on the duplex helpers.
     use tokio::io::{AsyncRead, AsyncWrite};
+
+    /// L5: a refused handshake is silent on the wire; both credential forms
+    /// must say "peer-auth rejected" in the device log so a server-side
+    /// `--peer-auth-required` flag day is diagnosable from the client side.
+    #[test]
+    fn peer_auth_rejection_diagnostics_cover_both_credential_forms() {
+        assert!(PEER_AUTH_REJECTED_BOUND_DIAG.contains("peer-auth rejected"));
+        assert!(PEER_AUTH_REJECTED_BOUND_DIAG.contains("--peer-auth-public-keys"));
+        assert!(PEER_AUTH_REJECTED_LEGACY_DIAG.contains("peer-auth rejected"));
+        assert!(PEER_AUTH_REJECTED_LEGACY_DIAG.contains("--peer-auth-required"));
+    }
 
     // ---- URL parsing ------------------------------------------------------
 

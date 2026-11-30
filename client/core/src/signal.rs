@@ -449,13 +449,14 @@ impl SignalStreamError {
 /// unchanged (still Fatal/Auth); this only makes the operational cause
 /// legible in the device log (upstream logs `errPeerAuthRequired`,
 /// `signal/server/peer_auth.go:103-126`).
+pub const PEER_AUTH_REQUIRED_DIAG: &str =
+    "signal: server requires peer authentication (peer-auth-required): \
+     this client's proof was rejected or not enabled";
+
 fn note_peer_auth_rejection(err: &ManagementError) {
     if let ManagementError::Auth { status, .. } = err {
         if *status == crate::grpc::GRPC_UNAUTHENTICATED {
-            crate::hilog::emit(
-                "signal: server requires peer authentication (peer-auth-required): \
-                 this client's proof was rejected or not enabled",
-            );
+            crate::hilog::emit(PEER_AUTH_REQUIRED_DIAG);
         }
     }
 }
@@ -1867,6 +1868,15 @@ mod tests {
     // -----------------------------------------------------------------
     // L3 peer-auth: SignalAuth fixed vector, proof cache, host normalize
     // -----------------------------------------------------------------
+
+    /// L5: the Signal-side "server requires peer authentication" diagnostic
+    /// is the stable text the truth table pins (an `Unauthenticated` alone is
+    /// class-only and would not name the cause).
+    #[test]
+    fn peer_auth_required_diagnostic_names_the_cause() {
+        assert!(PEER_AUTH_REQUIRED_DIAG.contains("server requires peer authentication"));
+        assert!(PEER_AUTH_REQUIRED_DIAG.contains("peer-auth-required"));
+    }
 
     /// Fixed PKCS#8 Ed25519 key (openssl `genpkey -algorithm ed25519`), used
     /// for the byte-exact proof vector. The golden signature below was

@@ -25,6 +25,7 @@ E8 前 API23 initial live 已于 2026-08-06 消费并登记为 `EV-E3-PHYS1API23
 ## 文档
 
 - [文档索引](docs/README.md)
+- [peer-auth（对端认证）部署与开关](docs/peer-auth.md)：配置键、服务端前置、flag day、回退与诊断
 - [R0 任务章程](docs/r0-charter.md)
 - [证据与脱敏 Schema](docs/evidence-schema.md)
 - [E0 API 24 Emulator 普通应用证据](docs/evidence/e0-api24-emulator-2026-07-17.md)
