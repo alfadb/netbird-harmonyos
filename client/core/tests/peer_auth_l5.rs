@@ -24,8 +24,8 @@
 //! | 2 | on | server not configured (legacy relay token, signal optional) | no error, legacy path, diagnostic says "peer_auth enabled but server issued legacy credentials" |
 //! | 3 | on | optional (authToken issued, signal/relay verifiable) | Login authPubKey, 4 signal metadata, relay v2 handshake |
 //! | 4 | off | required | diagnosable failure: signal Auth{16}, relay closed ("peer-auth rejected"), management login still succeeds |
-//! | 5 | on | bound → same-URL refreshed token | relay `update_credential` without reconnect; signal proof refresh does NOT re-register (upstream `auth.go:update`, `grpc.go:195-211`) |
-//! | 6 | on | bound → authToken withdrawn (legacy pair returns) | relay back to v1 without reconnect; signal re-registers once (withdrawal) |
+//! | 5 | on | bound → same-URL refreshed token | legacy→bound FORM change reconnects the relay exactly once (T0 blocker D); a same-form refresh only `update_credential`s (no reconnect); signal proof refresh does NOT re-register (upstream `auth.go:update`, `grpc.go:195-211`) |
+//! | 6 | on | bound → authToken withdrawn (legacy pair returns) | bound→legacy FORM change reconnects the relay exactly once (back to v1); signal re-registers once (withdrawal) |
 //!
 //! Row 5 deliberately deviates from a naive "signal re-registers on a token
 //! refresh": upstream reconnects ONLY when a token APPEARS or is WITHDRAWN
@@ -764,7 +764,7 @@ async fn row4_off_required_server() {
 }
 
 // ---------------------------------------------------------------------------
-// row 5 + 6 — bound token refresh (no reconnect) then withdrawal (re-register)
+// row 5 + 6 — credential FORM change reconnects once, same-form refresh does not
 // ---------------------------------------------------------------------------
 
 async fn row5_and_6_token_refresh_and_withdrawal() {
@@ -813,6 +813,10 @@ async fn row5_and_6_token_refresh_and_withdrawal() {
     // ---- ⑤ token APPEARS (first bound token) ⇒ one re-register -----------
     mgmt.push(sync_response(2, netbird_config(signal_addr, Some(bound_relay(&url)), token1.clone())));
     wait_for("bound credential applied (v2)", || diagnostics("relay_protocol").as_deref() == Some("v2")).await;
+    wait_for("v2 relay handshake after the form change (row 5)", || {
+        relay.stats().v2_auth_ok == 1
+    })
+    .await;
     wait_for("signal re-registered with the token", || {
         signal.peer_auth_seen().len() == 2
     })
@@ -824,8 +828,9 @@ async fn row5_and_6_token_refresh_and_withdrawal() {
     );
     let connections_after_appearance = relay.stats().connections_accepted;
     assert_eq!(
-        connections_after_appearance, connections_before,
-        "a same-URL credential push must NOT reconnect the relay"
+        connections_after_appearance,
+        connections_before + 1,
+        "a same-URL credential FORM change (legacy→bound) reconnects the relay exactly once"
     );
     assert_eq!(relay_state(), "ready");
 
@@ -851,6 +856,7 @@ async fn row5_and_6_token_refresh_and_withdrawal() {
     wait_for("relay back to legacy (v1)", || {
         diagnostics("relay_protocol").as_deref() == Some("v1")
             && diagnostics("bound_token_present").as_deref() == Some("false")
+            && relay_state() == "ready"
     })
     .await;
     wait_for("signal re-registered on withdrawal", || signal.peer_auth_seen().len() == 3).await;
@@ -861,8 +867,8 @@ async fn row5_and_6_token_refresh_and_withdrawal() {
     );
     assert_eq!(
         relay.stats().connections_accepted,
-        connections_after_appearance,
-        "a withdrawn token must NOT reconnect the relay"
+        connections_after_appearance + 1,
+        "a withdrawn token (bound→legacy FORM change) reconnects the relay exactly once"
     );
     assert_eq!(relay_state(), "ready");
     responder.store(true, Ordering::Release);

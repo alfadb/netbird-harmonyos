@@ -3192,10 +3192,12 @@ impl ConnectorShared {
                     "connector: relay credential form changed — restarting relay client",
                 );
                 slot.client = None;
+                slot.credential_protocol = None;
                 slot.urls = relay.urls.clone();
                 match Self::relay_start(attach, relay, credential) {
                     Ok(new) => {
                         slot.client = Some(new);
+                        slot.credential_protocol = Some(protocol);
                         hilog::emit(&format!(
                             "connector: relay client restarted on a credential form change (urls={})",
                             relay.urls.len()
