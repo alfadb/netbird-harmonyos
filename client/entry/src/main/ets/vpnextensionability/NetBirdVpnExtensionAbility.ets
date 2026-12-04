@@ -8569,7 +8569,11 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       this.v6SelfCheckReason = outcome.routes > 0
         ? `${outcome.addrSeen}|routes=${outcome.routes}`
         : outcome.addrSeen;
-      hilog.info(DOMAIN, TAG, '%{public}s',
+      // fix (0.0.63, 2026-12-04): the device keeps only W/E lines in its
+      // persisted log, so an INFO pass line left NO trace of a successful
+      // self-check (fail/unavailable are already W/E). Same level as the
+      // V6_NETMGR_PROPS / V6_NETMGR_V6 diagnostic lines.
+      hilog.warn(DOMAIN, TAG, '%{public}s',
         v6SelfCheckPassLine(gen, outcome.routes, outcome.addrSeen,
           outcome.readyWaitMs));
       return;

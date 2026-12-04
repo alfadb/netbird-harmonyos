@@ -51,12 +51,17 @@
 //     fallback wordings).
 //   N the product switch + the page assertions that are independent of the
 //     self-check mechanism (kept from the S4 round).
+//   O (fix: doorbell access-before-open; pass line WARN (0.0.63)) the runtime
+//     doorbell read performs NO fs.open when the file is absent — the VPE polls
+//     it every 500 ms and the platform logged a libuv error -2 on every attempt
+//     — and the self-check PASS line is WARN, so the device's persisted log
+//     keeps it.
 //
 // Run: node client/entry/selfcheck/run-v6-selfcheck.mts
 // Exit 0 = all assertions pass; exit 1 = fixture unreadable or any failure.
 
-import { readFileSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync }
-  from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync,
+  existsSync } from 'node:fs';
 import { promises as nodeFs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -113,6 +118,11 @@ interface NetmgrState {
 
 interface TestState {
   nodeFs: typeof nodeFs;
+  // fix (0.0.63): the store's access-before-open gate reads the REAL fs, and
+  // every fs.open is counted (a missing doorbell file must cause ZERO opens).
+  existsSync: typeof existsSync;
+  fsOpenCalls: number;
+  openPaths: string[];
   paths: string[];
   setDisableCalls: boolean[];
   noRouteCalls: number;
@@ -131,6 +141,9 @@ interface TestState {
 function freshState(): TestState {
   return {
     nodeFs: nodeFs,
+    existsSync: existsSync,
+    fsOpenCalls: 0,
+    openPaths: [],
     paths: [],
     setDisableCalls: [],
     noRouteCalls: 0,
@@ -551,6 +564,14 @@ try {
       'v6NetmgrV6Line(outcome.readback, outcome.ownV6));',
       'if (outcome.result === V6_RESULT_UNAVAILABLE) {'
     ]));
+  const passLineAt: number = ABILITY_SRC.indexOf(
+    'v6SelfCheckPassLine(gen, outcome.routes, outcome.addrSeen,');
+  check('K3b (fix: doorbell access-before-open; pass line WARN (0.0.63)) the ' +
+    'self-check pass line is logged at WARN (the device keeps only W/E)',
+    passLineAt > 0 &&
+      ABILITY_SRC.lastIndexOf('hilog.warn(', passLineAt) >
+      ABILITY_SRC.lastIndexOf('hilog.info(', passLineAt),
+    'pass line level');
   check('K4 the readiness gate reads the core\'s adopted WG device, fail-closed',
     ABILITY_SRC.includes('const wg: WgDataplaneStatus | undefined = status.wg;') &&
       ABILITY_SRC.includes('return wg !== undefined && wg.device_up === true;'));
@@ -725,6 +746,41 @@ try {
       false));
   check('V7 the injected switch maps to disable_ipv6 = !switch',
     switchedOff['disable_ipv6'] === true && switchedOn['disable_ipv6'] === false);
+
+  // ---- V7b (fix: doorbell access-before-open; pass line WARN (0.0.63)) ----
+  // The VPE polls the doorbell every 500 ms. A MISSING file must NOT reach
+  // fs.open: the platform logs `file_api: Failed to open file for libuv error
+  // -2` on every attempt and the device log fills up. The store therefore
+  // gates the open behind `fs.accessSync` (same discipline as
+  // NetBirdConnector.readPublishedStatus), and the bounded reader is
+  // untouched.
+  state.fsOpenCalls = 0;
+  state.openPaths.length = 0;
+  const missingDoorbell = await store.readIpv6SwitchRequest(root);
+  check('V7b (fix: doorbell access-before-open; pass line WARN (0.0.63)) a missing ' +
+    'doorbell file answers null WITHOUT any fs.open',
+    missingDoorbell === null && state.fsOpenCalls === 0 &&
+      state.openPaths.indexOf(`${root}/netbird-ipv6-switch-request.json`) < 0,
+    JSON.stringify({ opens: state.fsOpenCalls, paths: state.openPaths }));
+  const wroteDoorbell = await store.writeIpv6SwitchRequest(
+    root, 'req-doorbell', 'https://mgmt.example', true, 1790000000000);
+  state.fsOpenCalls = 0;
+  state.openPaths.length = 0;
+  const presentDoorbell = await store.readIpv6SwitchRequest(root);
+  check('V7b (fix: doorbell access-before-open; pass line WARN (0.0.63)) an existing ' +
+    'doorbell file IS opened once and parsed',
+    wroteDoorbell === true && presentDoorbell !== null &&
+      presentDoorbell.id === 'req-doorbell' && presentDoorbell.enabled === true &&
+      state.fsOpenCalls === 1 &&
+      state.openPaths[0] === `${root}/netbird-ipv6-switch-request.json`,
+    JSON.stringify({ read: presentDoorbell, opens: state.fsOpenCalls,
+      paths: state.openPaths }));
+  check('V7b (fix: doorbell access-before-open; pass line WARN (0.0.63)) the store ' +
+    'gates the doorbell open behind fs.accessSync',
+    STORE_SRC.indexOf('if (!fs.accessSync(path))') > 0 &&
+      STORE_SRC.indexOf('if (!fs.accessSync(path))') <
+      STORE_SRC.indexOf('text = await readTextBounded(path);'),
+    'store source');
 
   // ---- V8 the NAPI seams ---------------------------------
   state.setDisableCalls = [];

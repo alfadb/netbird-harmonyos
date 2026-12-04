@@ -6514,6 +6514,15 @@ try {
       'V6_NETMGR_V6|vpn=none|own_addr=missing|v6routes=0|v4routes=0',
       JSON.stringify({ props: linesWith('V6_NETMGR_PROPS|'),
         v6: linesWith('V6_NETMGR_V6|') }));
+    // fix (0.0.63): the device keeps only W/E lines in its persisted log, so
+    // the PASS line must be WARN (fail/unavailable already are).
+    check('V6-A1d (fix: doorbell access-before-open; pass line WARN (0.0.63)) ' +
+      'the self-check pass line is recorded at WARN',
+      logs().some((line: string): boolean =>
+        line.indexOf('[W] V6_ROUTE_SELFCHECK|') === 0 &&
+        line.indexOf('|result=pass') > 0),
+      JSON.stringify(logs().filter((line: string): boolean =>
+        line.indexOf('V6_ROUTE_SELFCHECK|') >= 0)));
 
     // ---- V6-F: v6 create rejected -> receipt(false) + v4-only rebuild -----
     v6Receipts.length = 0;

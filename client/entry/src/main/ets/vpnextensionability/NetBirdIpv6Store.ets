@@ -235,11 +235,34 @@ export async function writeIpv6SwitchRequest(filesDir: string, id: string,
 // Read the retained request. null = no request / unreadable / malformed (the
 // VPE answers "nothing to do" and never guesses a value). The caller owns the
 // id latch and the freshness bound.
+//
+// fix (0.0.63, 2026-12-04): the VPE polls this doorbell every 500 ms, so a
+// MISSING file must not reach fs.open — the platform then logs
+// `file_api: Failed to open file for libuv error -2` on EVERY attempt and the
+// device log fills up (device-verified: the phone produced it continuously
+// until the user had opened the switch once, which created the file). Same
+// access-before-open discipline as NetBirdConnector.readPublishedStatus /
+// readConnectFailure (`if (!fs.accessSync(path)) return null;`). The bounded
+// reader itself is deliberately NOT changed: other callers may legitimately
+// open a path they expect to exist.
 export async function readIpv6SwitchRequest(filesDir: string):
   Promise<Ipv6SwitchRequest | null> {
+  let path: string = '';
+  try {
+    path = pathFor(filesDir, IPV6_SWITCH_REQUEST_FILE);
+  } catch (error) {
+    return null;
+  }
+  try {
+    if (!fs.accessSync(path)) {
+      return null;
+    }
+  } catch (error) {
+    return null;
+  }
   let text: string | null = null;
   try {
-    text = await readTextBounded(pathFor(filesDir, IPV6_SWITCH_REQUEST_FILE));
+    text = await readTextBounded(path);
   } catch (error) {
     return null;
   }

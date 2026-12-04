@@ -37,7 +37,13 @@ const FS = 'data:text/javascript,' + encodeURIComponent(
   'const handles = new Map(); let nextFd = 10;\n' +
   'const modes = { READ_ONLY: 0, READ_WRITE: 2, CREATE: 64, TRUNC: 512 };\n' +
   'const api = { OpenMode: modes,\n' +
+  // fix (0.0.63): the store gates its open behind accessSync, so the stub must
+  // answer it from the REAL fs and every open must be countable (a missing
+  // doorbell file must produce ZERO opens).
+  ' accessSync(path) { return st().existsSync(path); },\n' +
   ' async open(path, mode) { st().paths.push(path);\n' +
+  '  st().fsOpenCalls = (st().fsOpenCalls || 0) + 1;\n' +
+  '  st().openPaths.push(path);\n' +
   '  const flags = mode === 0 ? "r" : "w+";\n' +
   '  try { const h = await st().nodeFs.open(path, flags); const fd = nextFd++;\n' +
   '   handles.set(fd, h); return { fd: fd }; }\n' +
