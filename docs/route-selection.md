@@ -60,3 +60,13 @@
 - SDK 声明文件：[`@ohos.net.vpnExtension.d.ts`](/home/worker/harmonyos/command-line-tools/current/sdk/default/openharmony/ets/api/@ohos.net.vpnExtension.d.ts)（`VpnConnection.create` 见 L210、`destroy` 见 L255/266；没有就地改路由的接口）。
 - 重叠路由语义：<https://docs.netbird.io/manage/network-routes/overlapping-routes>
 - 上游 `routeselector.go`（commit `f5707c3`）：<https://github.com/netbirdio/netbird/blob/f5707c348532a4b15ea39fb53264339f6045932c/client/internal/routeselector/routeselector.go>
+
+## 七、IPv6 出口配对（`-v6`）
+
+> 本节取代 §四 中"仍没有 IPv6 出口"的旧句；能力位（S4）开启前公开目录仍不含 v6。
+
+- **合成规则**：接收方宣告 IPv6 overlay 能力且账号已启用 IPv6 时，管理端会为每一条 `0.0.0.0/0` 出口路由复制一条 IPv6 默认路由：`ID` 加 `-v6-default`、`NetID` 加 `-v6`、`Network` 为 `::/0`、`NetworkType=2`，其余字段原样复制。客户端把这两行当作**一个**出口。
+- **配对判定**：只有同时满足 ①本行 `NetID` 以 `-v6` 结尾、②本行网络恰为 `::/0`、③同一张图里存在 `NetID` 为去掉后缀的 base、且该 base 恰有一条 `0.0.0.0/0` 路由、④去掉后缀后的 base NetID 自身不以 `-v6` 结尾（否则歧义），才判定配对成立。
+- **孤儿剔除**：配对不成立的 `::/0` 行（无 base、base 不是 `0.0.0.0/0`、后缀歧义）在进入选路、WireGuard 与平台提交之前就被剔除，不参与已知网络集合、不能激活 IPv6 默认路由；只保留一行诊断 `N6_ROUTE_MAP|pair-reject|net=…|network=…|reason=…`（`reason` 为 `no-base` / `base-not-default` / `ambiguous`）。以 `-v6` 结尾但不是默认路由的普通网段是合法 NetID，不受影响。
+- **同进同出**：选择/取消 v4 出口会成对写入 v6 伙伴；base 没有显式选择时会清掉伙伴的陈旧显式状态；「全部停用」两者皆关；唯一出口仲裁只对 base 裁决，仲裁后再校验两族一致（不一致时以 base 为准并记 `N6_ROUTE_MAP|pair-fix|…`）。`::/0` 不是独立可选的网络。
+- **公开目录在能力位开启前不含 v6**：S0–S3 的发布构建不宣告 IPv6 overlay 能力，管理端也就不会下发 `-v6` 行；壳层快照、`connector_routes_json` 与 `route_count` 仍是 IPv4 投影。配对逻辑只影响内部选择状态与 WireGuard 的 v6 路由表，不改变公开 JSON。

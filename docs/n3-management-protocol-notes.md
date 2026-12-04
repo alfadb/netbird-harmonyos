@@ -303,6 +303,8 @@ management；peer 身份就是 `wgPubKey` 字符串。模型照实建，未虚�
 | `agentVersion`(5)/`lazyState`(6)（RemotePeerConfig） | 版本检查/惰性连接管理 | 不做惰性连接与版本门控 |
 | `ServerKeyResponse.expiresAt` | 上游客户端也不读 | 无互通差异（N3-3 已声明） |
 
+> **2026-12-04 追加（只追加，不改写上方「暂不支持 IPv6 overlay」口径）**：S4 起 `PeerCapabilityIPv6Overlay`（proto 值 2）受 `disable_ipv6` 门控宣告（省略 = 关闭 = 不宣告）；`FirewallRules`（含 v6 规则）同样不消费（D6 另立项）。
+
 ## 本增量实现与验证（client/core）
 
 - 新文件：`src/backoff.rs`（重连 backoff，时钟/随机源可注入）、`src/network_map.rs`（最小模型
