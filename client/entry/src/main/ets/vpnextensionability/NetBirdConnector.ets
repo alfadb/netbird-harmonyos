@@ -18,6 +18,11 @@ import { DnsDerivationInput, DnsDerivationResult, DnsNetProbe, DnsPlatformNetAdd
   StunUriEntry,
   deriveDnsEndpointExclusions, emptyDnsNetProbe, isPhysicalNetEvidence
 } from './NetBirdEndpointExclusion';
+// S4 (IPv6 overlay, 2026-12-04 device evidence): the NetManager read-back shape
+// the v6 self-check's verdict consumes. Type-only — the pure module
+// (./NetBirdV6SelfCheck, zero imports) owns the shape, so the platform seam
+// below and the verdict logic cannot drift; erased at runtime.
+import type { V6NetmgrReadback, V6NetmgrRoute } from './NetBirdV6SelfCheck';
 
 // N3-6: ArkTS-side wrapper around the synchronous connector_* NAPI exports
 // of libnetbird_core.so (JSON string in / JSON string out; no callbacks).
@@ -443,6 +448,11 @@ export interface ConnectorStatusResult {
 export interface CoreRouteEntry {
   network: string;
   is_default: boolean;
+  // S3 (IPv6 overlay): explicit destination family, TAIL-appended by the core
+  // ONLY when the desired config carries v6 (1 = IPv4, 2 = IPv6). Absent on a
+  // v4-only core document — the shell then keeps the historical "network text
+  // contains ':'" inference, so the off-state route shapes are unchanged.
+  family?: number;
 }
 
 // One resolver (ip as sent — may be any family; port for visibility only:
@@ -526,6 +536,19 @@ export interface CoreNetworkConfig {
   // normal answer (its toPeerConfig never sets the field) — and the shell
   // keeps the official default 1280 (selectTunnelMtu).
   mtu?: number | null;
+  // --- S3 (IPv6 overlay) tail fields -------------------------------------
+  // Own IPv6 overlay interface address + prefix (the SECOND LinkAddress).
+  // Both are emitted ONLY when the core's desired config carries v6; absent
+  // (never `null`) in the off state, which is what keeps the pre-S3 document
+  // byte-identical.
+  address_v6?: string;
+  address_v6_prefix_len?: number;
+  // The account's own v6 overlay network ('fd2a:...::/64'): the shell's ONLY
+  // source for the v6 tunnel-subnet route (withTunnelSubnetRoute).
+  own_v6_cidr?: string;
+  // The core's v6 generation number: shell-side receipt correlation only (it
+  // never reaches the platform object and never decides a rebuild).
+  v6_gen?: number;
 }
 
 // netbird-device-config.json shape (app-private dir, development-time —
@@ -549,6 +572,13 @@ export interface DeviceConfigFile {
   // on unless explicitly opted out. Parsed leniently below: only the exact
   // boolean false disables it; missing/true/non-boolean stays enabled.
   relay_enabled?: boolean;
+  // S4 (IPv6 overlay, D2): the product switch as the core start key
+  // (`disable_ipv6 = !switch`). The VPE injects it onto the in-memory device
+  // config it already loads at start, exactly like `os_version` /
+  // `cert_store_dir` (never persisted by this module). ABSENT = the core's own
+  // `true` = OFF default; the VPE sets it ONLY when IPv6 is requested (value
+  // `false`), so the shipped OFF state adds no key to the start document.
+  disable_ipv6?: boolean;
   // S4 certificate posture (`cert_store_dir`, optional — absent/empty keeps
   // every pre-existing config document BYTE-IDENTICAL): the ABSOLUTE path of
   // the app-private directory the enterprise delivers the posture material to
@@ -727,6 +757,16 @@ export function buildConnectorConfigJson(device: DeviceConfigFile,
   // Appended last so the key order of every existing field is untouched.
   if (routeSelection !== undefined && routeSelection !== null) {
     cfg['route_selection'] = routeSelection;
+  }
+  // S4 (IPv6 overlay, decision D2): the product switch rides the SAME runtime
+  // injection channel as `os_version` / `cert_store_dir` — the VPE sets the
+  // resolved `disable_ipv6` on the device config it already loads, and the key
+  // is written ONLY when IPv6 is ON (`disable_ipv6 = false`). An omitted key is
+  // the core's own `true` = OFF default, so the shipped OFF state keeps every
+  // pre-S4 start document byte-identical (pinned by run-route-vpe.mts S2c and
+  // run-relay-flag.mts).
+  if (device.disable_ipv6 !== undefined) {
+    cfg['disable_ipv6'] = device.disable_ipv6 === true;
   }
   // S4 certificate posture: the shell-injected cert store directory (an
   // absolute path). Written LAST and ONLY for a non-empty value, so an
@@ -1169,6 +1209,9 @@ export interface PublishedStatus {
   // shouldReapplyPublishedStatus). Absent in a pre-0.0.34 document: the reader
   // then compares `updated_at_ms` alone.
   status_revision?: number;
+  // S4 (IPv6 overlay): the experimental switch + the v6 capture self-check
+  // verdict (UiStatusDocument.v6). Optional: a pre-S4 extension omits it.
+  v6?: Object;
 }
 
 // Read the published status. A missing, unreadable, malformed or STALE
@@ -1999,6 +2042,291 @@ export function connectorStatus(): ConnectorStatusResult {
 
 export function connectorNetworkConfig(): CoreNetworkConfig {
   return JSON.parse(core.connector_network_config()) as CoreNetworkConfig;
+}
+
+// S3 (IPv6 overlay) NAPI seams. Both are JSON-string-in/JSON-string-out like
+// every other connector export; the shapes are the frozen contract agreed with
+// the core half:
+//   connectorV6Generation()          -> {"gen":<n>|null,"no_retry":<bool>}
+//   connectorPlatformV6Receipt(g,ok) -> {"accepted":<bool>}
+// `gen === null` = the core has no v6 candidate generation right now;
+// `no_retry === true` = the platform already rejected v6 in this connection
+// (H4: no automatic dual-stack retry until the user re-arms it). `accepted`
+// answers whether the core RECORDED the receipt for that generation — a
+// stale/unknown generation is refused (`false`), never silently promoted.
+export interface CoreV6Generation {
+  gen: number | null;
+  no_retry: boolean;
+}
+
+export interface CoreV6Receipt {
+  accepted: boolean;
+}
+
+export function connectorV6Generation(): CoreV6Generation {
+  return JSON.parse(core.connectorV6Generation()) as CoreV6Generation;
+}
+
+export function connectorPlatformV6Receipt(gen: number, ok: boolean): CoreV6Receipt {
+  return JSON.parse(core.connectorPlatformV6Receipt(gen, ok)) as CoreV6Receipt;
+}
+
+// S4 (IPv6 overlay, decision D2) NAPI seam — same JSON-in/JSON-out shape as
+// every other connector export; DEFENSIVE BY CONTRACT (the
+// `connectorRouteSelectionSet` pattern): a missing export (a .so that predates
+// S4), a platform throw or an unparseable document answers `null`, and NOTHING
+// in the v4 path is touched.
+//
+//   connectorSetDisableIpv6(disableIpv6) -> {"ok":true,"reconnect_required":<bool>}
+//       The runtime half of the product switch. `disableIpv6` is the core's own
+//       `disable_ipv6` value (TRUE = IPv6 OFF), i.e. `!switch`; the core owns
+//       the capability withdrawal and the new Sync (H1: withdraw BEFORE the
+//       next Sync). `reconnect_required` = the platform layer must rebuild the
+//       current v6 generation for the change to take effect (the shell then
+//       runs its EXISTING controlled recreate, no new call form).
+//
+//   connectorV6NoRoute() -> {"dst":"<IPv6 text>"|null,"count":<n>,
+//                            "own_v6":"<addr>",
+//                            "addr_seen":<null|"dad-ns"|"mld">,
+//                            "targets":[{"dst":"<addr>","captured":<bool>,
+//                                        "via":<null|"no-route"|"ndp">}...],
+//                            "probe_unavailable":<null|"reason">}
+//       The extended status read-back. `addr_seen` is the ADDRESS evidence (the
+//       kernel emitted the DAD NS or the MLDv2 report for `own_v6`, parsed by
+//       the core from TUN frames) and `own_v6` the address it is about — the
+//       TWO fields the self-check's verdict consumes (2026-12-04 device round
+//       3: `addr_seen=mld` parsed from a real device report; the retired
+//       `targets[].captured` path stays in the wire shape, unchanged, because
+//       the core side is not touched in this increment). Meaningful ONLY while
+//       a v6 generation is Active; without one the core answers
+//       {"dst":null,"count":0}. A PRE-EXTENSION core omits the new keys, which
+//       project to '' / [] (no evidence, never a fake pass). `null` (the whole
+//       answer) is the wrapper's "no such export" signal — never confused with
+//       the core's honest null/0.
+export interface V6DisableSetResult {
+  ok: boolean;
+  reconnect_required: boolean;
+  error?: string;
+}
+
+export interface V6NoRouteStatusTarget {
+  dst: string;
+  captured: boolean;
+  via: string | null;
+}
+
+export interface V6NoRouteSnapshot {
+  dst: string | null;
+  count: number;
+  ownV6: string;
+  addrSeen: string;
+  targets: V6NoRouteStatusTarget[];
+  probeUnavailable: string;
+}
+
+// The RAW native document of `connectorV6NoRoute`: the frozen wire keys are
+// snake_case, the projected `V6NoRouteSnapshot` above is the shell's camelCase
+// shape. A pre-extension core omits the new keys, hence every field optional.
+interface RawV6NoRouteTarget {
+  dst?: string | null;
+  captured?: boolean | null;
+  via?: string | null;
+}
+
+interface RawV6NoRouteDoc {
+  dst?: string | null;
+  count?: number;
+  own_v6?: string | null;
+  addr_seen?: string | null;
+  targets?: (RawV6NoRouteTarget | null | undefined)[] | null;
+  probe_unavailable?: string | null;
+}
+
+export function connectorSetDisableIpv6(disableIpv6: boolean):
+  V6DisableSetResult | null {
+  try {
+    const text: string = core.connectorSetDisableIpv6(disableIpv6);
+    const doc: V6DisableSetResult = JSON.parse(text) as V6DisableSetResult;
+    if (doc === null || doc === undefined || typeof doc.ok !== 'boolean') {
+      return null;
+    }
+    const projected: V6DisableSetResult = {
+      ok: doc.ok,
+      reconnect_required: doc.reconnect_required === true
+    };
+    if (typeof doc.error === 'string' && doc.error.length > 0) {
+      projected.error = doc.error;
+    }
+    return projected;
+  } catch (error) {
+    return null;
+  }
+}
+
+export function connectorV6NoRoute(): V6NoRouteSnapshot | null {
+  try {
+    const text: string = core.connectorV6NoRoute();
+    const doc: RawV6NoRouteDoc = JSON.parse(text) as RawV6NoRouteDoc;
+    if (doc === null || doc === undefined) {
+      return null;
+    }
+    const dst: string | null = typeof doc.dst === 'string' && doc.dst.length > 0
+      ? doc.dst : null;
+    const count: number = typeof doc.count === 'number' && Number.isFinite(doc.count) &&
+      doc.count >= 0 ? doc.count : 0;
+    // S4 extension: a PRE-EXTENSION core omits every new key; the projection
+    // then keeps the OLD semantics ('' / []) so the caller sees "no evidence"
+    // instead of a fabricated pass.
+    const ownV6: string = typeof doc.own_v6 === 'string' ? doc.own_v6 : '';
+    const addrSeen: string = typeof doc.addr_seen === 'string' ? doc.addr_seen : '';
+    const probeUnavailable: string = typeof doc.probe_unavailable === 'string'
+      ? doc.probe_unavailable : '';
+    const targets: V6NoRouteStatusTarget[] = [];
+    const rawTargets: (RawV6NoRouteTarget | null | undefined)[] | null | undefined =
+      doc.targets;
+    if (Array.isArray(rawTargets)) {
+      for (let i = 0; i < rawTargets.length; i++) {
+        const row: RawV6NoRouteTarget | null | undefined = rawTargets[i];
+        if (row === null || row === undefined || typeof row.dst !== 'string' ||
+          row.dst.length === 0) {
+          continue;
+        }
+        targets.push({
+          dst: row.dst,
+          captured: row.captured === true,
+          via: typeof row.via === 'string' ? row.via : null
+        });
+      }
+    }
+    const projected: V6NoRouteSnapshot = {
+      dst: dst,
+      count: count,
+      ownV6: ownV6,
+      addrSeen: addrSeen,
+      targets: targets,
+      probeUnavailable: probeUnavailable
+    };
+    return projected;
+  } catch (error) {
+    return null;
+  }
+}
+
+// S4 (IPv6 overlay, 2026-12-04 device evidence): the NetManager READ-BACK the
+// v6 self-check's verdict consumes — the platform's own view of the VPN
+// network's interface addresses and installed routes.
+//
+//   connection.getAllNets()                        (since 8, promise)
+//   connection.getConnectionProperties(handle)     (since 8, promise)
+//
+// Both are declared in @ohos.net.connection.d.ts and require
+// `ohos.permission.GET_NETWORK_INFO` (module.json5, normal/system_grant). The
+// function looks for the network whose `interfaceName === interfaceName`
+// ('vpn-tun'); `ConnectionProperties.linkAddresses[]` carries
+// `{address: NetAddress, prefixLength}` and `.routes[]` carries
+// `{destination: LinkAddress, prefixLength, ...}` — the two fields the verdict
+// compares (destination + prefixLength only; the gateway is never compared).
+// On the VPN network it reports the TOTAL counts (addrs/routes) plus the
+// family-2 subsets (v6Addrs/v6Routes) so the warn-level V6_NETMGR_PROPS line
+// can be grepped on a device without dumping any platform object.
+//
+// An API throw is recorded as `ok=false` with an error token (BusinessError
+// code included when present) — an API failure is NEVER evidence of a missing
+// route, so the caller reports unavailable, not fail.
+export async function readVpnTunConnectionProps(interfaceName: string):
+  Promise<V6NetmgrReadback> {
+  const result: V6NetmgrReadback = {
+    ok: false,
+    error: '',
+    nets: 0,
+    vpnFound: false,
+    iface: '',
+    addrs: 0,
+    routes: 0,
+    v6Addrs: [],
+    v6Routes: []
+  };
+  let handles: connection.NetHandle[] = [];
+  try {
+    handles = await connection.getAllNets();
+  } catch (error) {
+    result.error = `getAllNets:${v6ApiErrorToken(error as Error)}`;
+    return result;
+  }
+  if (!Array.isArray(handles)) {
+    handles = [];
+  }
+  result.nets = handles.length;
+  for (let i = 0; i < handles.length; i++) {
+    let props: connection.ConnectionProperties;
+    try {
+      props = await connection.getConnectionProperties(handles[i]);
+    } catch (error) {
+      result.error = `getConnectionProperties:${v6ApiErrorToken(error as Error)}`;
+      return result;
+    }
+    if (props === undefined || props === null || props.interfaceName !== interfaceName) {
+      continue;
+    }
+    result.ok = true;
+    result.vpnFound = true;
+    result.iface = props.interfaceName;
+    const links: connection.LinkAddress[] | undefined = props.linkAddresses;
+    if (links !== undefined && links !== null) {
+      result.addrs = links.length;
+      for (let j = 0; j < links.length; j++) {
+        const address: connection.NetAddress | undefined = links[j].address;
+        if (address === undefined || address === null || typeof address.address !== 'string' ||
+          address.address.length === 0) {
+          continue;
+        }
+        if (address.address.indexOf(':') >= 0) {
+          result.v6Addrs.push(address.address);
+        }
+      }
+    }
+    const routes: connection.RouteInfo[] | undefined = props.routes;
+    if (routes !== undefined && routes !== null) {
+      result.routes = routes.length;
+      for (let j = 0; j < routes.length; j++) {
+        const destination: connection.LinkAddress | undefined = routes[j].destination;
+        if (destination === undefined || destination === null) {
+          continue;
+        }
+        const address: connection.NetAddress | undefined = destination.address;
+        if (address === undefined || address === null || typeof address.address !== 'string' ||
+          address.address.length === 0) {
+          continue;
+        }
+        // Family-2 only: the explicit v6 text may be compressed ('::'), so the
+        // declared family wins when present and the ':' shape is the fallback
+        // (same rule as NetBirdVpnConfig.routeFamilyOf).
+        const family: number | undefined = address.family;
+        const isV6: boolean = family === 2 || (family !== 1 && address.address.indexOf(':') >= 0);
+        if (!isV6) {
+          continue;
+        }
+        const row: V6NetmgrRoute = {
+          dst: address.address,
+          prefixLength: destination.prefixLength
+        };
+        result.v6Routes.push(row);
+      }
+    }
+    return result;
+  }
+  // Enumerated successfully, but no such network: the caller answers
+  // unavailable (vpn-tun-missing) instead of guessing a missing route.
+  result.ok = true;
+  return result;
+}
+
+function v6ApiErrorToken(error: Error): string {
+  const code: number | undefined = (error as PlatformBusinessError).code;
+  if (code !== undefined && code !== null && Number.isFinite(code)) {
+    return `api-error-code-${code}`;
+  }
+  return 'api-error';
 }
 
 export function connectorStop(): ConnectorStopResult {

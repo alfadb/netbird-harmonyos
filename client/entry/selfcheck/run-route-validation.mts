@@ -178,6 +178,25 @@ try {
     r5ok.ok === true && v.validateRouteEntries([plain], iface).ok === true,
     JSON.stringify(r5ok));
 
+  // T5-V6 (rule-change: IPv6 overlay S3): the truth-log row renders the
+  // EXPLICIT `family` when the entry carries one, and the historical
+  // "destination contains ':'" rule only as the fallback for entries without
+  // it. The explicit value wins even when the text would say otherwise — the
+  // row must describe the SAME family the platform mapper used.
+  const explicitFamilyRow = v.formatRouteTable('req-1', iface,
+    [{ destination: 'fd2a:85e7:f05b:9218::', prefixLength: 64,
+      gateway: 'fd2a:85e7:f05b:9218::2', hasGateway: true, isDefaultRoute: false,
+      isExcludedRoute: false, family: 1 }], 0)[1];
+  const fallbackFamilyRow = v.formatRouteTable('req-1', iface,
+    [{ destination: 'fd2a:85e7:f05b:9218::', prefixLength: 64,
+      gateway: 'fd2a:85e7:f05b:9218::2', hasGateway: true, isDefaultRoute: false,
+      isExcludedRoute: false }], 0)[1];
+  check('T5-V6 (rule-change: IPv6 overlay S3) explicit family wins, ' +
+    "':' inference stays the fallback",
+    explicitFamilyRow.indexOf('|family=1|') > 0 &&
+    fallbackFamilyRow.indexOf('|family=2|') > 0,
+    explicitFamilyRow + '\n' + fallbackFamilyRow);
+
   // T6: mixed valid + violating -> WHOLE config fails (no silent skip)
   const mixed = [plain, { destination: '10.60.0.0', prefixLength: 24,
     gateway: '10.99.0.1', hasGateway: true, isExcludedRoute: false,
@@ -369,6 +388,162 @@ try {
       !('source' in r) && Object.keys(r).length === (r['isExcludedRoute'] !== undefined ? 6 : 5)),
     JSON.stringify(platform.routes.map((r: Record<string, unknown>): string[] =>
       Object.keys(r))));
+  check('T1 (rule-change: IPv6 overlay S3) off state carries NO v6 key at all',
+    !('isIPv6Accepted' in platform) && !('isIPv4Accepted' in platform) &&
+    platform.addresses.length === 1,
+    JSON.stringify(platform));
+
+  // ---- T1-V6 (rule-change: IPv6 overlay S3 §3.5.2): dual-stack sample ------
+  // The ORIGINAL v4-only byte assertions above are kept untouched; this is a
+  // NEW sample. The old IPv6 endpoint exclusion coexists with the overlay and
+  // must keep its original gateway AND its original (family 1) gateway family.
+  // Every OVERLAY v6 route carries an in-/64 NON-LOCAL next hop with family 2
+  // (fix: netmanager passes gateway.address as the next hop and the kernel
+  // rejects local/`::` gateways — 2026-12-04; `::/0` and `0.0.0.0/0` still
+  // share ONE gate). `isIPv4Accepted` is declared together with
+  // `isIPv6Accepted` (fix: ParseAddrRouteParams overwrites isAcceptIPv4_).
+  const v6Exclusion = { destination: '2001:db8::7', prefixLength: 128,
+    gateway: '10.99.0.1', hasGateway: true, isDefaultRoute: false,
+    isExcludedRoute: true };
+  const baseV6 = cfg.withEndpointExclusions(cfg.loadVpnTunnelConfig(), [v6Exclusion]);
+  const snapshotV6 = JSON.parse('{"available":true,"serial":8,' +
+    '"address":"10.99.0.1","address_prefix_len":32,' +
+    '"address_v6":"fd2a:85e7:f05b:9218::2","address_v6_prefix_len":64,' +
+    '"own_v6_cidr":"fd2a:85e7:f05b:9218::/64","v6_gen":5,' +
+    '"routes":[' +
+    '{"network":"172.16.0.0/12","is_default":false,"family":1},' +
+    '{"network":"fd2a:85e7:f05b:9218::/64","is_default":false,"family":2},' +
+    '{"network":"0.0.0.0/0","is_default":true,"family":1},' +
+    '{"network":"::/0","is_default":true,"family":2}],' +
+    '"dns":{"service_enable":true,"servers":[{"ip":"8.8.8.8","port":53}]},' +
+    '"default_route":{"allowed":true,"reason":"default-route-allowed:test"}}') as never;
+  const mergedV6 = cfg.applyNetworkConfig(baseV6, snapshotV6);
+  check('T1-V6 snapshot v6 tail fields reach the tunnel config verbatim',
+    mergedV6.tunnelAddressV6 === 'fd2a:85e7:f05b:9218::2' &&
+    mergedV6.tunnelPrefixLengthV6 === 64 &&
+    mergedV6.ownV6Cidr === 'fd2a:85e7:f05b:9218::/64' &&
+    mergedV6.v6Gen === 5, JSON.stringify(mergedV6));
+  const v6OverlayOf = (routes: Record<string, unknown>[], destination: string,
+    prefixLength: number): Record<string, unknown> | undefined =>
+    routes.find((r: Record<string, unknown>): boolean =>
+      r['destination'] === destination && r['prefixLength'] === prefixLength &&
+      r['isExcludedRoute'] !== true);
+  const platformRouteOf = (routes: Record<string, unknown>[], address: string,
+    prefixLength: number): Record<string, unknown> | undefined =>
+    routes.find((r: Record<string, unknown>): boolean => {
+      const dest = r['destination'] as Record<string, unknown>;
+      const addr = dest['address'] as Record<string, unknown>;
+      return addr['address'] === address && dest['prefixLength'] === prefixLength;
+    });
+  const mergedOverlayRoute = v6OverlayOf(mergedV6.routes as Record<string, unknown>[],
+    'fd2a:85e7:f05b:9218::', 64);
+  check('T1-V6 (rule-change: IPv6 overlay S3) v6 OVERLAY route maps gateway to the v6 tunnel address',
+    mergedOverlayRoute !== undefined && mergedOverlayRoute['family'] === 2 &&
+    mergedOverlayRoute['gateway'] === 'fd2a:85e7:f05b:9218::2',
+    JSON.stringify(mergedV6.routes));
+  const mergedExclRoute = (mergedV6.routes as Record<string, unknown>[]).find(
+    (r: Record<string, unknown>): boolean => r['destination'] === '2001:db8::7');
+  check('T1-V6 v6 EXCLUSION keeps its original gateway and does not gain a family',
+    mergedExclRoute !== undefined && mergedExclRoute['gateway'] === '10.99.0.1' &&
+    mergedExclRoute['family'] === undefined &&
+    mergedExclRoute['isExcludedRoute'] === true, JSON.stringify(mergedV6.routes));
+  const gateHeldV6 = cfg.gateDefaultRoutes(mergedV6, false);
+  const heldDest = (routes: Record<string, unknown>[], dest: string, prefix: number): boolean =>
+    routes.some((r: Record<string, unknown>): boolean =>
+      r['destination'] === dest && r['prefixLength'] === prefix);
+  check('T1-V6 (rule-change: IPv6 overlay S3) ::/0 and 0.0.0.0/0 are held TOGETHER',
+    !heldDest(gateHeldV6.routes as Record<string, unknown>[], '0.0.0.0', 0) &&
+    !heldDest(gateHeldV6.routes as Record<string, unknown>[], '::', 0) &&
+    (gateHeldV6.routes as Record<string, unknown>[]).every(
+      (r: Record<string, unknown>): boolean => r['isDefaultRoute'] !== true),
+    JSON.stringify(gateHeldV6.routes));
+  const gateAllowedV6 = cfg.gateDefaultRoutes(mergedV6, true);
+  check('T1-V6 (rule-change: IPv6 overlay S3) both defaults pass the SAME gate together',
+    heldDest(gateAllowedV6.routes as Record<string, unknown>[], '0.0.0.0', 0) &&
+    heldDest(gateAllowedV6.routes as Record<string, unknown>[], '::', 0),
+    JSON.stringify(gateAllowedV6.routes));
+  const platformV6 = cfg.buildPlatformVpnConfig(mergedV6);
+  check('T1-V6 (fix: netmanager passes gateway as next-hop; kernel rejects local/:: gateway ' +
+    '2026-12-04) dual-stack platform: 2 addresses, family 2, BOTH accept flags',
+    platformV6.addresses.length === 2 &&
+    (platformV6.addresses[1] as Record<string, unknown>)['prefixLength'] === 64 &&
+    (((platformV6.addresses[1] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['address']) === 'fd2a:85e7:f05b:9218::2' &&
+    (((platformV6.addresses[1] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family']) === 2 &&
+    platformV6.isIPv6Accepted === true && platformV6.isIPv4Accepted === true,
+    JSON.stringify(platformV6));
+  const platformV6Routes = platformV6.routes as Record<string, unknown>[];
+  const platformOverlay = platformRouteOf(platformV6Routes, 'fd2a:85e7:f05b:9218::', 64);
+  check('T1-V6 (fix: netmanager passes gateway as next-hop; kernel rejects local/:: gateway ' +
+    '2026-12-04) platform v6 overlay route: dest family 2, next hop is the in-/64 non-local ::1',
+    platformOverlay !== undefined &&
+    ((platformOverlay['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family'] === 2 &&
+    platformOverlay['hasGateway'] === true &&
+    ((platformOverlay['gateway'] as Record<string, unknown>)['address']) ===
+    'fd2a:85e7:f05b:9218::1' &&
+    ((platformOverlay['gateway'] as Record<string, unknown>)['family']) === 2,
+    JSON.stringify(platformV6Routes));
+  const platformExcl = platformV6Routes.find((r: Record<string, unknown>): boolean =>
+    ((r['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['address'] === '2001:db8::7');
+  check('T1-V6 (rule-change: IPv6 overlay S3) platform v6 EXCLUSION: dest family 2, gateway unchanged family 1',
+    platformExcl !== undefined && platformExcl['isExcludedRoute'] === true &&
+    platformExcl['hasGateway'] === true &&
+    ((platformExcl['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family'] === 2 &&
+    ((platformExcl['gateway'] as Record<string, unknown>)['address']) === '10.99.0.1' &&
+    ((platformExcl['gateway'] as Record<string, unknown>)['family']) === 1,
+    JSON.stringify(platformExcl));
+  const platformV4 = platformRouteOf(platformV6Routes, '172.16.0.0', 12);
+  check('T1-V6 the v4 platform route is UNCHANGED',
+    platformV4 !== undefined && platformV4['hasGateway'] === true &&
+    ((platformV4['gateway'] as Record<string, unknown>)['address']) === '10.99.0.1' &&
+    ((platformV4['gateway'] as Record<string, unknown>)['family']) === 1 &&
+    ((platformV4['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family'] === 1,
+    JSON.stringify(platformV4));
+  check('T1-V6 (rule-change: IPv6 overlay S3) platform 0.0.0.0/0 stays family 1, ::/0 is family 2',
+    platformV6Routes.some((r: Record<string, unknown>): boolean =>
+      ((r['destination'] as Record<string, unknown>)['address'] as
+        Record<string, unknown>)['address'] === '0.0.0.0' &&
+      ((r['destination'] as Record<string, unknown>)['address'] as
+        Record<string, unknown>)['family'] === 1 && r['isDefaultRoute'] === true) &&
+    platformV6Routes.some((r: Record<string, unknown>): boolean =>
+      ((r['destination'] as Record<string, unknown>)['address'] as
+        Record<string, unknown>)['address'] === '::' &&
+      ((r['destination'] as Record<string, unknown>)['address'] as
+        Record<string, unknown>)['family'] === 2 && r['isDefaultRoute'] === true),
+    JSON.stringify(platformV6Routes));
+  // The v6 tunnel-subnet route is derived from `own_v6_cidr` when the map does
+  // not already carry it: one family-2 entry, gateway = the v6 tunnel address.
+  const mapNoV6Route = cfg.applyNetworkConfig(baseV6,
+    JSON.parse('{"available":true,"serial":9,"address":"10.99.0.1",' +
+      '"address_prefix_len":32,"address_v6":"fd2a:85e7:f05b:9218::2",' +
+      '"address_v6_prefix_len":64,' +
+      '"own_v6_cidr":"fd2a:85e7:f05b:9218::/64","v6_gen":5,' +
+      '"routes":[{"network":"172.16.0.0/12","is_default":false,"family":1}]}') as never);
+  const graftV6 = cfg.withTunnelSubnetRoute(mapNoV6Route);
+  check('T1-V6 (rule-change: IPv6 overlay S3) own_v6_cidr yields the v6 tunnel-subnet route',
+    graftV6.added === true && graftV6.network === 'fd2a:85e7:f05b:9218::' &&
+    graftV6.reason === 'none' &&
+    v6OverlayOf(graftV6.config.routes as Record<string, unknown>[],
+      'fd2a:85e7:f05b:9218::', 64) !== undefined,
+    JSON.stringify(graftV6));
+  const graftV6Platform = cfg.buildPlatformVpnConfig(graftV6.config);
+  const graftRoute = platformRouteOf(graftV6Platform.routes as Record<string, unknown>[],
+    'fd2a:85e7:f05b:9218::', 64);
+  check('T1-V6 (fix: netmanager passes gateway as next-hop; kernel rejects local/:: gateway ' +
+    '2026-12-04) the grafted v6 route next hop is the in-/64 non-local ::1',
+    graftRoute !== undefined &&
+    ((graftRoute['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family'] === 2 &&
+    graftRoute['hasGateway'] === true &&
+    ((graftRoute['gateway'] as Record<string, unknown>)['address']) ===
+    'fd2a:85e7:f05b:9218::1' &&
+    ((graftRoute['gateway'] as Record<string, unknown>)['family']) === 2,
+    JSON.stringify(graftRoute));
 
   // ---- T-MTU: upstream MTU alignment (2026-10-12) -------------------------
   // The template default is the OFFICIAL client's `iface.DefaultMTU = 1280`

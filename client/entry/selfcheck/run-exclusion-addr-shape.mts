@@ -323,7 +323,13 @@ try {
       const addr = dest['address'] as Record<string, unknown>;
       return addr['address'] === '203.0.113.7' && dest['prefixLength'] === 32;
     });
-  check('A1 platform VpnConfig: mgmt entry family=1 /32, NO family=2 route anywhere',
+  // rule-change: IPv6 overlay S3 — the old "no family=2 route ANYWHERE" claim
+  // no longer holds: a v6 endpoint exclusion legitimately carries family 2 and
+  // the overlay adds family-2 routes. This fixture is the IPv4 one (no v6
+  // input at all), so what it pins is the narrower, still-true invariant: no
+  // family-2 NON-EXCLUDED route appears without v6 input.
+  check('A1 platform VpnConfig: mgmt entry family=1 /32, NO family=2 NON-EXCLUDED route ' +
+    '(rule-change: IPv6 overlay S3)',
     mgmtPlatformRoute !== undefined &&
     (mgmtPlatformRoute['destination'] as Record<string, unknown>)['address'] !== undefined &&
     ((mgmtPlatformRoute['destination'] as Record<string, unknown>)['address'] as
@@ -332,6 +338,9 @@ try {
     mergedPlatform.routes.every((r: Record<string, unknown>): boolean => {
       const addr = (r['destination'] as Record<string, unknown>)['address'] as
         Record<string, unknown>;
+      if (r['isExcludedRoute'] === true) {
+        return true;
+      }
       return addr['family'] === 1 && String(addr['address']).indexOf(':') < 0;
     }), JSON.stringify(mergedPlatform.routes));
 

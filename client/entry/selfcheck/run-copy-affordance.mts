@@ -378,8 +378,11 @@ try {
     /Text\(this\.value \? this\.value : '—'\)[\s\S]*?\.constraintSize\(\{ maxWidth: this\.valueMaxWidth \}\)/
       .test(railValue) &&
     !/\.layoutWeight\(/.test(railValue) &&
-    // the cap the page hands the row is the module's own budget for THIS branch
-    (PAGE.match(/valueMaxWidth: railInfoValueTextWidthFor\(this\.widthVp\)/g) ?? []).length === 3 &&
+    // the cap the page hands the row is the module's own budget for THIS branch.
+    // rule-change: IPv6 overlay S3 — 3 → 4: the display-only 「NetBird IPv6」
+    // rail row reuses the SAME budget (it carries no copy mark, so the copy
+    // slot arithmetic below is untouched).
+    (PAGE.match(/valueMaxWidth: railInfoValueTextWidthFor\(this\.widthVp\)/g) ?? []).length === 4 &&
     m.railInfoValueTextWidthFor(1440) >= m.RAIL_INFO_MIN_VALUE_VP &&
     m.railInfoValueTextWidthFor(1440) === m.railInfoValueTextWidthVp(1440) &&
     // the narrow branch's card is the PAGE, not the rail tier's 240–320 vp column

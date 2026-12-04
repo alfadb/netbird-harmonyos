@@ -1068,8 +1068,13 @@ try {
   const recreateCall = extSource.indexOf(
     'this.logExclusionGeneration(EXCLUSION_GENERATION_RECREATE, merged.routes, 0);');
   const recreateDump = extSource.indexOf('this.logRouteTable(merged, gen);', initialDump + 1);
+  // rule-change: IPv6 overlay S3 — the recreate leg's create() now runs inside
+  // the in-place v6-rejection fallback's try/catch (`let fd` + a second
+  // v4-only create on the loop's next iteration), so the assignment form is
+  // `fd = await ...` instead of `const fd: number = await ...`. The ORDER this
+  // check protects (marker -> rows -> create -> acceptance anchor) is unchanged.
   const recreateCreate = extSource.indexOf(
-    'const fd: number = await this.createConnectionBounded(conn, config);');
+    'fd = await this.createConnectionBounded(conn, config);');
   const recreateAnchorAt = extSource.indexOf(
     "'VPN_RECREATE_RESOLVED|requestId=%{public}s|gen=%{public}d|accepted=true'");
   check('G7 recreate leg: marker -> rows -> create() -> VPN_RECREATE_RESOLVED, in that order',
@@ -1093,9 +1098,13 @@ try {
     extSource.indexOf(
       "'N2H_COLLECTOR_ARMED|requestId=%{public}s|gen=%{public}d|openedMono=%{public}d|'") > 0,
     'arm wiring pin');
-  check('G7 the wgPeerEndpoints field is passed at BOTH legs (value 0 until I3b)',
+  check('G7 the wgPeerEndpoints field is passed at BOTH legs (value 0 until I3b) ' +
+    '(rule-change: IPv6 overlay S3)',
     extSource.indexOf('merged.routes, 0);') > 0 &&
-    extSource.split('merged.routes, 0);').length === 3, 'wg_peer field pin');
+    // 2 -> 3: the recreate leg's in-place v4-only re-submission announces its
+    // OWN generation (I3a: one marker per create), so the recreate kind appears
+    // twice there (pre-loop marker + the degraded re-submission's marker).
+    extSource.split('merged.routes, 0);').length === 4, 'wg_peer field pin');
 
   // ---------------- B (I5b §13.16): the two PATH beacons + 三态矩阵 ---------
   // The watcher's interval is CAPTURED, never scheduled: the B group replays
@@ -6255,6 +6264,394 @@ try {
   check('SM3 an unarmed process leaves the existing marker byte-identical (no clobber)',
     markerText.length > 0 && markerAfterUnarmed === markerText,
     JSON.stringify({ before: markerText, after: markerAfterUnarmed }));
+
+  // ================= V6 (rule-change: IPv6 overlay S3) ====================
+  // The S3-b platform half driven through the REAL extension class:
+  //   V6-P  the `v6_overlay_probe` switch (default off; on => probe address +
+  //         ONE explicit test route, NO ::/0, exactly one V6_PROBE config line
+  //         and the endpoint-exclusion hint);
+  //   V6-F  the H4 degradation: a v6 create() rejection reports the receipt
+  //         (gen, ok=false), logs VPN_CREATE_V6_REJECTED_FALLBACK and rebuilds
+  //         the WHOLE config v4-only through the EXISTING recreate path — the
+  //         rebuilt platform document must be BYTE-IDENTICAL to the off-state
+  //         baseline of the same session shape; a v4 rebuild that also fails
+  //         logs VPN_CREATE_V4_FALLBACK_FAILED and takes the existing
+  //         fail-closed teardown.
+  // S4-d readiness gate (2026-12-04 round 2): the REAL VPE now waits (≤3 s)
+  // for the core's WG DEVICE to be adopted before its one native probe — a
+  // probe issued at `create` resolve time lands on `no-v6-dataplane`. This
+  // suite drives no platform device, so the fixture stages an adopted `wg`
+  // section for the V6 groups only; the hook merges it into every
+  // `connector_status()` answer. The self-check status is scripted below.
+  G['__NB_STATUS_WG'] = {
+    fed_socket: true, fed_tun: true, device_up: true, ready: true,
+    peers_with_session: 10, handshakes: 12, tx_packets: 3, tx_bytes: 900,
+    rx_packets: 4, rx_bytes_to_tun: 1200, dropped_no_route: 0,
+    decrypt_errors: 0, unknown_peer_drops: 0, carrier_tx_packets: 0,
+    carrier_tx_bytes: 0, carrier_rejects: 0, carrier_takeovers: 0,
+    direct_restores: 0, wg_peers: []
+  } as Record<string, unknown>;
+  const V6_NETCFG = JSON.stringify({
+    available: true,
+    serial: 31,
+    address: '100.108.144.165',
+    address_prefix_len: 16,
+    address_v6: 'fd2a:85e7:f05b:9218::2',
+    address_v6_prefix_len: 64,
+    own_v6_cidr: 'fd2a:85e7:f05b:9218::/64',
+    v6_gen: 5,
+    routes: [
+      { network: '10.10.10.0/24', is_default: false, family: 1 },
+      { network: 'fd2a:85e7:f05b:9218::/64', is_default: false, family: 2 }
+    ],
+    dns: { service_enable: true, servers: [{ ip: '9.9.9.9', port: 53 }] },
+    default_route: { allowed: false, reason: 'data-plane-not-ready' },
+    signal: 'https://mgmt.test:443',
+    stuns: []
+  });
+  // The off-state twin of the SAME session: identical v4 facts, no v6 input.
+  const V4_NETCFG = JSON.stringify({
+    available: true,
+    serial: 31,
+    address: '100.108.144.165',
+    address_prefix_len: 16,
+    routes: [{ network: '10.10.10.0/24', is_default: false }],
+    dns: { service_enable: true, servers: [{ ip: '9.9.9.9', port: 53 }] },
+    default_route: { allowed: false, reason: 'data-plane-not-ready' },
+    signal: 'https://mgmt.test:443',
+    stuns: []
+  });
+  const platformAddr = (route: Record<string, unknown>): string =>
+    String((((route['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['address']));
+  const platformFamily = (route: Record<string, unknown>): number =>
+    Number((((route['destination'] as Record<string, unknown>)['address'] as
+      Record<string, unknown>)['family']));
+  // The native receipt seam, mocked exactly like the other core seams: the
+  // real NetBirdConnector wrapper calls core.connectorPlatformV6Receipt(gen,
+  // ok) on THIS stub default object, so the driven flow records the arguments
+  // it really passed.
+  const coreNs = ((await import('libnetbird_core.so')) as Record<string, unknown>)['default'] as
+    Record<string, unknown>;
+  const previousReceipt = coreNs['connectorPlatformV6Receipt'];
+  const v6Receipts: Array<Record<string, unknown>> = [];
+  coreNs['connectorPlatformV6Receipt'] = (gen: number, ok: boolean): string => {
+    v6Receipts.push({ gen: gen, ok: ok });
+    return JSON.stringify({ accepted: true });
+  };
+  // S4 (rule-change: IPv6 overlay S4, 2026-12-04 device evidence): an ACCEPTED
+  // v6 generation now runs the address-evidence self-check
+  // (docs/ipv6-overlay-design.md §4 S4). The fixture's V6_NETCFG declares only
+  // the account's own /64, so the explicit-route set is empty and the verdict
+  // rests on the core's `addr_seen` alone — no NetManager read, no probe. This
+  // scripted status keeps the S3 assertions (exactly one (gen,true) receipt,
+  // exactly one `initial` ACK) intact; without it the honest "no evidence"
+  // default would (correctly, per §3.5 item 4) run the H4 fallback and change
+  // every downstream v6 group's expected call sequence.
+  coreNs['connectorV6NoRoute'] = (): string => JSON.stringify({
+    dst: null,
+    count: 0,
+    own_v6: 'fd2a:85e7:f05b:9218::2',
+    addr_seen: 'dad-ns',
+    targets: [],
+    probe_unavailable: null
+  });
+  // The ACK seam with the KIND recorded (the shared stub ignores the third
+  // argument): the real NetBirdConnector wrapper forwards the kind verbatim, so
+  // this is the exact string the core would receive.
+  const previousAck = coreNs['connector_route_set_applied'];
+  const ackKinds: string[] = [];
+  coreNs['connector_route_set_applied'] = (payload: string, isRecreate: boolean,
+    kind?: string): string => {
+    ackKinds.push(kind === undefined ? '(absent)' : kind);
+    G['__NB_ACK'] = { payload: payload, isRecreate: isRecreate };
+    return JSON.stringify({ ok: true, recreate: { count: 1 } });
+  };
+  // Lead-create rejection control: the first `v6RejectCount` create() calls
+  // reject; every later call is the FakeConnection default.
+  const originalCreate = FakeConnection.prototype['create'] as
+    (config: unknown) => Promise<number>;
+  let v6RejectCount = 0;
+  let v6CreateCalls = 0;
+  FakeConnection.prototype['create'] = function (config: unknown): Promise<number> {
+    v6CreateCalls++;
+    if (v6CreateCalls <= v6RejectCount) {
+      // A REJECTED submission is still a submission: record it exactly like
+      // the FakeConnection does before its own promise settles, so the test can
+      // assert WHAT the platform refused.
+      const recorded = (G['__NB_CREATED_CONFIGS'] ?? []) as unknown[];
+      recorded.push(config);
+      G['__NB_CREATED_CONFIGS'] = recorded;
+      const rejected = new Error('invalid ip address/ParseAddress failed') as
+        Error & { code?: number };
+      rejected.code = 401;
+      return Promise.reject(rejected);
+    }
+    return originalCreate.call(this, config);
+  } as (config: unknown) => Promise<number>;
+  try {
+    // ---- V6-S: the switch lands like every other diag switch ---------------
+    // Absent => off and silent; a present non-boolean => off plus exactly ONE
+    // N2H_DIAG_OPTION_IGNORED line naming the key and the fixed reason.
+    const quietAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    setSwitchTicket(JSON.stringify({}));
+    resetLog();
+    (quietAbility['readDiagSwitches'] as () => void)();
+    check('V6-S1 (rule-change: IPv6 overlay S3) absent v6_overlay_probe is off and silent',
+      quietAbility['v6OverlayProbe'] === false &&
+      linesWith('N2H_DIAG_OPTION_IGNORED|').length === 0,
+      JSON.stringify(linesWith('N2H_DIAG_OPTION_IGNORED|')));
+    const badProbeAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    setSwitchTicket(JSON.stringify({ v6_overlay_probe: 'yes' }));
+    resetLog();
+    (badProbeAbility['readDiagSwitches'] as () => void)();
+    check('V6-S2 (rule-change: IPv6 overlay S3) non-boolean v6_overlay_probe is off + one ignored line',
+      badProbeAbility['v6OverlayProbe'] === false &&
+      linesWith('N2H_DIAG_OPTION_IGNORED|').length === 1 &&
+      lastLine('N2H_DIAG_OPTION_IGNORED|') ===
+      'N2H_DIAG_OPTION_IGNORED|key=v6_overlay_probe|reason=not-boolean|' +
+      'diag=true|is_evidence=false',
+      lastLine('N2H_DIAG_OPTION_IGNORED|'));
+
+    // ---- V6-P: probe ON (ticket) over the v4-only snapshot ----------------
+    setSwitchTicket(JSON.stringify({ v6_overlay_probe: true }));
+    v6RejectCount = 0;
+    v6CreateCalls = 0;
+    resetLog();
+    const probeAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    const probeSubmissions = await driveInitialLeg(probeAbility, V4_NETCFG);
+    stopAbilityTimers(probeAbility);
+    const probeDoc = probeSubmissions[0];
+    const probeRoutes = (probeDoc['routes'] as Record<string, unknown>[]) ?? [];
+    check('V6-P1 (rule-change: IPv6 overlay S3) probe tick produces the v6 address + route, NO ::/0',
+      probeSubmissions.length === 1 &&
+      (probeDoc['addresses'] as unknown[]).length === 2 &&
+      probeDoc['isIPv6Accepted'] === true &&
+      probeRoutes.some((r: Record<string, unknown>): boolean =>
+        platformAddr(r) === 'fdff:ffff::' &&
+        ((r['destination'] as Record<string, unknown>)['prefixLength']) === 64 &&
+        platformFamily(r) === 2 && r['isExcludedRoute'] === undefined) &&
+      probeRoutes.every((r: Record<string, unknown>): boolean =>
+        platformFamily(r) !== 2 || platformAddr(r) !== '::'),
+      JSON.stringify(probeDoc));
+    check('V6-P2 (rule-change: IPv6 overlay S3) exactly the two documented V6_PROBE lines',
+      linesWith('V6_PROBE|config|').length === 1 &&
+      lastLine('V6_PROBE|config|') ===
+      'V6_PROBE|config|addr=fdff::1/64|route=fdff:ffff::/64|v6default=0' &&
+      linesWith('V6_PROBE|hint|endpoint-exclusions-on').length === 1,
+      JSON.stringify(linesWith('V6_PROBE|')));
+    check('V6-P3 (rule-change: IPv6 overlay S3) the probe config APPENDS the v6 log facts',
+      linesWith('VPN_CONFIG_APPLIED|').length === 1 &&
+      lastLine('VPN_CONFIG_APPLIED|').indexOf('|v6=1|v6addr=fdff::1/64|v6gen=-1|') > 0,
+      lastLine('VPN_CONFIG_APPLIED|'));
+    // Probe OFF (the structural default) is the pre-S3 line, byte shape and all.
+    setSwitchTicket(undefined);
+    resetLog();
+    const offAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    const offSubmissions = await driveInitialLeg(offAbility, V4_NETCFG);
+    stopAbilityTimers(offAbility);
+    check('V6-P4 (rule-change: IPv6 overlay S3) probe OFF: no V6_PROBE line, no v6 key, old log tail',
+      linesWith('V6_PROBE|').length === 0 &&
+      linesWith('VPN_V6_RECEIPT|').length === 0 &&
+      (offSubmissions[0]['addresses'] as unknown[]).length === 1 &&
+      !('isIPv6Accepted' in offSubmissions[0]) &&
+      linesWith('VPN_CONFIG_APPLIED|').length === 1 &&
+      lastLine('VPN_CONFIG_APPLIED|').indexOf('|v6=') < 0 &&
+      lastLine('VPN_CONFIG_APPLIED|').endsWith('|endpoint=192.0.2.10:51820'),
+      JSON.stringify({ logs: linesWith('VPN_CONFIG_APPLIED|'), doc: offSubmissions[0] }));
+
+    // ---- V6-A: the accepted dual-stack create confirms ok=true -----------
+    const baselineDoc = offSubmissions[0];
+    v6Receipts.length = 0;
+    ackKinds.length = 0;
+    v6RejectCount = 0;
+    v6CreateCalls = 0;
+    resetLog();
+    const acceptAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    const acceptSubmissions = await driveInitialLeg(acceptAbility, V6_NETCFG);
+    const acceptDeadline = Date.now() + 10000;
+    while (Date.now() < acceptDeadline &&
+      (v6Receipts.length === 0 || ackKinds.length === 0)) {
+      await sleepMs(25);
+    }
+    // 2026-12-04 device diagnosis: the "only the own /64" generation now also
+    // runs the NetManager read-back (record-only), so its two diagnostic lines
+    // are part of what the acceptance anchor produces — wait for them inside
+    // the same bounded box instead of racing the async read-back.
+    while (Date.now() < acceptDeadline &&
+      linesWith('V6_NETMGR_V6|').length === 0) {
+      await sleepMs(25);
+    }
+    stopAbilityTimers(acceptAbility);
+    check('V6-A1 (rule-change: IPv6 overlay S3) an accepted dual-stack create confirms (gen, ok=true)',
+      acceptSubmissions.length === 1 &&
+      (acceptSubmissions[0]['addresses'] as unknown[]).length === 2 &&
+      acceptSubmissions[0]['isIPv6Accepted'] === true &&
+      deepEq(v6Receipts, [{ gen: 5, ok: true }]) &&
+      deepEq(ackKinds, ['initial']) &&
+      linesWith('VPN_V6_RECEIPT|').length === 1 &&
+      fieldOf(lastLine('VPN_V6_RECEIPT|'), 'ok') === 'true',
+      JSON.stringify({ receipts: v6Receipts, acks: ackKinds,
+        line: lastLine('VPN_V6_RECEIPT|') }));
+    // S4 (rule-change: IPv6 overlay S4, 2026-12-04 device evidence/diagnosis):
+    // the acceptance anchor also starts the REAL self-check for THAT
+    // generation. This fixture's config declares only the own /64, so the
+    // explicit-route set is empty: the address evidence alone PASSES, and the
+    // NetManager read-back is RECORD-ONLY — it still runs (the fixture seeds no
+    // vpn-tun interface, so it says vpn=none) and never changes the pass.
+    check('V6-A1b (rule-change: IPv6 overlay S4) the REAL address-evidence self-check ran and PASSED for that generation',
+      linesWith('V6_ROUTE_SELFCHECK|').length === 1 &&
+      fieldOf(lastLine('V6_ROUTE_SELFCHECK|'), 'gen') === '5' &&
+      fieldOf(lastLine('V6_ROUTE_SELFCHECK|'), 'result') === 'pass' &&
+      fieldOf(lastLine('V6_ROUTE_SELFCHECK|'), 'routes') === '0' &&
+      fieldOf(lastLine('V6_ROUTE_SELFCHECK|'), 'addr_seen') === 'dad-ns',
+      lastLine('V6_ROUTE_SELFCHECK|'));
+    check('V6-A1c (rule-change: IPv6 overlay S4) the record-only read-back prints BOTH diagnostic lines',
+      linesWith('V6_NETMGR_PROPS|').length === 1 &&
+      lastLine('V6_NETMGR_PROPS|').indexOf('V6_NETMGR_PROPS|nets=') === 0 &&
+      linesWith('V6_NETMGR_V6|').length === 1 &&
+      lastLine('V6_NETMGR_V6|') ===
+      'V6_NETMGR_V6|vpn=none|own_addr=missing|v6routes=0|v4routes=0',
+      JSON.stringify({ props: linesWith('V6_NETMGR_PROPS|'),
+        v6: linesWith('V6_NETMGR_V6|') }));
+
+    // ---- V6-F: v6 create rejected -> receipt(false) + v4-only rebuild -----
+    v6Receipts.length = 0;
+    ackKinds.length = 0;
+    v6RejectCount = 1;
+    v6CreateCalls = 0;
+    resetLog();
+    const fallbackAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    await driveInitialLeg(fallbackAbility, V6_NETCFG);
+    // The fallback runs the REAL destroy -> settle -> create cycle (~1 s);
+    // wait for its completion by state, bounded.
+    const fallbackDeadline = Date.now() + 20000;
+    while (Date.now() < fallbackDeadline &&
+      (((G['__NB_CREATED_CONFIGS'] as unknown[] | undefined) ?? []).length < 2 ||
+        fallbackAbility['recreateInFlight'] === true)) {
+      await sleepMs(50);
+    }
+    stopAbilityTimers(fallbackAbility);
+    const fallbackDocs = (G['__NB_CREATED_CONFIGS'] as Record<string, unknown>[]) ?? [];
+    check('V6-F1 (rule-change: IPv6 overlay S3) the v6 rejection receipt carries (gen, ok=false)',
+      deepEq(v6Receipts, [{ gen: 5, ok: false }]), JSON.stringify(v6Receipts));
+    check('V6-F1b (rule-change: IPv6 overlay S3) the initial-leg fallback ACKs with v6-fallback',
+      deepEq(ackKinds, ['v6-fallback']), JSON.stringify(ackKinds));
+    check('V6-F2 (rule-change: IPv6 overlay S3) VPN_CREATE_V6_REJECTED_FALLBACK|reason=…|had_v6=1',
+      linesWith('VPN_CREATE_V6_REJECTED_FALLBACK|').length === 1 &&
+      fieldOf(lastLine('VPN_CREATE_V6_REJECTED_FALLBACK|'), 'had_v6') === '1' &&
+      fieldOf(lastLine('VPN_CREATE_V6_REJECTED_FALLBACK|'), 'reason').length > 0,
+      lastLine('VPN_CREATE_V6_REJECTED_FALLBACK|'));
+    check('V6-F3 (rule-change: IPv6 overlay S3) exactly two submissions: dual-stack then v4-only',
+      fallbackDocs.length === 2 &&
+      (fallbackDocs[0]['addresses'] as unknown[]).length === 2 &&
+      fallbackDocs[0]['isIPv6Accepted'] === true &&
+      (fallbackDocs[1]['addresses'] as unknown[]).length === 1 &&
+      !('isIPv6Accepted' in fallbackDocs[1]),
+      JSON.stringify(fallbackDocs));
+    check('V6-F4 (rule-change: IPv6 overlay S3) the v4-only rebuild is byte-identical to the off-state baseline',
+      fallbackDocs.length === 2 && deepEq(fallbackDocs[1], baselineDoc),
+      JSON.stringify({ rebuilt: fallbackDocs[1], baseline: baselineDoc }));
+    check('V6-F5 (rule-change: IPv6 overlay S3) the rejected dual-stack doc WAS the v6 shape',
+      fallbackDocs.length === 2 &&
+      ((fallbackDocs[0]['addresses'] as Record<string, unknown>[])[1]['address'] as
+        Record<string, unknown>)['address'] === 'fd2a:85e7:f05b:9218::2' &&
+      (fallbackDocs[0]['routes'] as Record<string, unknown>[]).some(
+        (r: Record<string, unknown>): boolean => platformAddr(r) === 'fd2a:85e7:f05b:9218::'),
+      JSON.stringify(fallbackDocs[0]));
+
+    // ---- V6-FAIL: the v4 rebuild ALSO fails -------------------------------
+    v6Receipts.length = 0;
+    v6RejectCount = 2; // initial v6 create AND the fallback v4 create
+    v6CreateCalls = 0;
+    resetLog();
+    const v4FailAbility = freshAbility(mod, FIXTURE_FILESDIR);
+    await driveInitialLeg(v4FailAbility, V6_NETCFG);
+    const v4FailDeadline = Date.now() + 20000;
+    while (Date.now() < v4FailDeadline &&
+      linesWith('VPN_CREATE_V4_FALLBACK_FAILED|').length === 0) {
+      await sleepMs(50);
+    }
+    stopAbilityTimers(v4FailAbility);
+    const v4FailDocs = (G['__NB_CREATED_CONFIGS'] as Record<string, unknown>[]) ?? [];
+    check('V6-FAIL1 (rule-change: IPv6 overlay S3) the v4 rebuild failure is named and teardown runs',
+      linesWith('VPN_CREATE_V4_FALLBACK_FAILED|').length === 1 &&
+      fieldOf(lastLine('VPN_CREATE_V4_FALLBACK_FAILED|'), 'reason') === 'create' &&
+      linesWith('VPN_RECREATE_FAIL|').some((l: string): boolean =>
+        fieldOf(l, 'stage') === 'create'),
+      JSON.stringify(linesWith('VPN_CREATE_V4_FALLBACK_FAILED|')));
+    check('V6-FAIL2 (rule-change: IPv6 overlay S3) no third create and the receipt stays one (gen,false)',
+      v4FailDocs.length === 2 && deepEq(v6Receipts, [{ gen: 5, ok: false }]),
+      JSON.stringify({ docs: v4FailDocs.length, receipts: v6Receipts }));
+
+    // ---- V6-R: the RECREATE-LEG in-place fallback ------------------------
+    // A v6 create() rejected on a recreate leg must NOT stop at a bare
+    // teardown: the same leg strips the config (withoutV6Config) and re-runs
+    // the existing destroy -> settle -> create sequence v4-only, ACKing with
+    // the budget-exempt 'v6-fallback' kind. This group drives the REAL
+    // performControlledRecreate and reads the platform submissions + the ACK
+    // kind the native seam received.
+    {
+      const driveRecreateV6 = async (snapshot: string, rejects: number):
+        Promise<Record<string, unknown>[]> => {
+        const ability = freshAbility(mod, FIXTURE_FILESDIR);
+        G['__NB_ACK'] = undefined;
+        v6Receipts.length = 0;
+        ackKinds.length = 0;
+        v6RejectCount = rejects;
+        v6CreateCalls = 0;
+        resetLog();
+        await driveRecreate(ability, snapshot);
+        stopAbilityTimers(ability);
+        return (G['__NB_CREATED_CONFIGS'] as Record<string, unknown>[]) ?? [];
+      };
+      // The off-state baseline: the SAME recreate leg, v4 facts only.
+      const recreateBaselineDocs = await driveRecreateV6(V4_NETCFG, 0);
+      const recreateBaselineDoc = recreateBaselineDocs[0];
+      // The v6 rejection: the first create of this leg is refused, the v4-only
+      // re-submission (loop iteration 2) must succeed.
+      const recreateFallbackDocs = await driveRecreateV6(V6_NETCFG, 1);
+      check('V6-R1 (rule-change: IPv6 overlay S3) recreate leg: exactly [dual-stack, v4-only] submissions',
+        recreateFallbackDocs.length === 2 &&
+        (recreateFallbackDocs[0]['addresses'] as unknown[]).length === 2 &&
+        recreateFallbackDocs[0]['isIPv6Accepted'] === true &&
+        (recreateFallbackDocs[1]['addresses'] as unknown[]).length === 1 &&
+        !('isIPv6Accepted' in recreateFallbackDocs[1]),
+        JSON.stringify(recreateFallbackDocs));
+      check('V6-R2 (rule-change: IPv6 overlay S3) recreate leg: receipt is exactly one (gen, ok=false)',
+        deepEq(v6Receipts, [{ gen: 5, ok: false }]), JSON.stringify(v6Receipts));
+      check('V6-R3 (rule-change: IPv6 overlay S3) recreate leg: the fallback line names had_v6=1',
+        linesWith('VPN_CREATE_V6_REJECTED_FALLBACK|').length === 1 &&
+        fieldOf(lastLine('VPN_CREATE_V6_REJECTED_FALLBACK|'), 'had_v6') === '1',
+        lastLine('VPN_CREATE_V6_REJECTED_FALLBACK|'));
+      check('V6-R4 (rule-change: IPv6 overlay S3) recreate leg: ACK kind is the budget-exempt v6-fallback',
+        deepEq(ackKinds, ['v6-fallback']), JSON.stringify(ackKinds));
+      check('V6-R5 (rule-change: IPv6 overlay S3) recreate leg: accepted anchor records had_v6=0',
+        linesWith('VPN_RECREATE_RESOLVED|').length === 1 &&
+        lastLine('VPN_RECREATE_RESOLVED|').endsWith('|accepted=true|had_v6=0'),
+        JSON.stringify(linesWith('VPN_RECREATE_RESOLVED|')));
+      check('V6-R6 (rule-change: IPv6 overlay S3) recreate leg: the v4-only rebuild is byte-identical ' +
+        'to the off-state baseline',
+        recreateFallbackDocs.length === 2 && deepEq(recreateFallbackDocs[1], recreateBaselineDoc),
+        JSON.stringify({ rebuilt: recreateFallbackDocs[1], baseline: recreateBaselineDoc }));
+      // Both creates refused: the v4 rebuild failed ⇒ named token + stop, and
+      // still NO third submission.
+      const recreateV4FailDocs = await driveRecreateV6(V6_NETCFG, 2);
+      check('V6-R7 (rule-change: IPv6 overlay S3) recreate leg: a failed v4 rebuild is named and stops',
+        recreateV4FailDocs.length === 2 &&
+        linesWith('VPN_CREATE_V4_FALLBACK_FAILED|').length === 1 &&
+        fieldOf(lastLine('VPN_CREATE_V4_FALLBACK_FAILED|'), 'reason') === 'recreate' &&
+        linesWith('VPN_RECREATE_FAIL|').length === 1 &&
+        ackKinds.length === 0,
+        JSON.stringify({ docs: recreateV4FailDocs.length,
+          v4fail: linesWith('VPN_CREATE_V4_FALLBACK_FAILED|') }));
+    }
+  } finally {
+    FakeConnection.prototype['create'] = originalCreate;
+    coreNs['connectorPlatformV6Receipt'] = previousReceipt;
+    coreNs['connector_route_set_applied'] = previousAck;
+    setSwitchTicket(undefined);
+  }
 
   rmSync(dir, { recursive: true, force: true });
 } catch (error) {

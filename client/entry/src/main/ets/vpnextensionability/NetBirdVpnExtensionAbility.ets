@@ -14,7 +14,15 @@ import core from 'libnetbird_core.so';
 import { VpnRouteConfig, VpnTunnelConfig, buildPlatformVpnConfig, gateDefaultRoutes,
   loadVpnTunnelConfig, applyNetworkConfig, withEndpointExclusions,
   CaptureRouteOutcome, TunnelSubnetRouteOutcome, withCaptureRoute,
+  // S3 (IPv6 overlay): the probe merge, the v4-only fallback source, the v6
+  // predicates the log/receipt decisions read, and the probe literals.
+  hasV6Config, v6OverlayRouteCount, withV6ProbeConfig, withoutV6NetworkConfig,
+  V6_PROBE_ADDRESS, V6_PROBE_PREFIX_LENGTH, V6_PROBE_ROUTE_DESTINATION,
+  V6_PROBE_ROUTE_PREFIX_LENGTH, withoutV6Config,
   withTunnelSubnetRoute, tunnelMtuSource } from './NetBirdVpnConfig';
+// S4: the declared v6 overlay route list the self-check's explicit-route
+// computation starts from (the own /64 is filtered out of it).
+import { v6OverlayRoutes } from './NetBirdVpnConfig';
 import { N2EvidenceDecision, N2EvidenceOptions, parseN2Evidence, withN2EvidenceRoutes,
   withoutN2ExcludedRoutes } from './NetBirdN2Evidence';
 import { N2ControlProtocol, sendAndWaitN2Control, sendN2Control } from './NetBirdN2Control';
@@ -55,6 +63,8 @@ import { ExcludedRouteEntry, EndpointResolution, ExclusionBuildResult, Exclusion
 // this file byte-identically never resolve the sibling module
 import type { LanExclusionProbe, LanExclusionResult } from './NetBirdEndpointExclusion';
 import type { AppliedDns } from './NetBirdConnector';
+// S3 (IPv6 overlay): the receipt answer shape (type-only, erased at runtime).
+import type { CoreV6Receipt } from './NetBirdConnector';
 import {
   ConnectorStatusResult, CoreNetworkConfig, CoreRouteEntry, ConnectorStartResult,
   ConnectorLogoutResult, DeviceConfigFile, ManagementEndpoint, NativeTcpSocketOpen, RelayAdvertisedView,
@@ -64,6 +74,15 @@ import {
   connectorNetworkConfig, connectorRouteSetApplied, connectorRouteSelectionSet,
   connectorRoutes, connectorSignalFeed,
   connectorStartWithSocket,
+  // S3 (IPv6 overlay): the platform's v6 accept/reject receipt for a v6
+  // generation. NAPI export implemented by the core half; a shell build whose
+  // .so predates it fails only on a v6 submission (never on the v4 path).
+  connectorPlatformV6Receipt,
+  // S4 (IPv6 overlay): the runtime half of the product switch, the extended
+  // status read-back (address evidence) and the NetManager read-back of the
+  // vpn-tun network's addresses/routes. The NAPI wrappers answer null on a
+  // missing export (a pre-S4 / pre-extension .so) and never touch the v4 path.
+  connectorSetDisableIpv6, connectorV6NoRoute, readVpnTunConnectionProps,
   connectorSocketFeed, connectorPhysicalNetworkChanged, connectorManagementAddressUpdate,
   // R3 (REPORT §6.4): the OS availability verdict and the explicit wake edge —
   // both are SEPARATE entries from the physical-network change seam above.
@@ -121,9 +140,33 @@ import type { SocketReprotectRequest } from './NetBirdConnector';
 // (the staged fixture's shim needs no const); the VALUE that reads it is the
 // real `socketSupplyPathState` wrapper above.
 import type { SocketPathState } from './NetBirdConnector';
+// S4: the v6 switch/status answer shapes (type-only, same erased-name rule),
+// plus the WG dataplane section the readiness gate reads.
+import type { V6DisableSetResult, V6NoRouteSnapshot, WgDataplaneStatus }
+  from './NetBirdConnector';
 
 import { CONNECT_ENTRY_REJECT_RUNNING, UiStatusDocument, buildUiStatusDocument,
   connectEntryDecision } from './NetBirdUiModel';
+// S4: the published IPv6 status shape (type-only — erased at runtime).
+import type { UiV6Status } from './NetBirdUiModel';
+// S4 (IPv6 overlay, D2): the persisted product switch + the UI -> VPE runtime
+// toggle doorbell. Both documents live in the shared filesDir; the page writes
+// them, this process (the ONLY holder of the live connector) reads them.
+import { IPV6_SWITCH_REQUEST_MAX_AGE_MS, loadIpv6OverlayEnabled,
+  readIpv6SwitchRequest } from './NetBirdIpv6Store';
+import type { Ipv6SwitchRequest } from './NetBirdIpv6Store';
+// S4 (2026-12-04 device evidence): the v6 self-check — PURE logic, imported as
+// values (the bounded session, the log-line spellings, the NetManager read-back
+// line and the UI state vocabulary). The real status/NetManager seams are
+// injected below; the retired "send a probe and watch the TUN" path is gone.
+import { runV6SelfCheck, v6NetmgrPropsLine, v6NetmgrV6Line, v6SelfCheckFailLine,
+  v6SelfCheckPassLine, v6SelfCheckUnavailableLine,
+  V6_RESULT_FAIL, V6_RESULT_PASS, V6_RESULT_UNAVAILABLE, V6_VPN_INTERFACE,
+  V6_STATE_ACTIVE, V6_STATE_ADDRESS, V6_STATE_CHECKING, V6_STATE_FALLBACK,
+  V6_STATE_OFF, V6_STATE_PENDING, V6_STATE_RETIRING, V6_STATE_WAITING }
+  from './NetBirdV6SelfCheck';
+import type { V6AddrReading, V6NetmgrReadback, V6RouteInput, V6SelfCheckOutcome, V6SelfCheckPlan }
+  from './NetBirdV6SelfCheck';
 // 0.0.34 peer-status lag fix (device report §5 F1/F4): the publish debounce
 // policy — pure, import-free, exercised byte-identically by
 // client/entry/selfcheck/run-status-freshness.mts.
@@ -421,6 +464,23 @@ const N2H_DIAG_IFACE_BYTES_BURST_KEY: string = 'diag_iface_bytes_burst';
 // nothing is read into the config (byte-identical VpnConfig, no line).
 const N2H_DIAG_CAPTURE_ROUTE_KEY: string = 'diag_capture_route';
 const N2H_ENDPOINT_EXCLUSIONS_KEY: string = 'endpoint_exclusions_enabled';
+// S3 (IPv6 overlay, default OFF): `v6_overlay_probe`. The SAME arm-ticket
+// mechanism as every switch above (readDiagSwitch: literal JSON boolean true
+// only, absent = off and silent, a wrong type = off plus ONE
+// N2H_DIAG_OPTION_IGNORED line). It is the INDEPENDENT, NON-GATE on-device
+// diagnosis of docs/ipv6-overlay-design.md §3.7: when true, the v6 test
+// address + ONE explicit, independently recognisable v6 test route are merged
+// into the VpnConfig before buildPlatformVpnConfig() on BOTH create legs.
+// FIRST ROUND ADDS NO `::/0` (an un-carriable v6 default route would black-hole
+// device v6). Off (the default) leaves the submitted platform object
+// byte-identical: no second LinkAddress, no isIPv6Accepted, no probe route.
+const N2H_V6_OVERLAY_PROBE_KEY: string = 'v6_overlay_probe';
+// S3/H4: the ACK kind of a v4-only REBUILD forced by a v6 platform rejection.
+// The core half treats it like `user`: the applied set is recorded but the
+// automatic recreate budget / cooldown are NOT spent, so a mandatory
+// degradation can never be blocked by (or exhaust) the routine churn budget.
+// It is a distinct token on purpose — the core logs it separately.
+const V6_FALLBACK_ACK_KIND: string = 'v6-fallback';
 // S7 (2026-09-26, opt-in): the protect-probe fd hand-off's trigger. The ticket
 // key is the SAME `protect_probe` object core parses (`{target, count,
 // mode:"protect"|"none"}`); ONLY `mode:"protect"` adds any shell behaviour
@@ -474,6 +534,21 @@ const SOCKET_SUPPLY_SAFETY_NET_MS: number = 5000;
 // store one stat, never a re-read. The retained mailbox means the only cost of a
 // slower tick is ≤0.5 s before an apply starts, plus the page's own 2 s.
 const ROUTE_APPLY_MAILBOX_MS: number = 500;
+
+// §3.6.1 step ④: after the core withdrew the capability (and its new Sync
+// dropped `address_v6`/`v6_gen`), the shell rebuilds the platform generation
+// v4-only and waits (bounded) for the live snapshot to actually be v4-only
+// before treating the switch-off as converged. 5 s / 500 ms mirrors the
+// network-map wait box; a timeout is logged and the existing desired-vs-applied
+// divergence watcher finishes the job.
+const V6_SWITCH_CONVERGE_WAIT_MS: number = 5000;
+const V6_SWITCH_CONVERGE_POLL_MS: number = 500;
+// H4: the self-check fail branch runs the MANDATED v4-only fallback through the
+// existing controlled recreate. The recreate refuses until the initial
+// generation is settled; a fail that lands first retries inside this small box
+// instead of leaving a half-confirmed v6 generation behind.
+const V6_SELFCHECK_SETTLE_WAIT_MS: number = 500;
+const V6_SELFCHECK_SETTLE_RETRIES: number = 6;
 
 // Explicit user logout (stop-time Logout defect, 2026-10-01): the UI writes
 // ONE `netbird-logout` ticket into the shared filesDir AFTER the user
@@ -1297,6 +1372,58 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // the remainder (management/signal/relay/stun /32) frozen, as before.
   private frozenDnsEndpointExclusions: ExcludedRouteEntry[] = [];
   private endpointExclusionsEnabled: boolean = true;
+  // S3 (IPv6 overlay, default OFF): the `v6_overlay_probe` arm-ticket switch
+  // (readDiagSwitches). Diagnostic only, never a gate: it changes exactly the
+  // submitted v6 address/route of a probe session.
+  private v6OverlayProbe: boolean = false;
+  // The core generation of the v6 config THIS leg submits (`v6_gen`), used to
+  // correlate the platform accept/reject receipt. -1 = the submitted config
+  // carried no v6 generation (v4-only leg, or the probe which has none).
+  private pendingV6Gen: number = -1;
+  // ---- S4 (IPv6 overlay, D2): product switch + v6 self-check --------------
+  // The persisted product switch last read by THIS process. The start leg reads
+  // it before the connector is started (it becomes `disable_ipv6 = !enabled` in
+  // the start JSON); the runtime toggle mailbox updates it after a live change.
+  private ipv6OverlayEnabled: boolean = false;
+  // The self-check input of the v6 generation THIS leg submits: the submitted
+  // v6 overlay routes + the own cidr (the connected route to exclude). null =
+  // the leg carried no v6 config: the self-check is never planned, never
+  // polled, never read back (off state is inert).
+  private pendingV6Plan: V6SelfCheckPlan | null = null;
+  // Capture self-check state of the CURRENT v6 generation (the published v6
+  // status reads it). `v6SelfCheckOutcome`: 'none' | 'running' | 'pass' |
+  // 'fail' | 'unavailable'.
+  private v6SelfCheckGen: number = -1;
+  private v6SelfCheckOutcome: string = 'none';
+  private v6SelfCheckReason: string = '';
+  private v6SelfCheckRoutes: number = 0;
+  private v6SelfCheckCaptured: number = 0;
+  private v6SelfCheckInFlight: boolean = false;
+  // A rebuild can complete while the previous generation's session is still
+  // inside its own ≤2 s-per-route box. The newest generation is remembered here
+  // and checked as soon as the current session ends, so "again after every v6
+  // generation rebuild" is a guarantee, not a race.
+  private v6SelfCheckQueuedGen: number = -1;
+  // The runtime-toggle mailbox: the last request id this process consumed
+  // (the retained document is read again on every tick), plus the serialization
+  // latch so a tick can never overlap an in-flight switch.
+  private lastV6SwitchId: string = '';
+  private v6SwitchBusy: boolean = false;
+  // TRUE after connectorSetDisableIpv6(false) on a LIVE connection: the core
+  // contract says a running connection never begins dual stack, so the switch
+  // is saved but only a reconnect can apply it. The published state carries
+  // 已启用（重连后生效）while this holds and no v6 generation exists.
+  private v6SwitchReconnectNeeded: boolean = false;
+  // H4 (no partial fallback, no automatic retry): set while the v4-only
+  // rebuild triggered by a v6 platform rejection is running. It relaxes ONLY
+  // the recreate precondition that requires a settled first generation (a
+  // rejected first create has none) and makes that rebuild submit the v4-only
+  // view of the live snapshot.
+  private v6FallbackPending: boolean = false;
+  // H4: after the platform rejected v6 once, this connection does NOT retry
+  // dual stack automatically — later recreate legs keep stripping v6 until a
+  // new start flow re-reads the ticket (readDiagSwitches).
+  private v6FallbackLatched: boolean = false;
   // N2-H I5 (§5.3-2): the SHELL exclusion set retention for the device-side
   // evidence collector — the same derivation's endpoints (kind/host/port) and
   // per-endpoint resolutions, kept on this instance so `n2h_collector_arm` can
@@ -2960,6 +3087,29 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       return;
     }
 
+    // S4 (IPv6 overlay, D2): the PRODUCT switch, read ONCE per start flow, for
+    // the SAME reason as the route selection above — the start document is
+    // native generation state fixed at start; a live change rides the toggle
+    // mailbox (connectorSetDisableIpv6) and, when the platform must rebuild,
+    // the existing controlled recreate. A missing/corrupt document is OFF
+    // (the shipped default); the load never throws.
+    this.ipv6OverlayEnabled = await loadIpv6OverlayEnabled(filesDir);
+    this.pendingV6Plan = null;
+    this.v6SelfCheckGen = -1;
+    this.v6SelfCheckOutcome = 'none';
+    this.v6SelfCheckReason = '';
+    this.v6SelfCheckRoutes = 0;
+    this.v6SelfCheckCaptured = 0;
+    this.v6SelfCheckQueuedGen = -1;
+    this.v6SwitchReconnectNeeded = false;
+    // Off state adds NO line: the switch is OFF for every pre-S4 session and
+    // the off-state log must stay as quiet as it was (S4 §B.6).
+    if (this.ipv6OverlayEnabled) {
+      hilog.info(DOMAIN, TAG,
+        'VPN_V6_SWITCH|requestId=%{public}s|phase=start|enabled=true',
+        this.requestId);
+    }
+
     // Packaged public CA roots: the core reads NO system trust store — for
     // https:// it REQUIRES caller-injected ca_pem (grpc.rs:63-66;
     // connector.rs:683 missing-ca-for-https = config error). An https
@@ -3111,6 +3261,14 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // and the account-mode credential is literally `{}` — so re-reading the
     // files there could only make the restarted connector diverge from the
     // session it belongs to.
+    // S4 (D2): `disable_ipv6 = !switch` rides the start document through the
+    // SAME runtime-injection channel as the identity / cert store path above.
+    // Written ONLY when IPv6 is requested (`false`); OFF is the core's own
+    // default, so the shipped OFF state keeps the start JSON byte-identical.
+    // The value is the SAME one read at the top of this leg (never re-read).
+    if (this.ipv6OverlayEnabled) {
+      device.disable_ipv6 = false;
+    }
     const configJson: string = buildConnectorConfigJson(device, forceDefaultRoute, routeSelection);
     const setupKeyJson: string = JSON.stringify(creds);
     this.connectorStartConfigJson = configJson;
@@ -3340,6 +3498,12 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     if (this.diagCaptureRoute) {
       merged = this.injectCaptureRoute(merged, 'initial');
     }
+    // S3 (IPv6 overlay probe, default OFF): merge the probe address + the ONE
+    // explicit test route BEFORE buildPlatformVpnConfig, so the generation
+    // marker / route rows / validation gate below describe the submitted list
+    // (same placement as the tunnel-subnet / capture entries). Only a v6
+    // rejection of this very config can trigger the v4-only fallback.
+    merged = this.applyV6ProbeConfig(merged, 'initial');
     if (this.n2Evidence !== undefined) {
       try {
         merged = withN2EvidenceRoutes(merged, this.n2Evidence.capture32);
@@ -3425,6 +3589,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       net !== null && net.routes !== undefined && net.routes !== null
         ? net.routes.map((r: CoreRouteEntry): string => r.network)
         : null;
+    // S3: the generation the platform receipt must name. Only a real v6 gen
+    // counts (a probe submission has no generation and gets no receipt).
+    this.pendingV6Gen = hasV6Config(merged) ? this.v6GenerationOf(merged) : -1;
+    // S4: the self-check input of THIS submission — the declared v6 overlay
+    // routes plus the own cidr. No v6 config => null: a v4-only generation is
+    // never self-checked (no status poll, no NetManager read).
+    this.pendingV6Plan = hasV6Config(merged) ? this.v6SelfCheckPlanOf(merged) : null;
     // 场景B roaming: the exclusion actually being submitted — the
     // live-config truth a later network switch compares against
     // (checkLanRoamRecreate). Recorded at the submit point (not at
@@ -3438,17 +3609,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     const rawCreate: Promise<number> = connection.create(config);
     this.createPromise = rawCreate.then((fd: number): Promise<CreateOutcome> => {
       return this.settleCreate(fd, gen);
-    }, (error: Error): CreateOutcome => {
+    }, (error: Error): Promise<CreateOutcome> => {
       this.createSettled = true;
-      hilog.error(DOMAIN, TAG,
-        'VPN_CREATE_REJECTED|requestId=%{public}s|phase=create|summary=%{public}s',
-        this.requestId, safeError(error));
-      this.diagLifecycleMarker('VPN_CREATE_REJECTED', 'phase=create');
-      return {
-        destroyRequired: false,
-        accepted: false,
-        reason: 'create-rejected'
-      };
+      return this.handleCreateRejected(error, merged);
     });
   }
 
@@ -4513,6 +4676,22 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     this.diagCaptureRoute = false;
     this.diagCaptureTarget = '';
     this.endpointExclusionsEnabled = true;
+    // S3 (IPv6 overlay): the probe is a ONE-SHOT diagnostic of this start flow.
+    // The fallback latch resets too: a new start flow is a new connection, and
+    // only an explicit re-arm may try dual stack again (H4).
+    this.v6OverlayProbe = false;
+    this.v6FallbackPending = false;
+    this.v6FallbackLatched = false;
+    this.pendingV6Gen = -1;
+    // S4: the v6 self-check belongs to one v6 generation of THIS flow.
+    this.pendingV6Plan = null;
+    this.v6SelfCheckGen = -1;
+    this.v6SelfCheckOutcome = 'none';
+    this.v6SelfCheckReason = '';
+    this.v6SelfCheckRoutes = 0;
+    this.v6SelfCheckCaptured = 0;
+    this.v6SelfCheckQueuedGen = -1;
+    this.v6SwitchReconnectNeeded = false;
     let text: string = '';
     try {
       text = fs.readTextSync(this.n2hArmFilePath()).trim();
@@ -4551,6 +4730,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       }
     }
     this.diagCaptureTarget = this.readProtectProbeTarget(doc);
+    // S3 (IPv6 overlay probe): readDiagSwitch gives the documented semantics
+    // for free — absent = off/silent, a non-boolean = off + ONE
+    // N2H_DIAG_OPTION_IGNORED|key=v6_overlay_probe|reason=not-boolean line.
+    this.v6OverlayProbe = this.readDiagSwitch(doc, N2H_V6_OVERLAY_PROBE_KEY);
     // Release ignores legacy N2 evidence tickets without changing stored files
     // or the independent diagnostic switches above.
     if (!BuildProfile.DEBUG) {
@@ -5510,6 +5693,44 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     return outcome.config;
   }
 
+  // S3 (IPv6 overlay probe, default OFF; docs/ipv6-overlay-design.md §3.7).
+  // The INDEPENDENT, NON-GATE on-device diagnosis: when the `v6_overlay_probe`
+  // ticket key is on, merge the fixed probe address and ONE explicit,
+  // independently recognisable v6 test route BEFORE buildPlatformVpnConfig
+  // (the platform VpnConfig is frozen at create, so the probe must ride the
+  // FIRST submission, on BOTH legs). The pure merge lives in
+  // withV6ProbeConfig; this method only decides whether to apply it and emits
+  // the two documented diagnostic lines. First round adds NO `::/0`.
+  // The N2 evidence arm and the probe are mutually exclusive (R7: a probe
+  // round must never share the frozen N2 evidence window) — an armed evidence
+  // ticket wins and the probe is skipped with a hint line.
+  private applyV6ProbeConfig(config: VpnTunnelConfig, leg: string): VpnTunnelConfig {
+    if (!this.v6OverlayProbe) {
+      return config;
+    }
+    if (this.n2Evidence !== undefined) {
+      if (leg === 'initial') {
+        hilog.warn(DOMAIN, TAG, '%{public}s', 'V6_PROBE|hint|n2-evidence-on');
+      }
+      return config;
+    }
+    const probed: VpnTunnelConfig = withV6ProbeConfig(config);
+    // R5 (probe first round): endpoint exclusions ON is the known confounder
+    // for the v6 exclusion-vs-overlay priority question — state it, never
+    // silently change the switch.
+    if (this.endpointExclusionsEnabled && leg === 'initial') {
+      hilog.warn(DOMAIN, TAG, '%{public}s', 'V6_PROBE|hint|endpoint-exclusions-on');
+    }
+    // Exactly ONE config line per probe session (the initial leg); the
+    // recreate leg merges the same probe silently.
+    if (leg === 'initial') {
+      hilog.info(DOMAIN, TAG, '%{public}s',
+        `V6_PROBE|config|addr=${V6_PROBE_ADDRESS}/${V6_PROBE_PREFIX_LENGTH}|` +
+        `route=${V6_PROBE_ROUTE_DESTINATION}/${V6_PROBE_ROUTE_PREFIX_LENGTH}|v6default=0`);
+    }
+    return probed;
+  }
+
   // S2 (diag, default off): the ONE place the blocked-application list is
   // decided — this app's own bundle name, exactly one entry, ONLY when the
   // switch is on; otherwise undefined, which keeps VpnConfig.blockedApplications
@@ -6419,6 +6640,12 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // as before. 'user' is the explicit live route apply of this increment: it
   // records the applied set and clears the pending request WITHOUT touching the
   // automatic budget/cooldown. It is the ONE difference between the two paths:
+  // 'v6-fallback' (S3/H4) is the mandatory v4-only degradation after a v6
+  // platform rejection: the core treats it like 'user' (no budget, no cooldown)
+  // and logs it separately, so a forced fallback can never be blocked by the
+  // routine recreate budget. A leg may ALSO switch to it in place: when a v6
+  // create() is rejected, the same leg strips v6 (withoutV6Config) and re-runs
+  // the destroy -> settle -> create sequence with that kind.
   // the guards, the snapshot, the destroy → settle → create → verify sequence,
   // the TUN feed, the ACK and the fail-closed teardown are identical, and
   // `recreateInFlight` serializes the user path with the automatic and LAN legs
@@ -6447,7 +6674,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       this.lastRecreateOutcome = 'skip:teardown-latched';
       return this.lastRecreateOutcome; // teardown already latched — nothing to rebuild
     }
-    if (this.connection === undefined || !this.createSettled || this.tunFd < 0) {
+    // S3/H4: the v4-only fallback after a REJECTED first v6 create has no
+    // settled generation (tunFd = -1) by definition; that ONE caller may still
+    // run this path (the rejected connection is destroyed first below, so no
+    // VPN is ever stacked — a destroy that cannot be confirmed still aborts
+    // before any create, the existing discipline).
+    if (this.connection === undefined || !this.createSettled ||
+      (this.tunFd < 0 && !this.v6FallbackPending)) {
       this.lastRecreateOutcome = 'skip:initial-generation-not-settled';
       hilog.warn(DOMAIN, TAG,
         'VPN_RECREATE_SKIP|requestId=%{public}s|reason=initial-generation-not-settled',
@@ -6460,6 +6693,12 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     const milestoneFields: DiagFields = { 'reason': reason };
     this.diagMilestone('vpn_recreate_begin', milestoneFields);
     let stage: string = 'snapshot';
+    // S3/H4: did THIS recreate leg already degrade from v6 to v4-only? Declared
+    // OUTSIDE the try so the shared catch can see it (a `let` declared inside
+    // the try block is not in the catch clause's scope). Once set, the leg
+    // never resubmits a v6 shape and its next create re-runs on the stripped
+    // config.
+    let v6FallbackInLeg: boolean = false;
     try {
       if (this.n2Evidence !== undefined) {
         const recreateLine: string = `N2_EVIDENCE_RECREATE_DETECTED|requestId=${this.requestId}|` +
@@ -6468,8 +6707,26 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         this.n2RingAppend(recreateLine);
       }
       // 1. the DESIRED config, fresh from the core (live gate state)
-      const net: CoreNetworkConfig = connectorNetworkConfig();
+      let net: CoreNetworkConfig = connectorNetworkConfig();
       if (!net.available || net.routes === undefined || net.routes === null) {
+        throw new Error('recreate-no-usable-snapshot');
+      }
+      // S3/H4: the fallback after a rejected v6 first create — and every later
+      // leg of that same connection — rebuilds from the v4-ONLY view of the
+      // live snapshot: all four v6 tail fields and every v6 desired route are
+      // dropped BEFORE the shared merge (the very same `applyNetworkConfig(
+      // base, net)` call every recreate leg uses — no third call form), so the
+      // v4 platform object is byte-identical to the off-state baseline.
+      if (this.v6FallbackPending || this.v6FallbackLatched) {
+        net = withoutV6NetworkConfig(net);
+      }
+      // Re-establish the narrowing the reassignment above invalidated: `net`
+      // is `let` + optional-field typed, so TS widens `net.routes` back to
+      // `CoreRouteEntry[] | undefined` after the assignment. A stripped
+      // snapshot always keeps its routes (withoutV6NetworkConfig copies the v4
+      // subset of a present list), but the compiler has to be told — the SAME
+      // precondition and the SAME failure token as above.
+      if (net.routes === undefined || net.routes === null) {
         throw new Error('recreate-no-usable-snapshot');
       }
       // 2026-10-09: an AVAILABLE snapshot with an EMPTY desired set is a legal
@@ -6504,7 +6761,8 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         lanRoutesRecreate.concat(frozenRoutesRecreate).concat(dnsRoutesRecreate));
       let merged: VpnTunnelConfig = applyNetworkConfig(base, net);
       this.logLocalDnsSummary(net, 'recreate');
-      const gateAllowed: boolean = net.default_route !== undefined && net.default_route !== null
+      const gateAllowed: boolean = net.default_route !== undefined &&
+        net.default_route !== null
         ? net.default_route.allowed
         : false;
       merged = gateDefaultRoutes(merged, this.n2Evidence !== undefined ? false : gateAllowed);
@@ -6520,6 +6778,11 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       if (this.diagCaptureRoute) {
         merged = this.injectCaptureRoute(merged, 'recreate');
       }
+      // S3 (IPv6 overlay probe, default OFF): the platform VpnConfig is fully
+      // REPLACED on this leg, so the probe config must be re-merged here too
+      // (same placement as the initial leg; the probe log lines stay one-per-
+      // session, emitted by the initial leg).
+      merged = this.applyV6ProbeConfig(merged, 'recreate');
       if (this.n2Evidence !== undefined) {
         merged = withN2EvidenceRoutes(merged, this.n2Evidence.capture32);
         if (merged.routes.some((route: VpnRouteConfig): boolean => route.isDefaultRoute)) {
@@ -6540,7 +6803,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       // announces — `merged` is the config the create below submits verbatim
       // (the destroy leg in between does not touch it). wgPeerEndpoints=0 for
       // the same reason as the initial leg.
-      const gen: number =
+      let gen: number =
         this.logExclusionGeneration(EXCLUSION_GENERATION_RECREATE, merged.routes, 0);
       this.logRouteTable(merged, gen);
       const routeCheck: RouteCheckResult = validateRouteEntries(merged.routes, merged.interfaceName);
@@ -6552,8 +6815,8 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       // the ACK set is the core-visible managed subset — exactly the
       // networks the core renders as its desired set (NOT the shell-local
       // base exclusions, which the core does not track)
-      const routeNetworks: string[] = net.routes.map((r: CoreRouteEntry): string => r.network);
-      const defaultRoutes: number = merged.routes.filter(
+      let routeNetworks: string[] = net.routes.map((r: CoreRouteEntry): string => r.network);
+      let defaultRoutes: number = merged.routes.filter(
         (r: VpnRouteConfig): boolean => r.isDefaultRoute).length;
       hilog.info(DOMAIN, TAG,
         'VPN_RECREATE_SNAPSHOT|requestId=%{public}s|serial=%{public}s|routes=%{public}d|' +
@@ -6641,13 +6904,61 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         const config: vpnExtension.VpnConfig =
           buildPlatformVpnConfig(merged, this.diagBlockedApplicationList('recreate'),
             this.n2Evidence !== undefined ? [SELF_BUNDLE_NAME] : undefined);
+        // S3: the core generation THIS leg submits (a v4-only fallback leg has
+        // none, so it can never confirm a stale generation).
+        this.pendingV6Gen = hasV6Config(merged) ? this.v6GenerationOf(merged) : -1;
+        // S4: the rebuilt generation's own self-check input (never the previous
+        // leg's — the route set can change between legs).
+        this.pendingV6Plan = hasV6Config(merged) ? this.v6SelfCheckPlanOf(merged) : null;
         const createDns: AppliedDns = this.captureAppliedDns(config, net);
         // 场景B roaming: this leg's re-derived exclusion becomes the
         // live-config truth the moment this create() lands (a failed leg tears
         // the whole session down fail-closed, so the recording can never
         // describe a generation that is not live).
         this.appliedLanExclusion = lanExclusionSignature(lanRecreate.entry);
-        const fd: number = await this.createConnectionBounded(conn, config);
+        // S3/H4 (recreate leg): a v6 create() rejection degrades the WHOLE
+        // generation to v4-only IN THIS SAME LEG — no partial v6 residue, no
+        // "create succeeded so it must be fine". The rejection is reported to
+        // the core for that generation, the config is stripped with
+        // withoutV6Config (the tunnel-layer twin of withoutV6NetworkConfig),
+        // the v4-only submission is announced like any other create (I3a: one
+        // generation marker + its rows), and the loop's next iteration re-runs
+        // the EXISTING destroy -> settle -> create sequence on the stripped
+        // set. A destroy that cannot be confirmed still aborts BEFORE any
+        // create (the existing discipline below). The degraded leg ACKs with
+        // the budget-exempt 'v6-fallback' kind.
+        let fd: number = -1;
+        try {
+          fd = await this.createConnectionBounded(conn, config);
+        } catch (createError) {
+          // ArkTS (arkts-limited-throw): the catch binding is not an `Error`
+          // type, so it is normalized ONCE and only that typed value is
+          // rethrown/logged.
+          const createErrorTyped: Error = createError as Error;
+          if (!hasV6Config(merged) || v6FallbackInLeg) {
+            throw createErrorTyped;
+          }
+          this.reportV6Receipt(this.v6GenerationOf(merged), false);
+          this.pendingV6Gen = -1;
+          hilog.error(DOMAIN, TAG,
+            'VPN_CREATE_V6_REJECTED_FALLBACK|requestId=%{public}s|reason=%{public}s|had_v6=1',
+            this.requestId, safeError(createErrorTyped));
+          this.diagLifecycleMarker('VPN_CREATE_V6_REJECTED_FALLBACK', 'had_v6=1');
+          this.v6FallbackLatched = true;
+          v6FallbackInLeg = true;
+          ackKind = V6_FALLBACK_ACK_KIND;
+          merged = withoutV6Config(merged);
+          // The ACK set is the core-visible MANAGED subset of the v4-only
+          // snapshot — the v6 network strings must not cross an ACK for a
+          // platform that never applied them.
+          routeNetworks = (withoutV6NetworkConfig(net).routes ?? [])
+            .map((r: CoreRouteEntry): string => r.network);
+          gen = this.logExclusionGeneration(EXCLUSION_GENERATION_RECREATE, merged.routes, 0);
+          this.logRouteTable(merged, gen);
+          defaultRoutes = merged.routes.filter(
+            (r: VpnRouteConfig): boolean => r.isDefaultRoute).length;
+          continue;
+        }
 
         // 2026-10-09 STOP-during-recreate gap: the bounded create() is a real
         // await inside which onDestroy (or the connector-death path) can latch.
@@ -6698,9 +7009,25 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         // of the accepted generation is made at this anchor, so the anchor
         // and the value the arm reports cannot drift (R-2③).
         this.n2hAcceptedExclusionGeneration = gen;
-        hilog.info(DOMAIN, TAG,
-          'VPN_RECREATE_RESOLVED|requestId=%{public}s|gen=%{public}d|accepted=true',
-          this.requestId, gen);
+        if (v6FallbackInLeg) {
+          // S3/H4: the accepted generation is the v4-ONLY degraded one —
+          // `had_v6=0` is the explicit record, so a reader cannot mistake this
+          // leg for a dual-stack success.
+          hilog.info(DOMAIN, TAG,
+            'VPN_RECREATE_RESOLVED|requestId=%{public}s|gen=%{public}d|accepted=true|had_v6=0',
+            this.requestId, gen);
+        } else {
+          hilog.info(DOMAIN, TAG,
+            'VPN_RECREATE_RESOLVED|requestId=%{public}s|gen=%{public}d|accepted=true',
+            this.requestId, gen);
+        }
+        // S3: the SAME acceptance anchor is where this leg's v6 generation is
+        // confirmed to the core (v4-only legs: no call, no line).
+        this.reportV6Receipt(this.pendingV6Gen, true);
+        // S4: a rebuilt v6 generation is re-verified (S4 §B.1: "the same
+        // generation, and again after every v6 generation rebuild"). The fire-
+        // and-forget session owns its own bounded send/poll box.
+        this.scheduleV6RouteSelfCheck(this.pendingV6Gen);
         break;
       }
       if (acceptedFd < 0) {
@@ -6766,6 +7093,23 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     } catch (error) {
       // fail-closed: ANY failed leg leaves no half-configured device — the
       // connector is stopped and whatever generation is current is destroyed
+      // S3: a v6 create() rejection was ALREADY handled inside the leg (receipt
+      // ok=false + in-place v4-only re-submission). This block covers the
+      // residual case where the v6 create failed but the in-leg degradation did
+      // not claim it: the generation must still not stay confirmable.
+      if (stage === 'create' && this.pendingV6Gen >= 0) {
+        this.reportV6Receipt(this.pendingV6Gen, false);
+        this.pendingV6Gen = -1;
+        this.v6FallbackLatched = true;
+      }
+      // H4: the leg degraded to v4-only and even THAT rebuild did not reach an
+      // accepted generation ⇒ the dedicated token, then the EXISTING
+      // fail-closed stop (connector stop + destroy, never half-alive).
+      if (v6FallbackInLeg && !this.destroyRequested && !this.connectorDeathHandled) {
+        hilog.error(DOMAIN, TAG,
+          'VPN_CREATE_V4_FALLBACK_FAILED|requestId=%{public}s|reason=recreate',
+          this.requestId);
+      }
       this.failRecreate(stage, error as Error);
     } finally {
       this.recreateInFlight = false;
@@ -7237,6 +7581,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         return;
       }
       this.maybePollRouteApplyRequest();
+      // S4 (D2): the IPv6 switch doorbell rides the SAME tick — one extra
+      // retained-document read, no second timer.
+      this.maybePollV6SwitchRequest();
     }, ROUTE_APPLY_MAILBOX_MS);
   }
 
@@ -7933,13 +8280,34 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         excludedRoutes++;
       }
     }
-    hilog.info(DOMAIN, TAG,
-      'VPN_CONFIG_APPLIED|requestId=%{public}s|address=%{public}s/%{public}d|interface=%{public}s|' +
-      'routes=%{public}d|defaultRoutes=%{public}d|excludedRoutes=%{public}d|dns=%{public}s|' +
-      'mtu=%{public}d|endpoint=%{public}s',
-      this.requestId, config.tunnelAddress, config.tunnelPrefixLength, config.interfaceName,
-      config.routes.length, defaultRoutes, excludedRoutes, config.dnsServers.join(','), config.mtu,
-      config.peerEndpoint);
+    // S3 (IPv6 overlay): a v6-bearing config appends the v6 facts (address,
+    // generation, v6 overlay route count) as TAIL fields; a config without any
+    // v6 tunnel input keeps the pre-S3 line BYTE-IDENTICAL (a v6 EXCLUSION
+    // entry alone is a pre-S3 shape and must not change this line).
+    if (hasV6Config(config)) {
+      const rawV6Address: string | undefined = config.tunnelAddressV6;
+      const v6Address: string = rawV6Address !== undefined ? rawV6Address : '';
+      const rawV6Prefix: number | undefined = config.tunnelPrefixLengthV6;
+      const v6Prefix: number = rawV6Prefix !== undefined ? rawV6Prefix : -1;
+      const v6Gen: number = this.v6GenerationOf(config);
+      hilog.info(DOMAIN, TAG,
+        'VPN_CONFIG_APPLIED|requestId=%{public}s|address=%{public}s/%{public}d|' +
+        'interface=%{public}s|routes=%{public}d|defaultRoutes=%{public}d|' +
+        'excludedRoutes=%{public}d|dns=%{public}s|mtu=%{public}d|endpoint=%{public}s|' +
+        'v6=1|v6addr=%{public}s/%{public}d|v6gen=%{public}d|v6routes=%{public}d',
+        this.requestId, config.tunnelAddress, config.tunnelPrefixLength, config.interfaceName,
+        config.routes.length, defaultRoutes, excludedRoutes, config.dnsServers.join(','),
+        config.mtu, config.peerEndpoint, v6Address, v6Prefix, v6Gen,
+        v6OverlayRouteCount(config));
+    } else {
+      hilog.info(DOMAIN, TAG,
+        'VPN_CONFIG_APPLIED|requestId=%{public}s|address=%{public}s/%{public}d|' +
+        'interface=%{public}s|routes=%{public}d|defaultRoutes=%{public}d|' +
+        'excludedRoutes=%{public}d|dns=%{public}s|mtu=%{public}d|endpoint=%{public}s',
+        this.requestId, config.tunnelAddress, config.tunnelPrefixLength, config.interfaceName,
+        config.routes.length, defaultRoutes, excludedRoutes, config.dnsServers.join(','),
+        config.mtu, config.peerEndpoint);
+    }
     // The peer endpoint feeds the native WireGuard data plane, not the
     // platform VpnConfig. TODO: native connect through the protected socket
     // is not wired yet (Rust core data-plane export pending) — 未验证.
@@ -7981,6 +8349,607 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     }
   }
 
+  // S3 (IPv6 overlay): report the platform's verdict for ONE v6 generation to
+  // the core (H4 correlation: only the generation the core issued may be
+  // confirmed, and a rejection latches "no automatic retry"). Diagnostic-grade
+  // seam: a missing/failing NAPI export is logged and swallowed — it must
+  // never tear down an accepted tunnel, and on a .so without the export the
+  // feature is simply not confirmed. `gen < 0` = nothing to report (v4-only).
+  private reportV6Receipt(gen: number, ok: boolean): void {
+    if (gen < 0) {
+      return;
+    }
+    try {
+      const receipt: CoreV6Receipt = connectorPlatformV6Receipt(gen, ok);
+      hilog.info(DOMAIN, TAG,
+        'VPN_V6_RECEIPT|requestId=%{public}s|gen=%{public}d|ok=%{public}s|accepted=%{public}s',
+        this.requestId, gen, String(ok), String(receipt.accepted === true));
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG,
+        'VPN_V6_RECEIPT|requestId=%{public}s|gen=%{public}d|ok=%{public}s|result=call-failed|' +
+        'summary=%{public}s', this.requestId, gen, String(ok), safeError(error as Error));
+    }
+  }
+
+  // S3: the v6 generation a tunnel config carries, or -1 when it has none.
+  // A typed local (not a repeated optional-property read) keeps the strict
+  // ArkTS checker's narrowing simple and explicit.
+  private v6GenerationOf(config: VpnTunnelConfig): number {
+    const generation: number | undefined = config.v6Gen;
+    return typeof generation === 'number' ? generation : -1;
+  }
+
+  // =========================================================================
+  // S4 (IPv6 overlay, D2 / §3.6.1 / §3.7): product switch runtime half + the
+  // in-app v6 self-check (address evidence + NetManager read-back).
+  // =========================================================================
+
+  // The self-check input of ONE submission: the declared v6 overlay routes of
+  // the config the shell is about to submit (non-excluded, family 2 — the same
+  // predicate as v6OverlayRouteCount, the `::/0` exit pair included) plus the
+  // account's own cidr, whose connected /64 the session removes from the
+  // explicit set. Nothing is sent any more, so no peer/own address list is
+  // needed.
+  private v6SelfCheckPlanOf(config: VpnTunnelConfig): V6SelfCheckPlan {
+    const declared: V6RouteInput[] = [];
+    const overlay = v6OverlayRoutes(config);
+    for (let i = 0; i < overlay.length; i++) {
+      declared.push({
+        network: overlay[i].network,
+        prefixLength: overlay[i].prefixLength
+      });
+    }
+    const plan: V6SelfCheckPlan = {
+      routes: declared,
+      ownV6Cidr: this.v6OwnCidrOf(config)
+    };
+    return plan;
+  }
+
+  // The own cidr the explicit-route filter removes. The core ships
+  // `own_v6_cidr` WITH `address_v6`; a config carrying only the address (an
+  // older or hand-built snapshot) still gets a cidr here, so the session can
+  // never read "no cidr" as "nothing to verify" and pass without evidence.
+  private v6OwnCidrOf(config: VpnTunnelConfig): string {
+    const cidr: string | undefined = config.ownV6Cidr;
+    if (typeof cidr === 'string' && cidr.length > 0) {
+      return cidr;
+    }
+    const address: string | undefined = config.tunnelAddressV6;
+    if (typeof address !== 'string' || address.length === 0) {
+      return '';
+    }
+    const prefix: number | undefined = config.tunnelPrefixLengthV6;
+    return `${address}/${typeof prefix === 'number' ? prefix : 128}`;
+  }
+
+  // Start the self-check for ONE accepted v6 generation. Fire-and-forget: the
+  // session owns its bounded readiness/poll/read-back box and NEVER blocks the
+  // create/ACK legs. No v6 config => no plan => no call, no poll, no read-back,
+  // no line (off state is inert by construction).
+  private scheduleV6RouteSelfCheck(gen: number): void {
+    const plan: V6SelfCheckPlan | null = this.pendingV6Plan;
+    if (gen < 0 || plan === null) {
+      return;
+    }
+    if (this.destroyRequested || this.connectorDeathHandled) {
+      return;
+    }
+    if (this.v6SelfCheckInFlight) {
+      this.v6SelfCheckQueuedGen = gen;
+      return;
+    }
+    this.v6SelfCheckInFlight = true;
+    this.v6SelfCheckGen = gen;
+    this.v6SelfCheckOutcome = 'running';
+    this.v6SelfCheckReason = '';
+    this.v6SelfCheckRoutes = 0;
+    this.v6SelfCheckCaptured = 0;
+    this.runV6RouteSelfCheck(gen, plan)
+      .then((): void => {
+        this.v6SelfCheckInFlight = false;
+        this.publishV6StatusNow();
+        this.drainQueuedV6SelfCheck();
+      })
+      .catch((error: Error): void => {
+        // Unexpected (the session itself maps every expected failure): never
+        // leave the latch wedged, never claim a verdict.
+        this.v6SelfCheckInFlight = false;
+        hilog.warn(DOMAIN, TAG,
+          'VPN_V6_SELFCHECK|requestId=%{public}s|gen=%{public}d|result=session-threw|' +
+          'summary=%{public}s', this.requestId, gen, safeError(error));
+        this.publishV6StatusNow();
+        this.drainQueuedV6SelfCheck();
+      });
+  }
+
+  // Run the self-check for a generation that arrived while another session was
+  // still running (see v6SelfCheckQueuedGen).
+  private drainQueuedV6SelfCheck(): void {
+    const queued: number = this.v6SelfCheckQueuedGen;
+    if (queued < 0) {
+      return;
+    }
+    this.v6SelfCheckQueuedGen = -1;
+    this.scheduleV6RouteSelfCheck(queued);
+  }
+
+  // Read the core's ADDRESS evidence: `addr_seen` ('dad-ns' | 'mld') plus the
+  // `own_v6` it is about — the two fields the verdict consumes. The rest of the
+  // extended document (dst/count/targets, the retired per-target capture path)
+  // is deliberately unused: 2026-12-04 device round 3 proved the app's own
+  // traffic never enters its own VPN, so a destination can never be "captured"
+  // on this platform. `null` = the export is missing (a pre-extension .so): the
+  // caller reports unavailable, never a fake pass.
+  private readV6AddrEvidence(): V6AddrReading | null {
+    const snapshot: V6NoRouteSnapshot | null = connectorV6NoRoute();
+    if (snapshot === null) {
+      return null;
+    }
+    const reading: V6AddrReading = {
+      ownV6: snapshot.ownV6,
+      addrSeen: snapshot.addrSeen
+    };
+    return reading;
+  }
+
+  // Is the WG data plane ADOPTED yet? The readiness gate that must precede the
+  // address-evidence poll: the TUN frames that carry the kernel's MLDv2 report /
+  // DAD NS for `own_v6` only exist once the core's device owns the adopted
+  // shell-fed fds (2026-12-04 round 2: a read issued the instant `create`
+  // resolved landed before adoption). `connector_status().wg` is ALWAYS present
+  // (all-false/`wg_peers:[]` before a device exists —
+  // `WgDataplaneStatus::default`), so the reliable discriminator is
+  // `wg.device_up === true` (= the core's `g.device.is_some()`). A missing /
+  // malformed section or a status throw reads as "not ready" (fail-closed).
+  private v6DataplaneReady(): boolean {
+    const status: ConnectorStatusResult | null = pollStatusOrNull();
+    if (status === null) {
+      return false;
+    }
+    try {
+      const wg: WgDataplaneStatus | undefined = status.wg;
+      return wg !== undefined && wg.device_up === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  // One self-check session (2026-12-04 device evidence). Read-only, shell-side:
+  //   (1) ≤3 s readiness wait, then ≤3 s / 200 ms poll of the core's
+  //       `addr_seen` — the generation's own v6 address was installed (the
+  //       kernel's MLDv2 report / DAD NS reached the TUN path);
+  //   (2) when the submission carried explicit v6 routes beyond the own /64:
+  //       ONE NetManager read-back of the vpn-tun network, whose address and
+  //       route lists are the platform's own view. Every read-back (success or
+  //       not) is logged at warn level as `V6_NETMGR_PROPS|…` — never as a
+  //       full platform object.
+  private async runV6RouteSelfCheck(gen: number, plan: V6SelfCheckPlan):
+    Promise<void> {
+    const outcome: V6SelfCheckOutcome = await runV6SelfCheck(plan.routes,
+      plan.ownV6Cidr, {
+        isDataplaneReady: (): boolean => this.v6DataplaneReady(),
+        readStatus: (): V6AddrReading | null => this.readV6AddrEvidence(),
+        readProps: (): Promise<V6NetmgrReadback | null> =>
+          readVpnTunConnectionProps(V6_VPN_INTERFACE),
+        sleep: sleep,
+        now: (): number => Date.now()
+      });
+    this.v6SelfCheckRoutes = outcome.routes;
+    this.v6SelfCheckCaptured = outcome.verified;
+    if (outcome.readback !== null) {
+      hilog.warn(DOMAIN, TAG, '%{public}s', v6NetmgrPropsLine(outcome.readback));
+    }
+    // Diagnostic conclusion for a generation with NO explicit route (the
+    // 2026-12-04 device shape: only the own /64). It NEVER changes that pass —
+    // it answers "what does the platform believe is installed on vpn-tun?"
+    // (own address present? how many v6/v4 routes does it still list?).
+    if (outcome.routes === 0) {
+      hilog.warn(DOMAIN, TAG, '%{public}s',
+        v6NetmgrV6Line(outcome.readback, outcome.ownV6));
+    }
+    if (outcome.result === V6_RESULT_UNAVAILABLE) {
+      this.v6SelfCheckOutcome = 'unavailable';
+      this.v6SelfCheckReason = outcome.detail.length > 0
+        ? `${outcome.reason}:${outcome.detail}`
+        : outcome.reason;
+      hilog.warn(DOMAIN, TAG, '%{public}s',
+        v6SelfCheckUnavailableLine(gen, outcome.routes, outcome.addrSeen,
+          outcome.reason, outcome.detail, outcome.readyWaitMs));
+      // §3.5 item 4 / T0 Q6: "该代族状态无法确认" is an integral v6 failure —
+      // an unavailable self-check runs the SAME H4 fallback as a missing
+      // address/route, never leaving an unconfirmed v6 generation live.
+      await this.degradeV6Generation(gen, 'v6-selfcheck-unavailable');
+      return;
+    }
+    if (outcome.result === V6_RESULT_PASS) {
+      this.v6SelfCheckOutcome = 'pass';
+      // 无显式路由 ⇒ 文案只说地址证据（「已生效（地址已验证：<dad-ns|mld>）」）；
+      // 有显式路由 ⇒ 追加已验证条数（「已生效（地址与 <n> 条 v6 路由已验证）」）。
+      this.v6SelfCheckReason = outcome.routes > 0
+        ? `${outcome.addrSeen}|routes=${outcome.routes}`
+        : outcome.addrSeen;
+      hilog.info(DOMAIN, TAG, '%{public}s',
+        v6SelfCheckPassLine(gen, outcome.routes, outcome.addrSeen,
+          outcome.readyWaitMs));
+      return;
+    }
+    // H4: fail (missing address evidence, or a route/address the platform did
+    // not install) is NOT a partial state. Report the rejection for this
+    // generation, then rebuild the WHOLE generation v4-only through the
+    // EXISTING controlled recreate (budget-exempt `v6-fallback` kind).
+    this.v6SelfCheckOutcome = 'fail';
+    this.v6SelfCheckReason = outcome.detail.length > 0
+      ? `${outcome.reason}:${outcome.detail}`
+      : outcome.reason;
+    hilog.error(DOMAIN, TAG, '%{public}s',
+      v6SelfCheckFailLine(gen, outcome.routes, outcome.addrSeen, outcome.reason,
+        outcome.detail, outcome.readyWaitMs));
+    await this.degradeV6Generation(gen, 'v6-route-not-captured');
+  }
+
+  // The S4 HARD-FAIL branch of H4 — used by a missing address/route AND by an
+  // unavailable self-check (both mean the generation's family state is not
+  // confirmed). A recreate refused because the initial generation was still
+  // settling is retried inside a small bounded box (the receipt fires before
+  // settle's tail); every REAL failure keeps the existing fail-closed teardown
+  // inside performControlledRecreate.
+  private async degradeV6Generation(gen: number, reason: string): Promise<void> {
+    if (this.destroyRequested || this.connectorDeathHandled) {
+      return;
+    }
+    this.reportV6Receipt(gen, false);
+    this.pendingV6Gen = -1;
+    hilog.error(DOMAIN, TAG,
+      'VPN_CREATE_V6_REJECTED_FALLBACK|requestId=%{public}s|' +
+      'reason=%{public}s|had_v6=1', this.requestId, reason);
+    this.diagLifecycleMarker('VPN_CREATE_V6_REJECTED_FALLBACK', 'had_v6=1');
+    this.v6FallbackLatched = true;
+    this.v6FallbackPending = true;
+    try {
+      let outcome: string = await this.performControlledRecreate(
+        reason, V6_FALLBACK_ACK_KIND);
+      let attempts: number = 0;
+      while (outcome === 'skip:initial-generation-not-settled' &&
+        attempts < V6_SELFCHECK_SETTLE_RETRIES && !this.destroyRequested &&
+        !this.connectorDeathHandled) {
+        attempts++;
+        await sleep(V6_SELFCHECK_SETTLE_WAIT_MS);
+        outcome = await this.performControlledRecreate(
+          reason, V6_FALLBACK_ACK_KIND);
+      }
+      if (outcome.indexOf('fail:') === 0) {
+        hilog.error(DOMAIN, TAG,
+          'VPN_CREATE_V4_FALLBACK_FAILED|requestId=%{public}s|reason=%{public}s',
+          this.requestId, reason);
+      } else if (outcome !== 'ok') {
+        // Another rebuild already owns the platform slot; that leg's own
+        // receipt/verdict decides its fate, and the fallback latch stays set so
+        // it cannot re-submit v6.
+        hilog.warn(DOMAIN, TAG,
+          'VPN_V6_SELFCHECK|requestId=%{public}s|gen=%{public}d|result=fallback-skipped|' +
+          'reason=%{public}s', this.requestId, gen, outcome);
+      }
+    } finally {
+      this.v6FallbackPending = false;
+    }
+    this.publishV6StatusNow();
+  }
+
+  // A state flip (self-check pass/fail/unavailable, switch applied) must reach
+  // the UI on THIS transition, even when the core's edge revision did not move:
+  // one forced publish through the pre-existing writer (no new timer).
+  private publishV6StatusNow(): void {
+    if (this.destroyRequested || this.connectorDeathHandled) {
+      return;
+    }
+    const status: ConnectorStatusResult | null = pollStatusOrNull();
+    if (status === null) {
+      return;
+    }
+    this.publishStatusForUi(status, this.lastIfacePresence, true, true);
+  }
+
+  // The v6 section of the published document (UiStatusModel.UiV6Status).
+  private buildV6UiStatus(): UiV6Status {
+    const net: CoreNetworkConfig | null = this.lastGoodNetwork;
+    const generation: number = net !== null && typeof net.v6_gen === 'number' &&
+      Number.isInteger(net.v6_gen) && net.v6_gen >= 0 ? net.v6_gen : -1;
+    const hasAddress: boolean = net !== null && typeof net.address_v6 === 'string' &&
+      net.address_v6.length > 0;
+    const v6Present: boolean = generation >= 0 || hasAddress;
+    const enabled: boolean = this.ipv6OverlayEnabled;
+    let state: string = V6_STATE_OFF;
+    let reason: string = '';
+    if (!enabled) {
+      // §3.6.1 ④: the switch-off is CONVERGED only when the live snapshot
+      // really carries no v6 generation any more (the v4-only rebuild landed);
+      // until then the honest state is 关闭中（重连后生效）.
+      state = v6Present ? V6_STATE_RETIRING : V6_STATE_OFF;
+    } else if (this.v6SwitchReconnectNeeded && !v6Present) {
+      // The core contract: a LIVE connection never begins dual stack; the
+      // switch is saved and only a reconnect applies it.
+      state = V6_STATE_PENDING;
+    } else if (this.v6SelfCheckOutcome === 'fail') {
+      state = V6_STATE_FALLBACK;
+      reason = this.v6SelfCheckReason;
+    } else if (this.v6SelfCheckOutcome === 'unavailable') {
+      // §3.5 item 4 / T0 Q6: an unconfirmable generation is a v6 failure too —
+      // it has already been sent down the SAME v4-only fallback, so the UI says
+      // so, naming the cause ('netmgr-readback-failed:…' / 'status-unavailable'
+      // / 'dataplane-not-ready'; the shared wording owns the Chinese form).
+      state = V6_STATE_FALLBACK;
+      reason = this.v6SelfCheckReason;
+    } else if (!v6Present) {
+      state = V6_STATE_WAITING;
+    } else if (this.v6SelfCheckOutcome === 'running') {
+      state = V6_STATE_CHECKING;
+    } else if (this.v6SelfCheckOutcome === 'pass' && this.v6SelfCheckGen === generation) {
+      state = V6_STATE_ACTIVE;
+      // The pass's evidence: '<dad-ns|mld>' when no explicit route was checked,
+      // '<dad-ns|mld>|routes=<n>' when n explicit routes were read back — the
+      // same evidence the SELFCHECK line carries.
+      reason = this.v6SelfCheckReason;
+    } else {
+      state = V6_STATE_ADDRESS;
+    }
+    const view: UiV6Status = {
+      enabled: enabled,
+      generation: generation,
+      state: state,
+      reason: reason,
+      routes: this.v6SelfCheckRoutes,
+      captured: this.v6SelfCheckCaptured
+    };
+    return view;
+  }
+
+  // The runtime switch doorbell (UI -> VPE, retained document). The route-apply
+  // mailbox tick calls this too. A document that cannot be acted on right now
+  // (a recreate is in flight / the generation is not settled) is LEFT
+  // UNCONSUMED — the retained id is read again by a later tick.
+  private maybePollV6SwitchRequest(): void {
+    if (this.v6SwitchBusy || this.destroyRequested ||
+      this.destroyPromise !== undefined) {
+      return;
+    }
+    this.v6SwitchBusy = true;
+    this.consumeV6SwitchRequest()
+      .then((): void => {
+        this.v6SwitchBusy = false;
+      })
+      .catch((error: Error): void => {
+        this.v6SwitchBusy = false;
+        hilog.warn(DOMAIN, TAG,
+          'VPN_V6_SWITCH|requestId=%{public}s|phase=mailbox|result=handler-threw|' +
+          'summary=%{public}s', this.requestId, safeError(error));
+      });
+  }
+
+  private async consumeV6SwitchRequest(): Promise<void> {
+    const filesDir: string = this.context.filesDir;
+    if (filesDir.length === 0) {
+      return;
+    }
+    let request: Ipv6SwitchRequest | null = null;
+    try {
+      request = await readIpv6SwitchRequest(filesDir);
+    } catch (error) {
+      return; // unreadable: nothing to answer, retried next tick
+    }
+    if (request === null || request.id === this.lastV6SwitchId) {
+      return;
+    }
+    // A leftover request from a previous session is never replayed on a NEW
+    // connection (the persisted switch already told THIS start what to do).
+    const ageMs: number = Date.now() - request.ts;
+    if (ageMs < 0 || ageMs > IPV6_SWITCH_REQUEST_MAX_AGE_MS) {
+      this.lastV6SwitchId = request.id;
+      return;
+    }
+    if (request.management_url.length > 0 && this.managementUrl.length > 0 &&
+      request.management_url !== this.managementUrl) {
+      // Another server's scope: cannot apply here; consume so it is not retried
+      // forever and leave the running connection untouched.
+      this.lastV6SwitchId = request.id;
+      return;
+    }
+    // The generation must be rebuildable before the request is consumed.
+    if (this.recreateInFlight || this.connection === undefined || !this.createSettled ||
+      this.tunFd < 0) {
+      return;
+    }
+    this.lastV6SwitchId = request.id;
+    const enabled: boolean = request.enabled === true;
+    const disableIpv6: boolean = !enabled;
+    const previous: boolean = this.ipv6OverlayEnabled;
+    this.ipv6OverlayEnabled = enabled;
+    hilog.info(DOMAIN, TAG,
+      'VPN_V6_SWITCH|requestId=%{public}s|phase=apply|enabled=%{public}s|' +
+      'previous=%{public}s', this.requestId, String(enabled), String(previous));
+    let answer: V6DisableSetResult | null = null;
+    try {
+      answer = connectorSetDisableIpv6(disableIpv6);
+    } catch (error) {
+      answer = null;
+    }
+    if (answer === null) {
+      // A .so that predates S4 (or a platform throw): NOTHING is claimed and
+      // the running (v4) path is untouched; the persisted switch is applied by
+      // the next start's `disable_ipv6`.
+      this.v6SwitchReconnectNeeded = enabled;
+      hilog.warn(DOMAIN, TAG,
+        'VPN_V6_SWITCH|requestId=%{public}s|phase=apply|enabled=%{public}s|' +
+        'result=unavailable|need=native-setter', this.requestId, String(enabled));
+      this.publishV6StatusNow();
+      return;
+    }
+    if (!answer.ok) {
+      this.v6SwitchReconnectNeeded = enabled;
+      hilog.error(DOMAIN, TAG,
+        'VPN_V6_SWITCH|requestId=%{public}s|phase=apply|enabled=%{public}s|' +
+        'result=refused|reason=%{public}s', this.requestId, String(enabled),
+        answer.error !== undefined && answer.error.length > 0 ? answer.error : 'unknown');
+      this.publishV6StatusNow();
+      return;
+    }
+    // ---- the core contract, verbatim (S4-a) --------------------------------
+    // `connectorSetDisableIpv6(disable)`:
+    //   * disable=true  -> {"ok":true}: capability withdrawn, the live v6
+    //     generation retired, the live snapshot compressed to v4-only and the
+    //     platform `required` flag raised ONCE. The shell's own job is to
+    //     CONFIRM the withdrawal and rebuild the platform generation v4-only
+    //     (§3.6.1 ④) — through the EXISTING controlled recreate, no new form.
+    //   * disable=false -> on a LIVE connection {"ok":true,
+    //     "reconnect_required":true}: the core deliberately does NOT start
+    //     dual stack on the running connection; only a reconnect / new start
+    //     can. So there is nothing to rebuild here — the shell PROMPTS for the
+    //     reconnect (the published state says so) and never tears the user's
+    //     connection down on its own.
+    if (enabled) {
+      this.v6SwitchReconnectNeeded = answer.reconnect_required === true;
+      hilog.info(DOMAIN, TAG,
+        'VPN_V6_SWITCH|requestId=%{public}s|phase=apply|enabled=true|' +
+        'result=%{public}s', this.requestId,
+        this.v6SwitchReconnectNeeded ? 'reconnect-required' : 'applied');
+      this.publishV6StatusNow();
+      return;
+    }
+    this.v6SwitchReconnectNeeded = false;
+    // §3.6.1 ④: wait (bounded) until the live snapshot really dropped the v6
+    // fields — "withdraw, then a new Sync, then the v4-only rebuild" in that
+    // order. A generation that never carried v6 has nothing to rebuild.
+    const hadV6: boolean = this.v6SnapshotCarriesV6();
+    if (!hadV6) {
+      hilog.info(DOMAIN, TAG,
+        'VPN_V6_SWITCH|requestId=%{public}s|phase=converge|target=v6-withdrawn|' +
+        'result=ok-already-v4-only', this.requestId);
+      this.publishV6StatusNow();
+      return;
+    }
+    const converged: boolean = await this.waitV6SnapshotBounded(false);
+    hilog.info(DOMAIN, TAG,
+      'VPN_V6_SWITCH|requestId=%{public}s|phase=converge|target=%{public}s|result=%{public}s',
+      this.requestId, 'v6-withdrawn',
+      converged ? 'ok' : 'timeout');
+    if (!converged) {
+      // No usable generation to rebuild NOW; nothing is destroyed. The
+      // desired-vs-applied watcher and the next status edge finish the job.
+      this.publishV6StatusNow();
+      return;
+    }
+    const outcome: string = await this.performControlledRecreate('v6-switch', 'user');
+    hilog.info(DOMAIN, TAG,
+      'VPN_V6_SWITCH|requestId=%{public}s|phase=recreate|enabled=%{public}s|result=%{public}s',
+      this.requestId, String(enabled), outcome);
+    this.publishV6StatusNow();
+  }
+
+  // Bounded wait for the live snapshot to reach the expected v6 presence:
+  // `wantPresent=false` = waiting for the withdrawal (no `address_v6`, no
+  // `v6_gen`); true = waiting for a v6 candidate. Never throws.
+  // Does the LIVE snapshot carry a v6 generation right now? Only an AVAILABLE
+  // snapshot is evidence (an unreadable map is "unknown", never "absent").
+  private v6SnapshotCarriesV6(): boolean {
+    try {
+      const net: CoreNetworkConfig = connectorNetworkConfig();
+      return net.available &&
+        ((typeof net.address_v6 === 'string' && net.address_v6.length > 0) ||
+          typeof net.v6_gen === 'number');
+    } catch (error) {
+      return false;
+    }
+  }
+
+  private async waitV6SnapshotBounded(wantPresent: boolean): Promise<boolean> {
+    const deadline: number = Date.now() + V6_SWITCH_CONVERGE_WAIT_MS;
+    for (;;) {
+      if (this.destroyRequested || this.connectorDeathHandled) {
+        return false;
+      }
+      let known: boolean = false;
+      let present: boolean = false;
+      try {
+        const net: CoreNetworkConfig = connectorNetworkConfig();
+        known = net.available;
+        present = net.available &&
+          ((typeof net.address_v6 === 'string' && net.address_v6.length > 0) ||
+            typeof net.v6_gen === 'number');
+      } catch (error) {
+        known = false; // read hiccup: keep waiting inside the box
+      }
+      // Only an AVAILABLE snapshot is evidence: an unreadable map is "state
+      // unknown", never a silent "withdrawn"/"present".
+      if (known && present === wantPresent) {
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await sleep(V6_SWITCH_CONVERGE_POLL_MS);
+    }
+  }
+
+  // S3/H4: the FIRST create() was rejected. A v4-only rejection keeps the
+  // pre-S3 outcome exactly (`create-rejected`, nothing to destroy). A v6
+  // rejection is the documented degradation: report the rejection for that
+  // generation, then rebuild the WHOLE config without v6 through the EXISTING
+  // recreate path (shared merge + shared mapper; NO third call form), and keep
+  // the v4-only latch for the rest of this connection. A v4 rebuild failure is
+  // the existing fail-closed teardown plus the dedicated token below.
+  private async handleCreateRejected(error: Error,
+    merged: VpnTunnelConfig): Promise<CreateOutcome> {
+    hilog.error(DOMAIN, TAG,
+      'VPN_CREATE_REJECTED|requestId=%{public}s|phase=create|summary=%{public}s',
+      this.requestId, safeError(error));
+    this.diagLifecycleMarker('VPN_CREATE_REJECTED', 'phase=create');
+    if (!hasV6Config(merged)) {
+      return {
+        destroyRequired: false,
+        accepted: false,
+        reason: 'create-rejected'
+      };
+    }
+    this.reportV6Receipt(this.v6GenerationOf(merged), false);
+    this.pendingV6Gen = -1;
+    hilog.error(DOMAIN, TAG,
+      'VPN_CREATE_V6_REJECTED_FALLBACK|requestId=%{public}s|reason=%{public}s|had_v6=1',
+      this.requestId, safeError(error));
+    this.diagLifecycleMarker('VPN_CREATE_V6_REJECTED_FALLBACK', 'had_v6=1');
+    // The latch is set BEFORE the rebuild so even a concurrent recreate can
+    // never resubmit the rejected v6 shape (H1: no automatic dual-stack retry
+    // inside this connection).
+    this.v6FallbackLatched = true;
+    this.v6FallbackPending = true;
+    const outcome: string = await this.performControlledRecreate(
+      'v6-platform-rejected', V6_FALLBACK_ACK_KIND);
+    this.v6FallbackPending = false;
+    if (outcome === 'ok') {
+      return {
+        destroyRequired: true,
+        accepted: true,
+        reason: 'v6-fallback-created'
+      };
+    }
+    const stage: string = outcome.indexOf('fail:') === 0 ? outcome.slice(5) : outcome;
+    // Only a REAL v4 rebuild failure gets the dedicated token; a teardown that
+    // arrived while the rebuild ran is not a v4 failure (the existing
+    // fail-closed path already handled it).
+    if (outcome.indexOf('fail:') === 0 && !this.destroyRequested) {
+      hilog.error(DOMAIN, TAG,
+        'VPN_CREATE_V4_FALLBACK_FAILED|requestId=%{public}s|reason=%{public}s',
+        this.requestId, stage);
+    }
+    // failRecreate inside the recreate path already ran the existing
+    // fail-closed teardown (connector stop + destroy); report the teardown so
+    // the caller never leaves the session half-alive.
+    return {
+      destroyRequired: true,
+      accepted: false,
+      reason: 'v4-fallback-failed'
+    };
+  }
+
   // Post-create settle: TUN fd contract check, then the fail-closed protect
   // gate. Any protect-path failure destroys the VPN and never starts traffic
   // (governance item 4). `gen` is the generation logged for THIS create()
@@ -8012,6 +8981,15 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       // Recorded here, at the anchor itself, so nothing can drift between the
       // marker, the evidence document field and the generation line.
       this.n2hAcceptedExclusionGeneration = gen;
+      // S3 (IPv6 overlay): the platform ACCEPTED this generation. Confirm the
+      // v6 generation to the core (a v4-only submission has gen=-1: no call,
+      // no line — the off-state log stays byte-identical).
+      this.reportV6Receipt(this.pendingV6Gen, true);
+      // S4 (IPv6 overlay): the acceptance anchor is where the "this generation's
+      // v6 routes are really installed and captured" self-check starts. It is
+      // issued for THIS generation only, and only when this leg submitted a v6
+      // config (off state: no plan, no socket, no poll, no line).
+      this.scheduleV6RouteSelfCheck(this.pendingV6Gen);
     } else {
       hilog.error(DOMAIN, TAG,
         'VPN_CREATE_INVALID_FD|requestId=%{public}s|fd=%{public}s|marker=CREATE_INVALID_DESTROY_REQUIRED',
@@ -8512,6 +9490,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         this.requestId, Date.now(), ifacePresent, this.managementUrl,
         this.managementEndpoint, this.appliedTunnelMtu);
       doc.pid = process.pid;
+      // S4 (D2/C): the experimental IPv6 switch + v6 self-check verdict,
+      // APPENDED after every pre-existing field (the builder's own shape — and
+      // therefore the off-state status document — is untouched).
+      doc.v6 = this.buildV6UiStatus();
       // pid is constant for this extension instance; its debounce latches start
       // empty in each new instance, so identity cannot be swallowed by the key.
       // 0.0.34 peer-status lag fix (device report §5 F4, write debounce): the

@@ -261,6 +261,34 @@ export interface UiStatusDocument {
   // an idle screen then does no re-derivation. OMITTED when the core did not
   // deliver it (an older core), never defaulted to 0.
   status_revision?: number;
+  // S4 (IPv6 overlay, D2/B/C): the EXPERIMENTAL IPv6 switch, the core's v6
+  // generation and the v6 capture self-check verdict — APPENDED after every
+  // pre-existing field. Present whenever the extension publishes (the switch
+  // has a state even when it is OFF); an older document omits the key and the
+  // UI then shows no IPv6 status row at all. The address itself still rides
+  // `network.prefix_v6`; nothing here invents one.
+  v6?: UiV6Status;
+}
+
+// One v6 overlay state as published to the UI. `state` is a stable token from
+// NetBirdV6SelfCheck (off / retiring / pending / waiting / address / checking /
+// active / fallback) whose Chinese wording is v6StateText(); `reason` is the
+// stable token of the last fallback outcome ('' when healthy) or, for
+// `active`, the address evidence ('dad-ns' | 'mld', suffixed `|routes=<n>`
+// when explicit routes were verified). An UNAVAILABLE self-check is not a
+// separate state: it is a fallback (`fallback` + `netmgr-readback-failed:<cause>`
+// / `status-unavailable` / `dataplane-not-ready`) because §3.5 item 4 / T0 Q6
+// require the unconfirmable generation to go v4-only exactly like a missing
+// address/route; `generation` is the core's v6 generation (-1 = none);
+// `routes`/`captured` are the self-check's own counts (explicit routes checked,
+// and how many of them the NetManager read-back confirmed; 0/0 before a check).
+export interface UiV6Status {
+  enabled: boolean;
+  generation: number;
+  state: string;
+  reason: string;
+  routes: number;
+  captured: number;
 }
 
 export interface UiManagementEndpoint {
@@ -305,8 +333,13 @@ export interface UiNetworkView {
   available: boolean;
   // Own overlay address with the prefix the core assigned
   // (network.address + network.address_prefix_len), e.g. '10.64.0.7/16';
-  // null when the core sent no IPv4 address (IPv6 is not modelled yet).
+  // null when the core sent no IPv4 address.
   prefix: string | null;
+  // S3 (IPv6 overlay): the own IPv6 overlay address with its prefix
+  // (network.address_v6 + network.address_v6_prefix_len), e.g.
+  // 'fd2a:85e7:f05b:9218::2/64'; null when the core sent no v6 address — the
+  // UI then shows NO IPv6 row at all (off state keeps today's exact rows).
+  prefix_v6: string | null;
   // Management's interface resolver (network.interface_dns); null when none.
   interface_dns: string | null;
   // The configured resolver set (network.dns.servers) in management order —
@@ -399,9 +432,10 @@ export interface UiRelayView {
 // merge helpers (pure)
 // ---------------------------------------------------------------------------
 
-// The peer's overlay IP: the FIRST /32 allowed-ip wins (NetBird peer
-// addresses are /32 host routes; wider prefixes are routed subnets), the
-// first entry serves as fallback, the CIDR suffix is always stripped.
+// The peer's overlay IP: the FIRST host-route allowed-ip wins — a v4 /32 or,
+// since S3 (IPv6 overlay), a v6 /128 (both are host routes for the peer's own
+// overlay address; wider prefixes are routed subnets) — the first entry
+// serves as fallback, the CIDR suffix is always stripped.
 export function peerOverlayIp(vpnAddresses: string[] | undefined): string {
   if (vpnAddresses === undefined || vpnAddresses === null) {
     return '';
@@ -417,7 +451,8 @@ export function peerOverlayIp(vpnAddresses: string[] | undefined): string {
     if (fallback.length === 0) {
       fallback = bare;
     }
-    if (slashAt < 0 || raw.substring(slashAt + 1) === '32') {
+    const suffix: string = slashAt < 0 ? '' : raw.substring(slashAt + 1);
+    if (slashAt < 0 || suffix === '32' || suffix === '128') {
       return bare;
     }
   }
@@ -886,6 +921,11 @@ function networkDelivered(network: CoreNetworkConfig | null): boolean {
 function buildNetworkView(network: CoreNetworkConfig): UiNetworkView {
   const prefix: string | null = networkPrefix(network.address,
     network.address_prefix_len);
+  // S3: the v6 overlay address rides the snapshot's tail fields; absent => null
+  // (no IPv6 row), never a fabricated value.
+  const prefixV6: string | null = networkPrefix(
+    typeof network.address_v6 === 'string' ? network.address_v6 : null,
+    typeof network.address_v6_prefix_len === 'number' ? network.address_v6_prefix_len : null);
   const interfaceDns: string | null =
     typeof network.interface_dns === 'string' && network.interface_dns.length > 0
       ? network.interface_dns
@@ -930,6 +970,7 @@ function buildNetworkView(network: CoreNetworkConfig): UiNetworkView {
   const view: UiNetworkView = {
     available: true,
     prefix: prefix,
+    prefix_v6: prefixV6,
     interface_dns: interfaceDns,
     dns_servers: dnsServers,
     routes: routes,

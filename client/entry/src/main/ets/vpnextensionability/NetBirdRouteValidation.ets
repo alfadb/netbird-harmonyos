@@ -25,6 +25,13 @@
 //   declares no prefixLength range and no topology rules, and
 //   platform-undocumented checks are explicitly out of scope (diagnosis
 //   §2.4-2). `family` is only checked when an entry actually carries it.
+// - S4 (IPv6 overlay) on-link trial (2026-12-04 device evidence): the mapper
+//   now emits every non-excluded family-2 OVERLAY route as on-link —
+//   `hasGateway: false` with `gateway = { address: '::', family: 2 }`. The d.ts
+//   declares NO gateway/hasGateway consistency rule, so this shape is ACCEPTED
+//   exactly like the previous next-hop shape (gateway present and non-empty,
+//   hasGateway boolean). The validator must not invent one: an on-link v6 route
+//   is a deliberate platform shape, not a malformed entry.
 // - kind tokens: 'missing' (absent or null), 'type' (present, wrong JS
 //   type), 'nan' (number but NaN), 'range' (right type, outside the
 //   declared domain: empty string, non-finite number, family not 1|2).
@@ -58,10 +65,10 @@ export interface RouteEntryView {
   hasGateway?: FieldValue;
   isDefaultRoute?: FieldValue;
   isExcludedRoute?: FieldValue;
-  // NetAddress.family passthrough. The shell-side VpnRouteConfig carries no
-  // family field today (buildPlatformVpnConfig derives 1|2 from the
-  // destination text), so production entries never set it; the check guards
-  // the SDK structural contract should any source start carrying it.
+  // NetAddress.family passthrough. Since S3 (IPv6 overlay) the shell-side
+  // VpnRouteConfig carries an explicit `family` on v6 overlay entries (the
+  // mapper still derives 1|2 from the destination text for every entry
+  // without it), so both shapes reach this check.
   family?: FieldValue;
   // Provenance tag written by applyNetworkConfig for core-snapshot-derived
   // entries ('managed'). Base-template and derived-exclusion entries stay
@@ -284,13 +291,21 @@ export function formatRouteTable(requestId: string, interfaceName: string,
     '|count=' + String(routes.length) + '|excluded=' + String(excluded));
   for (let i = 0; i < routes.length; i++) {
     const entry: RouteEntryView = routes[i];
-    // Same derivation rule as buildPlatformVpnConfig (NetBirdVpnConfig.ets):
-    // destination family 2 iff the address text contains ':', else 1; the
-    // gateway family is the constant 1 there. A non-text destination (a
-    // violation) renders 'invalid'.
-    const family: string = typeof entry.destination === 'string'
-      ? (entry.destination.indexOf(':') >= 0 ? '2' : '1')
-      : 'invalid';
+    // S3 (IPv6 overlay): the row carries the EXPLICIT `family` when the entry
+    // has one (v6 overlay routes are built with family 2 and — since the
+    // 2026-12-04 on-link trial — `hasGateway: false` with gateway `::`), and
+    // only falls back to the historical
+    // "destination text contains ':' => 2" rule when it does not — the two
+    // can never disagree about a pre-S3 entry, and a v6 overlay row is no
+    // longer described by a different rule than the one the mapper used. A
+    // non-text destination (a violation) renders 'invalid'.
+    const explicitFamily: string = entry.family === 1 || entry.family === 2
+      ? String(entry.family) : '';
+    const family: string = explicitFamily.length > 0
+      ? explicitFamily
+      : (typeof entry.destination === 'string'
+        ? (entry.destination.indexOf(':') >= 0 ? '2' : '1')
+        : 'invalid');
     lines.push('VPN_ROUTE_ENTRY|requestId=' + safeText(requestId) +
       '|index=' + String(i) +
       '|source=' + routeEntrySource(entry) +

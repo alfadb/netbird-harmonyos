@@ -117,8 +117,34 @@ export function validateN2Control(capture32: string[], target: string, id: strin
   return '';
 }
 
+// S3 (IPv6 overlay): the OPTIONAL v6 tail fields of the tunnel config. This
+// module is one of the documented 5+2 whole-config rebuild points, so a v6
+// input must survive its transforms too (the N2 evidence generation itself
+// stays v4 — the probe and the evidence arm are mutually exclusive callers,
+// and the core publishes no v6 candidate in S3 — but dropping the fields here
+// would silently change the config the caller asked for).
+function copyV6Fields(target: VpnTunnelConfig, source: VpnTunnelConfig): VpnTunnelConfig {
+  const addressV6: string | undefined = source.tunnelAddressV6;
+  if (addressV6 !== undefined) {
+    target.tunnelAddressV6 = addressV6;
+  }
+  const prefixV6: number | undefined = source.tunnelPrefixLengthV6;
+  if (prefixV6 !== undefined) {
+    target.tunnelPrefixLengthV6 = prefixV6;
+  }
+  const ownV6Cidr: string | undefined = source.ownV6Cidr;
+  if (ownV6Cidr !== undefined) {
+    target.ownV6Cidr = ownV6Cidr;
+  }
+  const v6Gen: number | undefined = source.v6Gen;
+  if (v6Gen !== undefined) {
+    target.v6Gen = v6Gen;
+  }
+  return target;
+}
+
 export function withoutN2ExcludedRoutes(config: VpnTunnelConfig): VpnTunnelConfig {
-  return {
+  return copyV6Fields({
     tunnelAddress: config.tunnelAddress,
     tunnelPrefixLength: config.tunnelPrefixLength,
     interfaceName: config.interfaceName,
@@ -126,7 +152,7 @@ export function withoutN2ExcludedRoutes(config: VpnTunnelConfig): VpnTunnelConfi
     dnsServers: config.dnsServers,
     mtu: config.mtu,
     peerEndpoint: config.peerEndpoint
-  };
+  }, config);
 }
 
 export function withN2EvidenceRoutes(config: VpnTunnelConfig, ips: string[]): VpnTunnelConfig {
@@ -157,7 +183,7 @@ export function withN2EvidenceRoutes(config: VpnTunnelConfig, ips: string[]): Vp
   // the DNS set is only final at create() (the core network-map snapshot is
   // applied after the ticket is armed), so an arm-time collision check over
   // the deployment default would not cover a management-advertised server.
-  return {
+  return copyV6Fields({
     tunnelAddress: next.tunnelAddress,
     tunnelPrefixLength: next.tunnelPrefixLength,
     interfaceName: next.interfaceName,
@@ -165,5 +191,5 @@ export function withN2EvidenceRoutes(config: VpnTunnelConfig, ips: string[]): Vp
     dnsServers: [],
     mtu: next.mtu,
     peerEndpoint: next.peerEndpoint
-  };
+  }, next);
 }

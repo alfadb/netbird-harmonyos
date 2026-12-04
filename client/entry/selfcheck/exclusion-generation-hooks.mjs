@@ -448,6 +448,28 @@ const CONNECTION = 'data:text/javascript,' + encodeURIComponent(
   '    const out = [];\n' +
   '    for (let i = 0; i < all.length; i++) { out.push({ netId: all[i] }); }\n' +
   '    return out;\n' +
+  '  },\n' +
+  // S4 (IPv6 overlay, 2026-12-04 device diagnosis): the v6 self-check's
+  // NetManager read-back uses the two PROMISE APIs (not the Sync forms the dns
+  // freeze uses). They answer the SAME seeded facts; no test seeds a vpn-tun
+  // interface, so the self-check records `vpn=none` and its pass is unchanged.
+  '  getAllNets: () => {\n' +
+  '    netThrow("getAllNets");\n' +
+  '    netG().__NB_NET_GETALL_CALLS = (netG().__NB_NET_GETALL_CALLS || 0) + 1;\n' +
+  '    const all = netG().__NB_NET_ALL_IDS || [];\n' +
+  '    const out = [];\n' +
+  '    for (let i = 0; i < all.length; i++) { out.push({ netId: all[i] }); }\n' +
+  '    return Promise.resolve(out);\n' +
+  '  },\n' +
+  '  getConnectionProperties: (handle) => {\n' +
+  '    netThrow("getConnectionProperties");\n' +
+  '    netG().__NB_NET_PROPS_CALLS = (netG().__NB_NET_PROPS_CALLS || 0) + 1;\n' +
+  '    const p = byNetId("__NB_NET_PROPS_BY_ID", handle);\n' +
+  '    if (p !== undefined && p !== null && p.error !== undefined) {\n' +
+  '      const e = new Error("props rejected"); e.code = p.error;\n' +
+  '      return Promise.reject(e);\n' +
+  '    }\n' +
+  '    return Promise.resolve({ interfaceName: (p && p.interfaceName !== undefined && p.interfaceName !== null) ? p.interfaceName : "wlan0", dnses: (p && p.dnses) || [], routes: (p && p.routes) || [], linkAddresses: (p && p.linkAddresses) || [] });\n' +
   '  }\n' +
   '};');
 
@@ -503,7 +525,21 @@ const CORE = 'data:text/javascript,' + encodeURIComponent(
   '    return JSON.stringify({ ok: false, result: "rejected", reason: "not-armed", target_fd: -1 });\n' +
   '  },\n' +
   '  fd_status: () => j(g().__NB_FD_STATUS, { open: false, errno: 9 }),\n' +
-  '  connector_status: () => j(g().__NB_STATUS, {}),\n' +
+  // S4-d readiness gate support: when a fixture stages `__NB_STATUS_WG` (a
+  // `wg` dataplane section) it is merged into the status document, so the REAL
+  // VPE's v6 self-check sees an adopted device. Unset ⇒ the pre-existing answer
+  // byte shape is untouched.
+  '  connector_status: () => {\n' +
+  '    const s = g().__NB_STATUS;\n' +
+  '    const wg = g().__NB_STATUS_WG;\n' +
+  '    if (wg !== undefined && s !== null && typeof s === "object") {\n' +
+  '      const doc = {};\n' +
+  '      for (const k of Object.keys(s)) { doc[k] = s[k]; }\n' +
+  '      doc.wg = wg;\n' +
+  '      return JSON.stringify(doc);\n' +
+  '    }\n' +
+  '    return j(s, {});\n' +
+  '  },\n' +
   '  connector_network_config: () =>\n' +
   '    j(g().__NB_NETCFG, { available: false, reason: "no-network-map" }),\n' +
   // 2026-10-07 route catalog getter (decision B): the native `connector_routes`
@@ -718,6 +754,12 @@ const CORE = 'data:text/javascript,' + encodeURIComponent(
   '    g().__NB_ACK = { payload: payload, isRecreate: isRecreate };\n' +
   '    return JSON.stringify({ ok: true, recreate: { count: 1 } });\n' +
   '  },\n' +
+  // S4 (IPv6 overlay, 2026-12-04 device evidence): the status read-back default
+  // is the honest "no evidence" shape; the V6-A1b test scripts the address
+  // evidence itself. The retired native probe has no stub any more — the shell
+  // must never call it.
+  '  connectorV6NoRoute: () => JSON.stringify({ dst: null, count: 0, own_v6: "",\n' +
+  '    addr_seen: null, targets: [], probe_unavailable: null }),\n' +
   '  n2h_collector_arm: (optsJson) => {\n' +
   '    if (g().__NB_PROBE_TRACE !== undefined) { g().__NB_PROBE_TRACE.push("arm"); }\n' +
   '    g().__NB_ARM_CALLS = (g().__NB_ARM_CALLS || 0) + 1;\n' +
@@ -1004,6 +1046,27 @@ const DEVICE_INFO = 'data:text/javascript,' + encodeURIComponent(
   '  get deviceType() { return field("deviceType", "default"); }\n' +
   '};');
 
+// S4 (IPv6 overlay): the two REAL sibling modules the extension imports for the
+// product switch / capture self-check are staged lazily, BYTE-IDENTICally, from
+// the shipped sources — the eight fixtures that stage the extension must not
+// each grow a copy list for a feature they never drive. Same discipline as the
+// fixtures' own staging loops (never a re-implementation).
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin, dirname as pathDirname } from 'node:path';
+import { fileURLToPath as hookFileUrl, pathToFileURL as hookPathUrl } from 'node:url';
+const V6_STAGE_DIR = pathJoin(tmpdir(), 'nb-v6-selfcheck-hook-modules');
+function stageV6Module(name) {
+  const target = pathJoin(V6_STAGE_DIR, name + '.ts');
+  // Overwritten on EVERY run: a stale temp copy from an earlier checkout must
+  // never be what the fixture links against.
+  mkdirSync(V6_STAGE_DIR, { recursive: true });
+  const source = pathJoin(pathDirname(hookFileUrl(import.meta.url)),
+    '..', 'src', 'main', 'ets', 'vpnextensionability', name + '.ets');
+  writeFileSync(target, readFileSync(source)); // byte-identical real module
+  return hookPathUrl(target).href;
+}
+
 const STUBS = {
   '@ohos.bundle.bundleManager': BUNDLE_MANAGER,
   '@ohos.deviceInfo': DEVICE_INFO,
@@ -1053,6 +1116,8 @@ const STUBS = {
     'export default { pid: 4242 };\n'),
   '@ohos.net.connection': CONNECTION,
   '@ohos.net.statistics': STATISTICS,
+  // S4 (IPv6 overlay): present for the ESM link only — this fixture drives no
+  // v6 capture self-check (an accidental send throws loudly).
   '@ohos.net.vpnExtension': VPN_EXT,
   '@ohos.resourceManager': EMPTY,
   '@ohos.util': UTIL,
@@ -1257,6 +1322,9 @@ export function resolve(specifier, context, next) {
   }
   if (Object.prototype.hasOwnProperty.call(STUBS, specifier)) {
     return { url: STUBS[specifier], shortCircuit: true };
+  }
+  if (specifier === './NetBirdV6SelfCheck' || specifier === './NetBirdIpv6Store') {
+    return { url: stageV6Module(specifier.slice(2)), shortCircuit: true };
   }
   if (Object.prototype.hasOwnProperty.call(SHIMS, specifier) &&
     context.parentURL !== undefined) {

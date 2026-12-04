@@ -808,7 +808,13 @@ try {
     Object.assign(w, { context: { filesDir: '/fixture' }, watcherTimer: 1,
       destroyRequested: false, connectorDeathHandled: false, requestId: 'fixture',
       lastStatusChangeKey: '', lastStatusPublishMs: 0, lastUiStatusLogAtMs: 0,
-      diagStatusPublish: () => {} });
+      diagStatusPublish: () => {},
+      // rule-change: IPv6 overlay S4 — the publication exit now also appends the
+      // experimental v6 section through this REAL method of the extension; the
+      // harness supplies the same OFF-shaped answer the shipped instance would
+      // build with no v6 generation (the appended field is asserted below).
+      buildV6UiStatus: () => ({ enabled: false, generation: -1, state: 'off',
+        reason: '', routes: 0, captured: 0 }) });
     return w;
   }
   clock = T0;

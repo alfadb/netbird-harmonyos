@@ -101,7 +101,7 @@ try {
   // =========================================================================
   // A. THE UNIT: every font size is the fp scale, never a fixed-unit literal
   // =========================================================================
-  check('A: the page has 115 fontSize call sites (the pinned inventory of 0.0.52)',
+  check('A: the page has 119 fontSize call sites (the pinned inventory of 0.0.52 + S4)',
     // 0.0.52 DELIBERATE UPDATE: 129 → 115. The settings page's per-item cards became
     // ONE SettingsRow component (3 sizes) plus group containers, the three back rows
     // became ONE pageTitleBar builder (2 sizes), the route page's two 38 vp buttons
@@ -110,7 +110,10 @@ try {
     // placeholderFont, so it carries no fontSize call at all). The INVENTORY is what
     // this check pins (a new ad-hoc size must be a deliberate edit); the scale itself
     // is still checked by the "names one constant" assertion below.
-    pageArgs.length === 115, `got ${pageArgs.length}`);
+    // rule-change: IPv6 overlay S4 — the 设置 →「IPv6（实验性）」card adds FOUR
+    // fp-scaled call sites (title, explanation, status line, 重连后生效 note), all
+    // from the module's existing scale constants: 115 → 119.
+    pageArgs.length === 119, `got ${pageArgs.length}`);
   check('A: the login chrome has 3 (the page title and its two captions)',
     loginArgs.length === 3, `got ${loginArgs.length}`);
   check('A: NO font size is a numeric literal (a bare number IS fp, but a literal is ' +

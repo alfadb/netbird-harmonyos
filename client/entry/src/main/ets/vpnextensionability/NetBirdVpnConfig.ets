@@ -37,6 +37,14 @@ export interface VpnRouteConfig {
   hasGateway: boolean;
   isDefaultRoute: boolean;
   isExcludedRoute: boolean;
+  // S3 (IPv6 overlay): explicit address family of `destination` (and, for a
+  // non-excluded overlay route, of the gateway derived from the tunnel's v6
+  // address): 1 = IPv4, 2 = IPv6. OPTIONAL and written ONLY when the entry
+  // really is a v6 overlay entry — an absent field keeps every pre-S3 route
+  // literal byte-identical and falls back to the historical "destination text
+  // contains ':' => family 2" inference (kept on purpose: run-exclusion-addr-
+  // shape A5 pins that source substring).
+  family?: number;
   // Provenance tag for the pre-create route truth log / fail-closed
   // validation (H1 diagnosis, docs/vpn-create-401-diagnosis-20260915.md
   // §3.2/§5): 'managed' is written ONLY by applyNetworkConfig for
@@ -73,6 +81,24 @@ export interface VpnTunnelConfig {
   // endpoint field.
   // TODO(未验证): placeholder value; real endpoint arrives via control plane.
   peerEndpoint: string;
+  // --- S3 (IPv6 overlay) tail fields -------------------------------------
+  // The tunnel's OWN IPv6 overlay address + prefix, written by
+  // applyNetworkConfig ONLY when the core snapshot carries a v6 candidate
+  // (`address_v6` / `address_v6_prefix_len`). Absent = no v6 input at all:
+  // the platform object then stays byte-identical (no second LinkAddress, no
+  // `isIPv6Accepted`). The interface address keeps its host bits (upstream
+  // keeps address and subnet separate), which is why `ownV6Cidr` is a
+  // SEPARATE field below.
+  tunnelAddressV6?: string;
+  tunnelPrefixLengthV6?: number;
+  // The account's own v6 overlay network (core `own_v6_cidr`, e.g.
+  // 'fd2a:85e7:f05b:9218::/64'). The ONLY source of the v6 tunnel-subnet
+  // route (withTunnelSubnetRoute); absent = no such entry.
+  ownV6Cidr?: string;
+  // The core's v6 generation number (core `v6_gen`). Shell-side correlation
+  // only: it rides the platform-accept/reject receipts, never the platform
+  // object, and it never takes part in a rebuild decision.
+  v6Gen?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +280,24 @@ export function applyNetworkConfig(base: VpnTunnelConfig, net: CoreNetworkConfig
     net.address_prefix_len !== undefined && net.address_prefix_len !== null
       ? net.address_prefix_len
       : base.tunnelPrefixLength;
+  // S3 (IPv6 overlay): the v6 candidate rides the snapshot's tail fields.
+  // Only a COMPLETE pair is usable (a bare address without a prefix would
+  // state a /128 the core never confirmed); anything else leaves the v6
+  // fields absent, which is exactly the pre-S3 shape.
+  // Each raw value is read ONCE into a local before it is narrowed: the strict
+  // ArkTS checker is not always willing to narrow a repeated property read.
+  const rawAddressV6: string | undefined = net.address_v6;
+  const addressV6: string = typeof rawAddressV6 === 'string' ? rawAddressV6 : '';
+  const rawPrefixV6: number | undefined = net.address_v6_prefix_len;
+  const prefixV6: number = typeof rawPrefixV6 === 'number' &&
+    Number.isInteger(rawPrefixV6) && rawPrefixV6 >= 0 && rawPrefixV6 <= 128
+    ? rawPrefixV6 : -1;
+  const hasV6Address: boolean = addressV6.length > 0 && prefixV6 >= 0;
+  const rawOwnV6Cidr: string | undefined = net.own_v6_cidr;
+  const ownV6Cidr: string = typeof rawOwnV6Cidr === 'string' ? rawOwnV6Cidr : '';
+  const rawV6Gen: number | undefined = net.v6_gen;
+  const v6Gen: number = typeof rawV6Gen === 'number' &&
+    Number.isInteger(rawV6Gen) && rawV6Gen >= 0 ? rawV6Gen : -1;
 
   const routes: VpnRouteConfig[] = [];
   const managed: CoreRouteEntry[] = net.routes !== undefined && net.routes !== null
@@ -266,10 +310,22 @@ export function applyNetworkConfig(base: VpnTunnelConfig, net: CoreNetworkConfig
       // contract violation — skip it loudly rather than guess
       continue;
     }
-    routes.push({
+    // S3: the explicit per-route `family` (tail-appended by the core together
+    // with the v6 tail fields) decides; the historical "contains ':'" rule
+    // stays the fallback so an older core document keeps its exact meaning.
+    // Read it ONCE into a local: narrowing a repeated indexed access
+    // (`managed[i].family`) does not survive into the true branch, so the
+    // compiler would still see `number | undefined`.
+    const explicitFamily: number | undefined = managed[i].family;
+    const family: number = explicitFamily === 1 || explicitFamily === 2
+      ? explicitFamily
+      : (parts[0].indexOf(':') >= 0 ? 2 : 1);
+    const route: VpnRouteConfig = {
       destination: parts[0],
       prefixLength: Number(parts[1]),
-      gateway: address,
+      // A v6 OVERLAY route is reached through the v6 tunnel address; a v4
+      // route keeps the v4 tunnel address exactly as before.
+      gateway: family === 2 && hasV6Address ? addressV6 : address,
       hasGateway: true,
       isDefaultRoute: managed[i].is_default,
       isExcludedRoute: false,
@@ -277,7 +333,13 @@ export function applyNetworkConfig(base: VpnTunnelConfig, net: CoreNetworkConfig
       // as core-snapshot-derived. Values are untouched — the platform shape
       // produced by buildPlatformVpnConfig is unchanged.
       source: 'managed'
-    });
+    };
+    if (family === 2) {
+      // Written ONLY for a v6 overlay entry: the v4 route literals (and the
+      // v4-only platform object) keep their pre-S3 shape.
+      route.family = 2;
+    }
+    routes.push(route);
   }
   for (let i = 0; i < base.routes.length; i++) {
     if (base.routes[i].isExcludedRoute) {
@@ -338,7 +400,7 @@ export function applyNetworkConfig(base: VpnTunnelConfig, net: CoreNetworkConfig
     }
   }
 
-  return {
+  const merged: VpnTunnelConfig = {
     tunnelAddress: address,
     tunnelPrefixLength: prefixLength,
     interfaceName: base.interfaceName,
@@ -348,6 +410,20 @@ export function applyNetworkConfig(base: VpnTunnelConfig, net: CoreNetworkConfig
     mtu: selectTunnelMtu(base.mtu, net.mtu),
     peerEndpoint: base.peerEndpoint
   };
+  // S3: TAIL-append the v6 fields only when the snapshot carried them, in the
+  // core's own order (address, prefix, cidr, gen). No v6 input => none of the
+  // four keys exists and the returned config is byte-identical to pre-S3.
+  if (hasV6Address) {
+    merged.tunnelAddressV6 = addressV6;
+    merged.tunnelPrefixLengthV6 = prefixV6;
+  }
+  if (ownV6Cidr.length > 0) {
+    merged.ownV6Cidr = ownV6Cidr;
+  }
+  if (v6Gen >= 0) {
+    merged.v6Gen = v6Gen;
+  }
+  return merged;
 }
 
 // N2-H: graft the endpoint-derived exclusion entries onto a tunnel config's
@@ -364,7 +440,7 @@ export function withEndpointExclusions(base: VpnTunnelConfig,
   if (derived.length === 0) {
     return base;
   }
-  return {
+  return copyV6TailFields({
     tunnelAddress: base.tunnelAddress,
     tunnelPrefixLength: base.tunnelPrefixLength,
     interfaceName: base.interfaceName,
@@ -373,7 +449,32 @@ export function withEndpointExclusions(base: VpnTunnelConfig,
     searchDomains: base.searchDomains,
     mtu: base.mtu,
     peerEndpoint: base.peerEndpoint
-  };
+  }, base);
+}
+
+// S3 (IPv6 overlay): copy the four OPTIONAL v6 tail fields from `source` onto
+// `target`. Every whole-config rebuild point funnels through this ONE helper,
+// so a v6 input can never be silently dropped by a later pipe stage (the
+// documented 5+2 rebuild points). Absent fields stay absent — never an
+// `undefined` key — which is what keeps the no-v6 object byte-identical.
+function copyV6TailFields(target: VpnTunnelConfig, source: VpnTunnelConfig): VpnTunnelConfig {
+  const addressV6: string | undefined = source.tunnelAddressV6;
+  if (addressV6 !== undefined) {
+    target.tunnelAddressV6 = addressV6;
+  }
+  const prefixV6: number | undefined = source.tunnelPrefixLengthV6;
+  if (prefixV6 !== undefined) {
+    target.tunnelPrefixLengthV6 = prefixV6;
+  }
+  const ownV6Cidr: string | undefined = source.ownV6Cidr;
+  if (ownV6Cidr !== undefined) {
+    target.ownV6Cidr = ownV6Cidr;
+  }
+  const v6Gen: number | undefined = source.v6Gen;
+  if (v6Gen !== undefined) {
+    target.v6Gen = v6Gen;
+  }
+  return target;
 }
 
 // N3-7 default-route safety gate (shell half — the deciding half lives in
@@ -383,17 +484,36 @@ export function withEndpointExclusions(base: VpnTunnelConfig,
 // into a dead tunnel = traffic black hole. `allowed=false` strips every
 // isDefaultRoute entry from the merged config; the caller logs the core
 // reason token (e.g. `default-route-held:data-plane-not-ready`).
+//
+// S3 (D1): an exit node's IPv4 and IPv6 defaults are ONE pair. `::/0` and
+// `0.0.0.0/0` share this single gate: when it is not allowed BOTH are held,
+// when it is allowed BOTH pass — there is deliberately no per-family
+// decision in the shell (the core decides once, see default_route_decision).
+function isDefaultRouteEntry(route: VpnRouteConfig): boolean {
+  if (route.isDefaultRoute === true) {
+    return true;
+  }
+  // Defensive second reading of the SDK contract: the platform's own IPv6
+  // default-route wording is "destination ::/0" (RouteInfo.isDefaultRoute),
+  // so a zero-prefix destination is a default route for EITHER family even
+  // if the flag did not survive the passthrough.
+  if (route.prefixLength !== 0) {
+    return false;
+  }
+  return route.destination === '0.0.0.0' || route.destination === '::';
+}
+
 export function gateDefaultRoutes(config: VpnTunnelConfig, allowed: boolean): VpnTunnelConfig {
   if (allowed) {
     return config;
   }
   const held: VpnRouteConfig[] = [];
   for (let i = 0; i < config.routes.length; i++) {
-    if (!config.routes[i].isDefaultRoute) {
+    if (!isDefaultRouteEntry(config.routes[i])) {
       held.push(config.routes[i]);
     }
   }
-  return {
+  return copyV6TailFields({
     tunnelAddress: config.tunnelAddress,
     tunnelPrefixLength: config.tunnelPrefixLength,
     interfaceName: config.interfaceName,
@@ -402,7 +522,7 @@ export function gateDefaultRoutes(config: VpnTunnelConfig, allowed: boolean): Vp
     searchDomains: config.searchDomains,
     mtu: config.mtu,
     peerEndpoint: config.peerEndpoint
-  };
+  }, config);
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +558,21 @@ export function gateDefaultRoutes(config: VpnTunnelConfig, allowed: boolean): Vp
 //   - an entry with the same destination AND prefix is already present
 //     (the tunnel network may already arrive from the core snapshot)
 //                                        -> 'duplicate'.
+//
+// S3 (IPv6 overlay): when the config carries `ownV6Cidr` the SAME call also
+// appends the IPv6 tunnel-subnet route (destination family 2, gateway = the
+// v6 tunnel address with family 2, non-default, non-excluded). Its own skip
+// tokens (registered here, the complete list for this helper):
+//   - the cidr is not '<v6-literal>/<1..128>' (empty address, missing or
+//     non-numeric prefix, prefix 0 or >128, an IPv4 literal)
+//                                        -> 'v6-cidr-invalid',
+//   - no usable v6 tunnel address to be the gateway
+//                                        -> 'v6-address-missing',
+//   - the same destination AND prefix is already present as a v6 route
+//                                        -> 'duplicate'.
+// The v4 half is evaluated first and never changes meaning: an added v4
+// entry is reported even if the v6 half then skipped (the outcome's added/
+// network/reason describe the route that WAS added).
 export interface TunnelSubnetRouteOutcome {
   config: VpnTunnelConfig;
   added: boolean;
@@ -488,7 +623,20 @@ function ipv4NetworkAddress(octets: number[], prefix: number): string {
     `${(network >>> 8) & 0xff}.${network & 0xff}`;
 }
 
-export function withTunnelSubnetRoute(config: VpnTunnelConfig): TunnelSubnetRouteOutcome {
+// S3: the family a shell-side route entry REALLY stands for. An explicit
+// `family` (1|2) wins; the historical "destination text contains ':' => 2"
+// inference is the fallback and stays the ONLY rule for entries that do not
+// carry the field (every pre-S3 literal).
+function routeFamilyOf(route: VpnRouteConfig): number {
+  // Local copy for the same narrowing reason as applyNetworkConfig.
+  const explicit: number | undefined = route.family;
+  if (explicit === 1 || explicit === 2) {
+    return explicit;
+  }
+  return route.destination.indexOf(':') >= 0 ? 2 : 1;
+}
+
+function addIpv4TunnelSubnetRoute(config: VpnTunnelConfig): TunnelSubnetRouteOutcome {
   const skipped = (network: string, reason: string): TunnelSubnetRouteOutcome => {
     return { config: config, added: false, network: network, reason: reason };
   };
@@ -528,7 +676,7 @@ export function withTunnelSubnetRoute(config: VpnTunnelConfig): TunnelSubnetRout
   };
   const routes: VpnRouteConfig[] = config.routes.slice();
   routes.push(route);
-  const withRoute: VpnTunnelConfig = {
+  const withRoute: VpnTunnelConfig = copyV6TailFields({
     tunnelAddress: config.tunnelAddress,
     tunnelPrefixLength: config.tunnelPrefixLength,
     interfaceName: config.interfaceName,
@@ -537,8 +685,95 @@ export function withTunnelSubnetRoute(config: VpnTunnelConfig): TunnelSubnetRout
     searchDomains: config.searchDomains,
     mtu: config.mtu,
     peerEndpoint: config.peerEndpoint
-  };
+  }, config);
   return { config: withRoute, added: true, network: network, reason: 'none' };
+}
+
+// The S3 v6 half of withTunnelSubnetRoute (see the token list above).
+function addIpv6TunnelSubnetRoute(config: VpnTunnelConfig,
+  ownV6Cidr: string): TunnelSubnetRouteOutcome {
+  const skipped = (network: string, reason: string): TunnelSubnetRouteOutcome => {
+    return { config: config, added: false, network: network, reason: reason };
+  };
+  const slashAt: number = ownV6Cidr.indexOf('/');
+  if (slashAt <= 0 || slashAt === ownV6Cidr.length - 1 ||
+    ownV6Cidr.indexOf('/', slashAt + 1) >= 0) {
+    return skipped('', 'v6-cidr-invalid');
+  }
+  const network: string = ownV6Cidr.substring(0, slashAt);
+  const prefixText: string = ownV6Cidr.substring(slashAt + 1);
+  if (network.indexOf(':') < 0 || prefixText.length > 3) {
+    // An IPv4 literal (or a 'IP:port' dial shape) is not a v6 network.
+    return skipped('', 'v6-cidr-invalid');
+  }
+  for (let c = 0; c < prefixText.length; c++) {
+    const code: number = prefixText.charCodeAt(c);
+    if (code < 0x30 || code > 0x39) {
+      return skipped('', 'v6-cidr-invalid');
+    }
+  }
+  const prefix: number = Number(prefixText);
+  // /0 would be a default route, which this entry's contract forbids.
+  if (!Number.isInteger(prefix) || prefix < 1 || prefix > 128) {
+    return skipped('', 'v6-cidr-invalid');
+  }
+  const rawV6Gateway: string | undefined = config.tunnelAddressV6;
+  const gateway: string = typeof rawV6Gateway === 'string' ? rawV6Gateway : '';
+  if (gateway.length === 0) {
+    return skipped(network, 'v6-address-missing');
+  }
+  for (let i = 0; i < config.routes.length; i++) {
+    if (config.routes[i].destination === network &&
+      config.routes[i].prefixLength === prefix &&
+      routeFamilyOf(config.routes[i]) === 2) {
+      return skipped(network, 'duplicate');
+    }
+  }
+  const route: VpnRouteConfig = {
+    destination: network,
+    prefixLength: prefix,
+    // Family 2 on BOTH the destination and the gateway: the v6 tunnel
+    // address is the next hop of the overlay's own subnet.
+    gateway: gateway,
+    hasGateway: true,
+    isDefaultRoute: false,
+    isExcludedRoute: false,
+    family: 2
+  };
+  const routes: VpnRouteConfig[] = config.routes.slice();
+  routes.push(route);
+  const withRoute: VpnTunnelConfig = copyV6TailFields({
+    tunnelAddress: config.tunnelAddress,
+    tunnelPrefixLength: config.tunnelPrefixLength,
+    interfaceName: config.interfaceName,
+    routes: routes,
+    dnsServers: config.dnsServers,
+    searchDomains: config.searchDomains,
+    mtu: config.mtu,
+    peerEndpoint: config.peerEndpoint
+  }, config);
+  return { config: withRoute, added: true, network: network, reason: 'none' };
+}
+
+export function withTunnelSubnetRoute(config: VpnTunnelConfig): TunnelSubnetRouteOutcome {
+  // The v4 half first: every pre-S3 behaviour (tokens included) is preserved
+  // byte for byte; the v6 half below can only ADD one more entry.
+  const v4Outcome: TunnelSubnetRouteOutcome = addIpv4TunnelSubnetRoute(config);
+  const ownV6Cidr: string = config.ownV6Cidr !== undefined ? config.ownV6Cidr : '';
+  if (ownV6Cidr.length === 0) {
+    return v4Outcome;
+  }
+  const v6Outcome: TunnelSubnetRouteOutcome =
+    addIpv6TunnelSubnetRoute(v4Outcome.config, ownV6Cidr);
+  if (v6Outcome.added) {
+    return { config: v6Outcome.config, added: true, network: v6Outcome.network, reason: 'none' };
+  }
+  if (v4Outcome.added) {
+    // The v4 entry landed; an unusable v6 cidr is not reported as the whole
+    // outcome (the submitted list still gained the v4 route).
+    return v4Outcome;
+  }
+  return { config: v6Outcome.config, added: false, network: '', reason: v6Outcome.reason };
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +910,7 @@ export function withCaptureRoute(config: VpnTunnelConfig, target: string): Captu
   };
   const routes: VpnRouteConfig[] = config.routes.slice();
   routes.push(route);
-  const withRoute: VpnTunnelConfig = {
+  const withRoute: VpnTunnelConfig = copyV6TailFields({
     tunnelAddress: config.tunnelAddress,
     tunnelPrefixLength: config.tunnelPrefixLength,
     interfaceName: config.interfaceName,
@@ -684,9 +919,241 @@ export function withCaptureRoute(config: VpnTunnelConfig, target: string): Captu
     searchDomains: config.searchDomains,
     mtu: config.mtu,
     peerEndpoint: config.peerEndpoint
-  };
+  }, config);
   return { config: withRoute, added: true, target: address, reason: 'none' };
 }
+
+// --- S4 fix (2026-12-04): the v6 overlay NEXT HOP --------------------------
+//
+// OpenHarmony 7.0-Release `communication_netmanager_base` `network.cpp::
+// UpdateNewRoutes` writes `gateway.address` into the VPN route table (table 98)
+// UNCONDITIONALLY — it ignores `hasGateway` entirely — and the kernel
+// (`fib6_nh_init`) then rejects a next hop that is the local address
+// ("Gateway can not be a local address") or the unspecified address `::`
+// ("Invalid gateway address"). netd sends the netlink message without reading
+// the ACK, so the failure is SILENT and table 98 simply ends up without a v6
+// route. The official Android/iOS VPN route APIs carry no gateway at all
+// (on-link) and this platform cannot express that, so the only expressible
+// next hop that both survives the kernel checks and stays inside the tunnel is
+// a NON-LOCAL address of the tunnel /64: `<network>::1` — or `<network>::2`
+// when the tunnel's own address is exactly `::1`.
+//
+// This is a LOCAL, minimal IPv6 parser/formatter (same acceptance as the
+// self-check's pure module — 1..4 hex digits per group, one `::`, no zone id,
+// no embedded IPv4). It is a local copy for the same reason as
+// parseIpv4Octets above: this module stays import-free for the host fixtures.
+function v6HexPart(text: string): number | null {
+  if (text.length === 0 || text.length > 4) {
+    return null;
+  }
+  let value: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    let digit: number = -1;
+    if (code >= 0x30 && code <= 0x39) {
+      digit = code - 0x30;
+    } else if (code >= 0x61 && code <= 0x66) {
+      digit = code - 0x61 + 10;
+    }
+    if (digit < 0) {
+      return null;
+    }
+    value = (value << 4) | digit;
+  }
+  return value & 0xffff;
+}
+
+function parseV6Address(text: string): number[] | null {
+  const value: string = text.trim().toLowerCase();
+  if (value.length === 0 || value.indexOf('%') >= 0 || value.indexOf('.') >= 0) {
+    return null;
+  }
+  if (value === '::') {
+    return [0, 0, 0, 0, 0, 0, 0, 0];
+  }
+  const halves: string[] = value.split('::');
+  if (halves.length > 2) {
+    return null;
+  }
+  const head: string[] = halves[0].length > 0 ? halves[0].split(':') : [];
+  let tail: string[] = [];
+  if (halves.length === 2) {
+    tail = halves[1].length > 0 ? halves[1].split(':') : [];
+  }
+  if (halves.length === 1 && head.length !== 8) {
+    return null;
+  }
+  const groups: number[] = [];
+  for (let i = 0; i < head.length; i++) {
+    const group: number | null = v6HexPart(head[i]);
+    if (group === null) {
+      return null;
+    }
+    groups.push(group);
+  }
+  if (halves.length === 2) {
+    const zeros: number = 8 - head.length - tail.length;
+    if (zeros < 1) {
+      return null;
+    }
+    for (let i = 0; i < zeros; i++) {
+      groups.push(0);
+    }
+    for (let i = 0; i < tail.length; i++) {
+      const group: number | null = v6HexPart(tail[i]);
+      if (group === null) {
+        return null;
+      }
+      groups.push(group);
+    }
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+// RFC 5952-ish rendering: lowercase, no leading zeros, longest zero run >= 2
+// compressed. Only used for the next-hop text and comparisons.
+function formatV6Groups(groups: number[]): string {
+  let bestStart: number = -1;
+  let bestLen: number = 0;
+  let i: number = 0;
+  while (i < 8) {
+    if (groups[i] !== 0) {
+      i++;
+      continue;
+    }
+    let j: number = i;
+    while (j < 8 && groups[j] === 0) {
+      j++;
+    }
+    if (j - i > bestLen) {
+      bestStart = i;
+      bestLen = j - i;
+    }
+    i = j;
+  }
+  const hex: string[] = [];
+  for (let g = 0; g < 8; g++) {
+    hex.push((groups[g] & 0xffff).toString(16));
+  }
+  if (bestLen < 2) {
+    return hex.join(':');
+  }
+  return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLen).join(':')}`;
+}
+
+function maskV6Groups(groups: number[], prefix: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    const base: number = i * 16;
+    if (prefix <= base) {
+      out.push(0);
+    } else if (prefix >= base + 16) {
+      out.push(groups[i] & 0xffff);
+    } else {
+      const keep: number = prefix - base;
+      const mask: number = (0xffff << (16 - keep)) & 0xffff;
+      out.push(groups[i] & mask);
+    }
+  }
+  return out;
+}
+
+function v6PrefixLengthOf(text: string): number {
+  if (text.length === 0 || text.length > 3) {
+    return -1;
+  }
+  for (let i = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) {
+      return -1;
+    }
+  }
+  const value: number = Number(text);
+  return value <= 128 ? value : -1;
+}
+
+function sameV6Text(a: string, b: string): boolean {
+  const groupsA: number[] | null = parseV6Address(a);
+  const groupsB: number[] | null = parseV6Address(b);
+  if (groupsA !== null && groupsB !== null) {
+    return formatV6Groups(groupsA) === formatV6Groups(groupsB);
+  }
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+// The v6 overlay next hop (see the block comment above): a NON-LOCAL address
+// inside the tunnel /64. '' when the config cannot yield one (no cidr/address,
+// unparseable text, a /128 route with no host room, or a /127 whose only host
+// address IS the tunnel address).
+export function v6OverlayGatewayOf(config: VpnTunnelConfig): string {
+  const cidr: string = typeof config.ownV6Cidr === 'string' ? config.ownV6Cidr : '';
+  const tunnel: string = typeof config.tunnelAddressV6 === 'string' ? config.tunnelAddressV6 : '';
+  const rawPrefix: number | undefined = config.tunnelPrefixLengthV6;
+  const tunnelPrefix: number = typeof rawPrefix === 'number' &&
+    Number.isInteger(rawPrefix) && rawPrefix >= 0 && rawPrefix <= 128
+    ? rawPrefix : -1;
+  let network: string = '';
+  let prefix: number = -1;
+  const slashAt: number = cidr.indexOf('/');
+  if (slashAt > 0 && slashAt < cidr.length - 1) {
+    const parsedPrefix: number = v6PrefixLengthOf(cidr.substring(slashAt + 1));
+    if (parsedPrefix >= 0) {
+      network = cidr.substring(0, slashAt);
+      prefix = parsedPrefix;
+    }
+  }
+  if (network.length === 0 && tunnel.length > 0) {
+    network = tunnel;
+    prefix = tunnelPrefix;
+  }
+  if (network.length === 0 || prefix < 0 || prefix >= 128) {
+    return '';
+  }
+  const groups: number[] | null = parseV6Address(network);
+  if (groups === null) {
+    return '';
+  }
+  const masked: number[] = maskV6Groups(groups, prefix);
+  const candidate: number[] = masked.slice();
+  candidate[7] = candidate[7] | 1;
+  const gateway: string = formatV6Groups(candidate);
+  if (tunnel.length > 0 && sameV6Text(gateway, tunnel)) {
+    // The tunnel address IS <network>::1: step to ::2 (a host bit only while
+    // the prefix leaves bit 126 free).
+    if (prefix >= 127) {
+      return '';
+    }
+    const alt: number[] = masked.slice();
+    alt[7] = alt[7] | 2;
+    return formatV6Groups(alt);
+  }
+  return gateway;
+}
+
+// S4 (IPv6 overlay) — 2026-12-04 device trial: ON-LINK v6 overlay routes.
+//
+// Device evidence that motivated it: NetManager already registered the VPN
+// network's v6 address and its connected /64 route (the read-back shows them),
+// yet the application's own v6 traffic never entered the TUN (a browser fetch
+// of fd2a:…:dead:beef produced ZERO v6 frames while the v4 control did), and
+// the platform logged, at create time, "No same IPv6 address found and route
+// not removed, remove IPv6 route by family". The one variable the shell still
+// controls is the ROUTE SHAPE: the previous mapping declared every overlay v6
+// route with a next hop (gateway = the v6 tunnel address). This constant
+// switches every NON-excluded family-2 overlay route to the ON-LINK shape:
+// `hasGateway: false` + the unspecified address `::` (NetAddress is a required
+// field, so it is filled with the unspecified address, family 2).
+//
+// Scope: v4 routes and v6 EXCLUSION routes keep their ORIGINAL gateway and
+// family (H3③ — the endpoint-freeze map predates the overlay). Set this to
+// false for a one-line rollback to the gateway-bearing mapping.
+//
+// 2026-12-04 真机：on-link 形态同样不使应用 v6 流量进入 VPN（见
+// docs/ipv6-overlay-design.md §3.7.2），故恢复带网关形态以与 v4 路由形状一致。
+// 恢复后的“带网关”不是隧道地址本身：netmanager 无条件把 gateway.address 当
+// 下一跳装进 table 98，内核拒绝本机地址与 `::`，所以下一跳取
+// `v6OverlayGatewayOf(config)`（隧道 /64 内一个非本机地址，见上方 fix 段）。
+export const V6_OVERLAY_ROUTE_ON_LINK: boolean = false;
 
 // Maps the client configuration onto the platform VpnConfig exactly in the
 // spike-verified MR4 field shapes. Non-excluded routes omit isExcludedRoute
@@ -710,24 +1177,83 @@ export function buildPlatformVpnConfig(config: VpnTunnelConfig,
     address: { address: config.tunnelAddress, family: 1 },
     prefixLength: config.tunnelPrefixLength
   };
+  // S3 (IPv6 overlay): the SECOND LinkAddress exists ONLY when the config
+  // carries a usable v6 interface address + prefix. `isIPv6Accepted` is the
+  // SDK's explicit IPv6 declaration (default false) and is set together with
+  // it. No v6 input => addresses stays one entry and no new key appears
+  // anywhere.
+  const addresses: vpnExtension.LinkAddress[] = [address];
+  let v6AddressAccepted: boolean = false;
+  // Narrowed once (see the applyNetworkConfig note): the same typed locals
+  // decide the second LinkAddress and whether the config is in v6 mode.
+  const v6TunnelAddress: string =
+    typeof config.tunnelAddressV6 === 'string' ? config.tunnelAddressV6 : '';
+  const rawV6Prefix: number | undefined = config.tunnelPrefixLengthV6;
+  const v6TunnelPrefix: number = typeof rawV6Prefix === 'number' &&
+    Number.isInteger(rawV6Prefix) && rawV6Prefix >= 0 && rawV6Prefix <= 128
+    ? rawV6Prefix : -1;
+  if (v6TunnelAddress.length > 0 && v6TunnelPrefix >= 0) {
+    const addressV6: vpnExtension.LinkAddress = {
+      address: { address: v6TunnelAddress, family: 2 },
+      prefixLength: v6TunnelPrefix
+    };
+    addresses.push(addressV6);
+    v6AddressAccepted = true;
+  }
+  // S4 fix (2026-12-04): the v6 overlay next hop, computed ONCE. netmanager
+  // passes `gateway.address` to table 98 as the next hop regardless of
+  // `hasGateway`, and the kernel rejects a local address or `::` as a gateway —
+  // so every overlay v6 route below uses an in-/64 NON-LOCAL address.
+  const overlayV6Gateway: string = v6OverlayGatewayOf(config);
   const routes: vpnExtension.RouteInfo[] = [];
   for (let i = 0; i < config.routes.length; i++) {
     const routeConfig: VpnRouteConfig = config.routes[i];
     // N2-H: an IPv6 exclusion destination (a /128 freeze of a v6 endpoint)
-    // must carry family 2 (NetAddress family: 1 = IPv4 default, 2 = IPv6);
-    // every existing route shape stays family 1.
-    const destinationFamily: number = routeConfig.destination.indexOf(':') >= 0 ? 2 : 1;
+    // must carry family 2 (NetAddress family: 1 = IPv4 default, 2 = IPv6).
+    // S3: an explicit `family` now wins; the historical "destination text
+    // contains ':'" rule stays as the fallback for every entry without it.
+    const destinationFamily: number = routeFamilyOf(routeConfig);
+    // S3 R5 — two v6 route classes, TWO different mappings:
+    //  * EXCLUDED routes keep the ORIGINAL gateway and its family (today's
+    //    literal `family: 1`): the endpoint-freeze set predates the overlay,
+    //    and re-familising it would change the off-state v6 exclusion shape
+    //    (H3③). The same holds for `hasGateway`.
+    //  * OVERLAY routes (non-excluded) with family 2 take
+    //    `v6OverlayGatewayOf(config)` — a NON-LOCAL address inside the tunnel
+    //    /64 (`<network>::1`, or `::2` when the tunnel address is `::1`) —
+    //    with family 2 and `hasGateway: true`. The fix (2026-12-04): netmanager
+    //    writes gateway.address into table 98 as the next hop regardless of
+    //    hasGateway, and the kernel rejects a local address / `::` as gateway,
+    //    so neither the tunnel address nor `::` can be used. While
+    //    V6_OVERLAY_ROUTE_ON_LINK is true the on-link shape (`hasGateway:
+    //    false`, gateway `::`) stays available as a one-constant experiment.
+    const excluded: boolean = routeConfig.isExcludedRoute === true;
+    let gatewayAddress: string = routeConfig.gateway;
+    let gatewayFamily: number = 1;
+    let hasGateway: boolean = routeConfig.hasGateway;
+    if (!excluded && destinationFamily === 2) {
+      gatewayFamily = 2;
+      if (V6_OVERLAY_ROUTE_ON_LINK) {
+        gatewayAddress = '::';
+        hasGateway = false;
+      } else if (overlayV6Gateway.length > 0) {
+        gatewayAddress = overlayV6Gateway;
+        hasGateway = true;
+      } else if (v6TunnelAddress.length > 0) {
+        gatewayAddress = v6TunnelAddress;
+      }
+    }
     const route: vpnExtension.RouteInfo = {
       interface: config.interfaceName,
       destination: {
         address: { address: routeConfig.destination, family: destinationFamily },
         prefixLength: routeConfig.prefixLength
       },
-      gateway: { address: routeConfig.gateway, family: 1 },
-      hasGateway: routeConfig.hasGateway,
+      gateway: { address: gatewayAddress, family: gatewayFamily },
+      hasGateway: hasGateway,
       isDefaultRoute: routeConfig.isDefaultRoute
     };
-    if (routeConfig.isExcludedRoute) {
+    if (excluded) {
       route.isExcludedRoute = true;
     }
     routes.push(route);
@@ -740,7 +1266,7 @@ export function buildPlatformVpnConfig(config: VpnTunnelConfig,
   // empty array; every ordinary config keeps at least the deployment default
   // (`8.8.8.8`), so its byte shape is unchanged.
   const vpnConfig: vpnExtension.VpnConfig = {
-    addresses: [address],
+    addresses: addresses,
     routes: routes
   };
   if (config.dnsServers.length > 0) {
@@ -750,6 +1276,17 @@ export function buildPlatformVpnConfig(config: VpnTunnelConfig,
     vpnConfig.searchDomains = config.searchDomains.slice();
   }
   vpnConfig.mtu = config.mtu;
+  // S3: declared only for a submitted v6 interface address (tail position
+  // keeps every pre-S3 key where it was).
+  if (v6AddressAccepted) {
+    vpnConfig.isIPv6Accepted = true;
+    // S4 fix (2026-12-04): netmanager's ParseAddrRouteParams overwrites
+    // `isAcceptIPv4_` with the LAST address' family flag, so declaring only
+    // `isIPv6Accepted` leaves the IPv4 flag at false (the VPN would accept v6
+    // only). Declare the v4 flag explicitly whenever a v6 interface address is
+    // submitted; the v4-only / off path never sets it (byte shape unchanged).
+    vpnConfig.isIPv4Accepted = true;
+  }
   // S2 (see the doc comment): present ONLY when a non-empty list was passed.
   if (blockedApplications !== undefined && blockedApplications.length > 0) {
     vpnConfig.blockedApplications = blockedApplications;
@@ -758,4 +1295,186 @@ export function buildPlatformVpnConfig(config: VpnTunnelConfig,
     vpnConfig.trustedApplications = trustedApplications;
   }
   return vpnConfig;
+}
+
+// ---------------------------------------------------------------------------
+// S3 (IPv6 overlay): v6 probe, v4-only fallback and small predicates.
+// ---------------------------------------------------------------------------
+
+// The v6-overlay platform probe (diag ticket `v6_overlay_probe`, default
+// false; NetBirdVpnExtensionAbility owns the switch and logs the lines). The
+// values are deliberately obvious test literals — an address inside
+// fd00::/8 (ULA) and a destination that is NOT the probe address's own /64,
+// so the platform's auto-generated connected route cannot be mistaken for the
+// explicitly submitted one. FIRST ROUND: no `::/0` (a v6 default route over a
+// data plane that cannot carry v6 would black-hole all device v6 traffic).
+export const V6_PROBE_ADDRESS: string = 'fdff::1';
+export const V6_PROBE_PREFIX_LENGTH: number = 64;
+export const V6_PROBE_ROUTE_DESTINATION: string = 'fdff:ffff::';
+export const V6_PROBE_ROUTE_PREFIX_LENGTH: number = 64;
+export const V6_PROBE_ROUTE_SOURCE: string = 'v6-probe';
+
+// Does this config carry ANY v6 tunnel input? (The four tail fields are the
+// only v6 inputs; an existing v6 EXCLUSION route alone is pre-S3 behaviour and
+// must not count — it must not change a single log line or platform byte.)
+export function hasV6Config(config: VpnTunnelConfig): boolean {
+  return config.tunnelAddressV6 !== undefined ||
+    config.tunnelPrefixLengthV6 !== undefined ||
+    config.ownV6Cidr !== undefined ||
+    config.v6Gen !== undefined;
+}
+
+// The number of v6 OVERLAY routes actually submitted (non-excluded entries
+// whose family resolves to 2 — the `::/0` pair included). Exclusions are the
+// separate endpoint-freeze map and are not counted here.
+export function v6OverlayRouteCount(config: VpnTunnelConfig): number {
+  let count: number = 0;
+  for (let i = 0; i < config.routes.length; i++) {
+    const route: VpnRouteConfig = config.routes[i];
+    if (route.isExcludedRoute !== true && routeFamilyOf(route) === 2) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// S4 (IPv6 overlay): the declared v6 OVERLAY routes of the config the shell is
+// about to submit — the capture self-check's target set (one probe destination
+// per entry). Same predicate as v6OverlayRouteCount (non-excluded + family 2);
+// endpoint exclusions are NOT probed (they are the freeze map, not overlay
+// forwarding), and the `::/0` exit pair entry IS probed (it is the one route
+// that must capture a v6 default destination). `network` is the destination
+// text exactly as submitted (`fd2a:…::` without the slash form), so the caller
+// can pair it with `prefixLength`.
+export interface V6OverlayRouteEntry {
+  network: string;
+  prefixLength: number;
+}
+
+export function v6OverlayRoutes(config: VpnTunnelConfig): V6OverlayRouteEntry[] {
+  const out: V6OverlayRouteEntry[] = [];
+  for (let i = 0; i < config.routes.length; i++) {
+    const route: VpnRouteConfig = config.routes[i];
+    if (route.isExcludedRoute === true || routeFamilyOf(route) !== 2) {
+      continue;
+    }
+    out.push({ network: route.destination, prefixLength: route.prefixLength });
+  }
+  return out;
+}
+
+// Merge the v6 probe into `config` (S3 §3.7, independent non-gate diagnostic).
+// Pure and idempotent: the probe address/prefix replace whatever v6 address
+// the config carried (the probe is an isolated one-shot diagnosis, never a
+// production dual-stack configuration) and the ONE probe route is appended
+// once. It never adds a `::/0`.
+export function withV6ProbeConfig(config: VpnTunnelConfig): VpnTunnelConfig {
+  const routes: VpnRouteConfig[] = config.routes.slice();
+  let present: boolean = false;
+  for (let i = 0; i < routes.length; i++) {
+    if (routes[i].destination === V6_PROBE_ROUTE_DESTINATION &&
+      routes[i].prefixLength === V6_PROBE_ROUTE_PREFIX_LENGTH &&
+      routeFamilyOf(routes[i]) === 2) {
+      present = true;
+      break;
+    }
+  }
+  if (!present) {
+    const probe: VpnRouteConfig = {
+      destination: V6_PROBE_ROUTE_DESTINATION,
+      prefixLength: V6_PROBE_ROUTE_PREFIX_LENGTH,
+      gateway: V6_PROBE_ADDRESS,
+      hasGateway: true,
+      isDefaultRoute: false,
+      isExcludedRoute: false,
+      family: 2,
+      source: V6_PROBE_ROUTE_SOURCE
+    };
+    routes.push(probe);
+  }
+  const probed: VpnTunnelConfig = {
+    tunnelAddress: config.tunnelAddress,
+    tunnelPrefixLength: config.tunnelPrefixLength,
+    interfaceName: config.interfaceName,
+    routes: routes,
+    dnsServers: config.dnsServers,
+    searchDomains: config.searchDomains,
+    mtu: config.mtu,
+    peerEndpoint: config.peerEndpoint
+  };
+  copyV6TailFields(probed, config);
+  probed.tunnelAddressV6 = V6_PROBE_ADDRESS;
+  probed.tunnelPrefixLengthV6 = V6_PROBE_PREFIX_LENGTH;
+  return probed;
+}
+
+// H4 (no partial fallback): the v4-only rebuild source. Every v6 TAIL field
+// is removed and every v6 desired route (explicit family 2, or the legacy
+// ':' inference) is filtered out — the v6 interface address, the v6 subnet
+// route, `::/0` AND any v6 overlay route the map rendered. Everything else is
+// copied verbatim, so applying this snapshot yields the exact pre-S3 v4
+// configuration (byte-identical to the off-state baseline).
+export function withoutV6NetworkConfig(net: CoreNetworkConfig): CoreNetworkConfig {
+  const out: CoreNetworkConfig = { available: net.available };
+  if (net.reason !== undefined) { out.reason = net.reason; }
+  if (net.serial !== undefined) { out.serial = net.serial; }
+  if (net.address !== undefined) { out.address = net.address; }
+  if (net.address_prefix_len !== undefined) { out.address_prefix_len = net.address_prefix_len; }
+  if (net.interface_dns !== undefined) { out.interface_dns = net.interface_dns; }
+  if (net.routes !== undefined && net.routes !== null) {
+    const v4Routes: CoreRouteEntry[] = [];
+    for (let i = 0; i < net.routes.length; i++) {
+      const route: CoreRouteEntry = net.routes[i];
+      const explicitFamily: number | undefined = route.family;
+      const family: number = explicitFamily === 1 || explicitFamily === 2
+        ? explicitFamily
+        : (route.network.indexOf(':') >= 0 ? 2 : 1);
+      if (family !== 2) {
+        v4Routes.push(route);
+      }
+    }
+    out.routes = v4Routes;
+  }
+  if (net.dns !== undefined) { out.dns = net.dns; }
+  if (net.peer_count !== undefined) { out.peer_count = net.peer_count; }
+  if (net.peers !== undefined) { out.peers = net.peers; }
+  if (net.default_route !== undefined) { out.default_route = net.default_route; }
+  if (net.signal !== undefined) { out.signal = net.signal; }
+  if (net.stuns !== undefined) { out.stuns = net.stuns; }
+  if (net.fqdn !== undefined) { out.fqdn = net.fqdn; }
+  if (net.mtu !== undefined) { out.mtu = net.mtu; }
+  return out;
+}
+
+// H4 (the recreate leg's in-place fallback): the TUNNEL-CONFIG-layer form of
+// withoutV6NetworkConfig. The recreate leg's `merged` has already been through
+// the shared merge + pipeline (default-route gate, tunnel-subnet route, probe),
+// so stripping the four v6 tail fields and every NON-EXCLUDED family-2 route
+// leaves EXACTLY the list that same pipeline would have produced from
+// `applyNetworkConfig(base, withoutV6NetworkConfig(net))`: nothing else in the
+// pipeline reads a v6 field, and every v4/exclusion entry is kept verbatim.
+// (run-v6-overlay V7 pins that equivalence byte for byte.)
+// Existing v6 EXCLUSION entries (endpoint freezes) are NOT touched: they are
+// pre-S3 behaviour and must survive the degradation (H3③).
+export function withoutV6Config(config: VpnTunnelConfig): VpnTunnelConfig {
+  const routes: VpnRouteConfig[] = [];
+  for (let i = 0; i < config.routes.length; i++) {
+    const route: VpnRouteConfig = config.routes[i];
+    if (route.isExcludedRoute !== true && routeFamilyOf(route) === 2) {
+      continue; // v6 overlay route (v6 subnet / ::/0 / probe): no residual entry
+    }
+    routes.push(route);
+  }
+  const out: VpnTunnelConfig = {
+    tunnelAddress: config.tunnelAddress,
+    tunnelPrefixLength: config.tunnelPrefixLength,
+    interfaceName: config.interfaceName,
+    routes: routes,
+    dnsServers: config.dnsServers,
+    searchDomains: config.searchDomains,
+    mtu: config.mtu,
+    peerEndpoint: config.peerEndpoint
+  };
+  // The four v6 tail fields are deliberately NOT copied.
+  return out;
 }

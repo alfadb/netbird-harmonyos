@@ -542,8 +542,12 @@ try {
   // this check exists to protect is unchanged: every rail info row is the STACKED
   // label-above-value shape, never a fixed-label-column Row, so no value can be
   // squeezed into a mid-word break.
-  check('rows: the rail\'s three RailInfoRows are the stacked component, phone-only pair',
-    (PAGE.match(/RailInfoRow\(\{/g) ?? []).length === 3 &&
+  // rule-change: IPv6 overlay S3 — the rail gains a FOURTH RailInfoRow, the
+  // display-only 「NetBird IPv6」 anchor rendered only when the core published a
+  // v6 overlay address (same stacked component, no copy mark).
+  check('rows: the rail\'s four RailInfoRows are the stacked component, phone-only pair ' +
+    '(rule-change: IPv6 overlay S3)',
+    (PAGE.match(/RailInfoRow\(\{/g) ?? []).length === 4 &&
     PAGE.includes('struct RailInfoRow {') &&
     PAGE.includes('if (!this.wideLayout()) {') &&
     PAGE.includes('if (this.wideLayout() && this.railTrafficRowVisible()) {'));

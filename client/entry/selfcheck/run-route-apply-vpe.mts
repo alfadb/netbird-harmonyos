@@ -1401,13 +1401,32 @@ try {
     consumer.slice(guardAt, setterAt).indexOf('await') < 0 &&
     consumer.slice(guardAt, setterAt).indexOf('loadRouteSelection(') < 0,
     `${guardAt}/${setterAt}/${recreateAt}`);
-  check('P3 only the user path passes the second argument, and the three pre-existing ' +
-    'automatic call sites are unchanged',
-    extSource.split('performControlledRecreate(').length === 6 &&
+  // rule-change: IPv6 overlay S3 — the H4 v4-only fallback reuses this SAME
+  // recreate path, so a FOURTH automatic call site now exists (the rejected
+  // first v6 create). The pre-existing three automatic sites and the user
+  // path are unchanged; the new one passes no ACK kind (its `auto` default).
+  // rule-change: IPv6 overlay S4 — the runtime IPv6 product switch reuses the
+  // SAME controlled-recreate path too (reason 'v6-switch'), reported as the
+  // USER's existing ACK kind ('user', no automatic budget): a FIFTH call site,
+  // and again no third call form. The switch's fail branch retries the SAME
+  // fallback call once the initial generation settles, so the syntactic
+  // occurrence count grows by two on top of the pre-existing seven.
+  check('P3 only the user path and the v6-rejection fallback pass an explicit ACK kind, and ' +
+    'the pre-existing automatic call sites are unchanged (rule-change: IPv6 overlay S3)',
+    extSource.split('performControlledRecreate(').length === 10 &&
     extSource.indexOf('this.performControlledRecreate(decision.reason).then(') > 0 &&
     extSource.indexOf('this.performControlledRecreate(status.recreate.reason).catch(') > 0 &&
     extSource.indexOf('this.performControlledRecreate(`vpn-iface-lost:${source}`).catch(') > 0 &&
-    extSource.indexOf("`route-apply:${requestId}`, 'user', acked);") > 0);
+    // rule-change: IPv6 overlay S3 — the H4 v6-rejection fallback passes its own
+    // budget-exempt ACK kind ('v6-fallback'), and the recreate leg can switch
+    // to that SAME kind in place when a v6 create() is rejected.
+    extSource.indexOf("this.performControlledRecreate(\n" +
+      "      'v6-platform-rejected', V6_FALLBACK_ACK_KIND)") > 0 &&
+    extSource.indexOf("const V6_FALLBACK_ACK_KIND: string = 'v6-fallback';") > 0 &&
+    extSource.indexOf('ackKind = V6_FALLBACK_ACK_KIND;') > 0 &&
+    extSource.indexOf("`route-apply:${requestId}`, 'user', acked);") > 0 &&
+    // rule-change: IPv6 overlay S4 — the switch leg is the FIFTH call site.
+    extSource.indexOf("this.performControlledRecreate('v6-switch', 'user')") > 0);
   check('P4 the ACK kind is explicit at BOTH legs (initial / the recreate leg\'s ackKind)',
     extSource.includes("connectorRouteSetApplied(routes, false, 'initial', dns)") &&
     extSource.includes('connectorRouteSetApplied(routeNetworks, true, ackKind, appliedDns)'));

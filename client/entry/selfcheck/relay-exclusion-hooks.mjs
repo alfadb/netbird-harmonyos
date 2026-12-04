@@ -40,6 +40,24 @@
 
 const EMPTY = 'data:text/javascript,export%20default%20%7B%7D%3B';
 
+// The two REAL S4 sibling modules (product switch store + pure capture self-
+// check) are staged lazily, byte-identically, from the shipped sources.
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin, dirname as pathDirname } from 'node:path';
+import { fileURLToPath as hookFileUrl, pathToFileURL as hookPathUrl } from 'node:url';
+const V6_STAGE_DIR = pathJoin(tmpdir(), 'nb-v6-selfcheck-hook-modules');
+function stageV6Module(name) {
+  const target = pathJoin(V6_STAGE_DIR, name + '.ts');
+  // Overwritten on EVERY run: a stale temp copy from an earlier checkout must
+  // never be what the fixture links against.
+  mkdirSync(V6_STAGE_DIR, { recursive: true });
+  const source = pathJoin(pathDirname(hookFileUrl(import.meta.url)),
+    '..', 'src', 'main', 'ets', 'vpnextensionability', name + '.ets');
+  writeFileSync(target, readFileSync(source)); // byte-identical real module
+  return hookPathUrl(target).href;
+}
+
 const HILOG = 'data:text/javascript,' + encodeURIComponent(
   'function fmt(f, a) { if (!a || a.length === 0) { return String(f); }\n' +
   '  let i = 0;\n' +
@@ -113,6 +131,12 @@ const CORE = 'data:text/javascript,' + encodeURIComponent(
   '    const s = globalThis.__NB_FAKE_STATUS;\n' +
   '    return typeof s === "string" ? s : JSON.stringify(s === undefined ? {} : s);\n' +
   '  },\n' +
+  // S4 (IPv6 overlay, 2026-12-04 device evidence): this suite never drives a v6
+  // generation, so the status read-back is the no-evidence shape. An accidental
+  // v6 self-check therefore ends in the H4 fallback instead of faking a pass;
+  // the retired native probe export has no stub any more.
+  '  connectorV6NoRoute: () => JSON.stringify({ dst: null, count: 0, own_v6: "",\n' +
+  '    addr_seen: null, targets: [], probe_unavailable: null }),\n' +
   // Explicit logout (2026-10-01): same loud-refusal rule — these suites never
   // write a `netbird-logout` ticket, so the poll never reaches the seam.
   '  connector_logout: () => JSON.stringify({ ok: false, error: "no-connector",\n' +
@@ -392,6 +416,9 @@ export function resolve(specifier, context, next) {
   }
   if (Object.prototype.hasOwnProperty.call(STUBS, specifier)) {
     return { url: STUBS[specifier], shortCircuit: true };
+  }
+  if (specifier === './NetBirdV6SelfCheck' || specifier === './NetBirdIpv6Store') {
+    return { url: stageV6Module(specifier.slice(2)), shortCircuit: true };
   }
   if (Object.prototype.hasOwnProperty.call(SHIMS, specifier) &&
     context.parentURL !== undefined) {

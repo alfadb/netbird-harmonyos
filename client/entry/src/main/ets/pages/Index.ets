@@ -78,6 +78,15 @@ import { ACCOUNT_MODE_ACCOUNT, ACCOUNT_MODE_FILE_NAME, ACCOUNT_MODE_SETUP_KEY,
   parseAuthMode } from '../login/NetBirdAccountMode';
 import { buildConnectorConfigJson, readPackagedCaRootsPem } from '../vpnextensionability/NetBirdConnector';
 import type { DeviceConfigFile } from '../vpnextensionability/NetBirdConnector';
+// S4 (IPv6 overlay, D2): the experimental switch. The page persists the switch
+// through its OWN store and rings the VPE's runtime-toggle doorbell with the
+// SAME retained-document discipline as the route-apply request — the page never
+// talks to the connector itself (the UI process holds none). The status line
+// wording comes from the pure self-check module, which also owns the published
+// state vocabulary.
+import { loadIpv6OverlayEnabled, saveIpv6OverlayEnabled,
+  writeIpv6SwitchRequest } from '../vpnextensionability/NetBirdIpv6Store';
+import { v6StateText } from '../vpnextensionability/NetBirdV6SelfCheck';
 // 诊断（2026-10-05 日志导出增量）：本页只发安全事件（事件名 + 计数），绝不带
 // Setup Key / 服务器地址 / 配置内容；日志导出的文件系统与上限逻辑全在
 // NetBirdLogExport 里，本页只取结果并如实渲染。
@@ -345,11 +354,27 @@ interface DetailDefaultRouteView {
 interface DetailNetworkView {
   available: boolean;
   prefix: string | null;
+  // S3 (IPv6 overlay): the own v6 overlay address with its prefix, or null
+  // when the core published none (the UI then renders NO v6 row at all).
+  prefix_v6: string | null;
   interface_dns: string | null;
   dns_servers: DetailDnsView[];
   routes: DetailRouteView[];
   default_route: DetailDefaultRouteView | null;
   signal_uri: string | null;
+}
+
+// S4 (IPv6 overlay, D2/C): the published v6 section — the experimental switch,
+// the core's v6 generation and the capture self-check verdict. Mirrors
+// NetBirdUiModel.UiV6Status; read LENIENTLY (an older document omits the whole
+// section and the page then renders no IPv6 status row at all).
+interface DetailV6View {
+  enabled: boolean;
+  generation: number;
+  state: string;
+  reason: string;
+  routes: number;
+  captured: number;
 }
 
 interface DetailTrafficView {
@@ -424,6 +449,29 @@ function readNetworkView(raw: Object | null | undefined): DetailNetworkView | nu
     return null;
   }
   return raw as DetailNetworkView;
+}
+
+function readV6View(raw: Object | null | undefined): DetailV6View | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const view: DetailV6View = raw as DetailV6View;
+  if (typeof view.state !== 'string' || view.state.length === 0) {
+    return null; // a malformed section is "no status", never a fabricated 关
+  }
+  // Build a FRESH view with every field type-checked: an older/foreign writer
+  // must never hand the wording helper an undefined reason or a NaN count.
+  const fresh: DetailV6View = {
+    enabled: view.enabled === true,
+    generation: typeof view.generation === 'number' && Number.isInteger(view.generation)
+      ? view.generation : -1,
+    state: view.state,
+    reason: typeof view.reason === 'string' ? view.reason : '',
+    routes: typeof view.routes === 'number' && Number.isFinite(view.routes) ? view.routes : 0,
+    captured: typeof view.captured === 'number' && Number.isFinite(view.captured)
+      ? view.captured : 0
+  };
+  return fresh;
 }
 
 function readTrafficView(raw: Object | null | undefined): DetailTrafficView | null {
@@ -870,7 +918,15 @@ function dnsServersText(network: DetailNetworkView): string {
 // EVERY route as its own row — the detail page must not silently hide routes
 // beyond the old 8-entry summary.
 function routeLine(route: DetailRouteView): string {
-  return route.is_default === true ? `${route.network}（默认路由）` : route.network;
+  if (route.is_default !== true) {
+    return route.network;
+  }
+  // 出口节点成对接管两族默认路由（同进同出）：0.0.0.0/0 标成 IPv4+IPv6，
+  // 单列的 ::/0 明确标 IPv6，二者不再共用「默认路由」一个称呼。
+  const isV6: boolean = typeof route.network === 'string' && route.network.indexOf(':') >= 0;
+  return isV6
+    ? `${route.network}（默认路由（IPv6））`
+    : `${route.network}（默认路由（IPv4+IPv6））`;
 }
 
 function routesText(network: DetailNetworkView): string {
@@ -903,7 +959,7 @@ function defaultRouteText(network: DetailNetworkView): string {
     return UNKNOWN_CORE;
   }
   if (gate.allowed === true) {
-    return '已下发（0.0.0.0/0 默认路由）';
+    return '已下发（默认路由（IPv4+IPv6））';
   }
   const reason: string = typeof gate.reason === 'string' && gate.reason.length > 0
     ? gate.reason : '核心未给出原因';
@@ -1925,6 +1981,12 @@ struct Index {
   // and this page mirrors that fact into the state before every decision.
   @State bgKeepAliveEnabled: boolean = KEEP_ALIVE_DEFAULT_ENABLED;
   private bgKeepAliveState: KeepAlivePolicyState = keepAliveInitialState();
+  // ---- S4（IPv6 overlay，实验性，D2 默认关）----------------------------------
+  // 开关值 = 持久化文件里的那一个布尔（两个进程共享 filesDir）；页面上任何时刻
+  // 只渲染这个值，连接中的运行时更改通过 VPE 的请求文档生效（VPE 是唯一持有
+  // connector 的进程）。状态文字来自发布文档的 v6 段，不在这里自行推断。
+  @State ipv6OverlayEnabled: boolean = false;
+  private ipv6RequestSeq: number = 0;
   // ---- 诊断日志导出（设置 → 诊断日志）--------------------------------------
   // ONE user action at a time: the busy latch disables the button AND is
   // re-checked at the handler, so a double tap cannot start two exports.
@@ -1991,6 +2053,7 @@ struct Index {
     }
     this.readVersionInfo();
     this.loadKeepAliveSwitch();
+    this.loadIpv6OverlaySwitch();
     // 0.0.21（挂起长窗口后的恢复复查）：本页是唯一读状态文档的人，所以"进程又跑起来了"
     // 的信号只有一个落点——这里。两条来源（平台说长时任务重新活跃 / UIAbility
     // onForeground）都经适配层转发过来；注册在第一次轮询之前，免得冷启动时漏掉一次。
@@ -2885,6 +2948,76 @@ struct Index {
     this.syncKeepAlive(this.published);
   }
 
+  // ---- S4（IPv6 overlay，实验性，D2 默认关）----------------------------------
+  // 开关的存储值：打开页面时读一次；缺文件/损坏/版本不符 ⇒ 默认关（绝不弹错）。
+  private loadIpv6OverlaySwitch(): void {
+    loadIpv6OverlayEnabled(getContext(this).filesDir).then((enabled: boolean): void => {
+      this.ipv6OverlayEnabled = enabled;
+    }).catch((_error: Error): void => {
+      this.ipv6OverlayEnabled = false;
+    });
+  }
+
+  // 用户拨动开关：先落盘（两个进程共享的同一个布尔），再给 VPE 敲门（保留式请求
+  // 文档，VPE 在既有的 500 ms mailbox 节拍里读到后调用 connectorSetDisableIpv6；
+  // 需要重建时走既有的 controlled recreate）。连接中拨动 => 页面提示「重连后生效」，
+  // 直到发布文档的 v6 段与本页的值一致；未连接则下次连接生效。
+  private onIpv6OverlayToggle(isOn: boolean): void {
+    this.ipv6OverlayEnabled = isOn;
+    saveIpv6OverlayEnabled(getContext(this).filesDir, isOn).then((ok: boolean): void => {
+      if (!ok) {
+        hilog.warn(DOMAIN, TAG, 'UI_IPV6_SWITCH_STORE_FAILED|enabled=%{public}s', String(isOn));
+      }
+    }).catch((_error: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'UI_IPV6_SWITCH_STORE_FAILED|enabled=%{public}s', String(isOn));
+    });
+    if (this.ipv6SessionLive()) {
+      this.ipv6RequestSeq++;
+      const requestId: string = `ui-ipv6-${Date.now()}-${this.ipv6RequestSeq}`;
+      writeIpv6SwitchRequest(getContext(this).filesDir, requestId,
+        this.configuredUrl, isOn, Date.now()).then((ok: boolean): void => {
+        if (!ok) {
+          hilog.warn(DOMAIN, TAG, 'UI_IPV6_SWITCH_NOTIFY_FAILED|enabled=%{public}s', String(isOn));
+        }
+      }).catch((_error: Error): void => {
+        hilog.warn(DOMAIN, TAG, 'UI_IPV6_SWITCH_NOTIFY_FAILED|enabled=%{public}s', String(isOn));
+      });
+    }
+  }
+
+  private ipv6SessionLive(): boolean {
+    return this.published !== null && vpnActiveState(this.published.state);
+  }
+
+  // The published v6 section, read leniently (an older document has none).
+  private ipv6View(): DetailV6View | null {
+    return this.published !== null ? readV6View(this.published.v6) : null;
+  }
+
+  // 状态文字（关 / 已下发地址 / 已生效（路由已验证）/ 已回退（原因）…）。没有发布
+  // 文档时按持久化开关如实显示「关」或「已启用（连接后生效）」。
+  private ipv6StatusText(): string {
+    const view: DetailV6View | null = this.ipv6View();
+    if (view === null) {
+      return this.ipv6OverlayEnabled ? '已启用（连接后生效）' : '关';
+    }
+    return v6StateText(view.state, view.reason);
+  }
+
+  // 「重连后生效」提示：只有运行中的会话还没采纳本页的开关值时才出现。VPE 在
+  // 采纳（并重建）之后把 v6.enabled 发布成同一个值，提示随之消失 —— 这也是
+  // 关闭时「收敛」在界面上的可见证据。
+  private ipv6PendingNote(): string {
+    const view: DetailV6View | null = this.ipv6View();
+    if (view !== null && view.enabled === this.ipv6OverlayEnabled) {
+      return '';
+    }
+    if (this.ipv6SessionLive()) {
+      return '已保存，重连后生效';
+    }
+    return '';
+  }
+
   // ---- derived view state -------------------------------------------------
 
   private peersList(): UiPeerEntry[] {
@@ -3096,6 +3229,19 @@ struct Index {
     }
     rows.push({ label: '网络地图', value: network.available ? '可用' : '不可用' });
     rows.push({ label: '叠加地址', value: this.networkPrefixText(network) });
+    // S3 (IPv6 overlay): a second address line ONLY when the core published
+    // one — the off-state detail rows stay exactly as before.
+    const prefixV6: string = this.networkPrefixV6Text(network);
+    if (prefixV6.length > 0) {
+      rows.push({ label: 'NetBird IPv6', value: prefixV6 });
+    }
+    // S4 (D2/C): the IPv6 status line reuses the SAME S3 IPv6 identity slot.
+    // Rendered only when the extension published the v6 section (a pre-S4
+    // document has none — the detail rows then stay exactly as before).
+    const v6View: DetailV6View | null = this.ipv6View();
+    if (v6View !== null) {
+      rows.push({ label: 'IPv6 状态', value: v6StateText(v6View.state, v6View.reason) });
+    }
     rows.push({ label: '本机域名', value: this.ownFqdnText() });
     rows.push({
       label: '接口 DNS',
@@ -3133,6 +3279,12 @@ struct Index {
       return `${legacy}（核心未提供前缀）`;
     }
     return UNKNOWN_CORE;
+  }
+
+  // S3 (IPv6 overlay): the own v6 overlay address with the prefix the core
+  // assigned, or '' when it published none (the row is then not rendered).
+  private networkPrefixV6Text(network: DetailNetworkView): string {
+    return typeof network.prefix_v6 === 'string' ? network.prefix_v6 : '';
   }
 
   private legacyAddressText(): string {
@@ -3585,6 +3737,13 @@ struct Index {
   private homeAddressText(): string {
     return this.published !== null && this.published.address !== undefined &&
       this.published.address !== null ? this.published.address : '';
+  }
+
+  // S3 (IPv6 overlay): the same identity anchor for the v6 side. '' = no v6
+  // overlay address was published, so the rail renders no IPv6 row.
+  private homeAddressV6Text(): string {
+    const network: DetailNetworkView | null = this.networkView();
+    return network !== null ? this.networkPrefixV6Text(network) : '';
   }
 
   private homeFqdnText(): string {
@@ -5448,6 +5607,18 @@ struct Index {
               this.copyToClipboard(value);
             }
           })
+          // S3 (IPv6 overlay): the rail's second identity anchor, rendered
+          // ONLY when the core published a v6 overlay address — the rail's
+          // existing rows keep their exact text. Display-only: no copy mark
+          // (copyValue stays empty), but the SAME value budget the copyable
+          // rows use, so a long ULA address cannot run out of the card.
+          if (this.homeAddressV6Text().length > 0) {
+            RailInfoRow({
+              label: 'NetBird IPv6',
+              value: this.homeAddressV6Text(),
+              valueMaxWidth: railInfoValueTextWidthFor(this.widthVp)
+            })
+          }
           if (!this.wideLayout()) {
             RailInfoRow({
               label: '域名',
@@ -6993,6 +7164,9 @@ struct Index {
           // this off must be able to say so without credentials in place.
           this.sectionTitle('后台保活（实验）')
           this.keepAliveCard()
+          // ---- S4：IPv6 overlay（实验性，D2 默认关）----------------------------
+          this.sectionTitle('IPv6（实验性）')
+          this.ipv6SwitchCard()
           // ---- 关于 -----------------------------------------------------------
           this.sectionTitle('关于')
           Column({ space: 0 }) {
@@ -7157,10 +7331,10 @@ struct Index {
       // 0.0.52: the one standard subpage title bar (see pageTitleBar).
       this.pageTitleBar('路由选择')
 
-      Text('按网络（NetID）选择要走隧道的 IPv4 路由；同一网络的高可用候选始终一起开关。' +
+      Text('按网络（NetID）选择要走隧道的路由；同一网络的高可用候选始终一起开关。' +
         '改动立即保存并通知当前连接，离线时下次连接生效；切换瞬间可能短暂中断数据。' +
-        '当前版本不处理 DNS / IPv6；出口节点由管理端按设置自动启用至多一个，' +
-        '手动选择优先，同一时刻只生效一个出口。')
+        '当前版本不处理 DNS；出口节点同时接管 IPv4 与 IPv6 默认路由（成对、同进同出），' +
+        '由管理端按设置自动启用至多一个，手动选择优先，同一时刻只生效一个出口。')
         .fontSize(TYPE_CAPTION_FP)
         .fontColor($r('app.color.nb_text_secondary'))
         .width('100%')
@@ -8906,6 +9080,59 @@ struct Index {
     // status card), so a card stays a card in dark mode.
     .border({ width: 1, color: $r('app.color.nb_card_border') })
     .backgroundColor($r('app.color.nb_card_background'))
+  }
+
+  // ---- S4（IPv6 overlay，实验性，D2 默认关）------------------------------------
+  // ONE switch, default OFF, written through at once. The wording states the
+  // product's OWN consequences and the D5 named disclosure (no parity claim with
+  // the official mobile apps anywhere): enabling asks management to assign this
+  // device an IPv6 address and lets an exit node carry IPv4+IPv6; with no exit
+  // node selected the device's global IPv6 still follows the system's original
+  // route.
+  @Builder
+  ipv6SwitchCard() {
+    Column({ space: 8 }) {
+      Row({ space: 12 }) {
+        Column({ space: 2 }) {
+          Text('IPv6（实验性）')
+            .fontSize(TYPE_SECTION_TITLE_FP)
+            .fontColor($r('app.color.nb_text_primary'))
+          Text('默认关闭。开启后管理端会为本机分配 IPv6 地址，出口节点同时接管 IPv4 与 IPv6；' +
+            '未选择出口节点时，设备全局 IPv6 仍走系统原路由（不在隧道内接管）。')
+            .fontSize(TYPE_CAPTION_FP)
+            .fontColor($r('app.color.nb_text_muted'))
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.ipv6OverlayEnabled })
+          .selectedColor($r('app.color.nb_primary'))
+          .onChange((isOn: boolean): void => {
+            // The callback carries the NEW switch value: act only on a REAL
+            // change, so a re-emitted value cannot flip the switch under the
+            // user.
+            if (isOn !== this.ipv6OverlayEnabled) {
+              this.onIpv6OverlayToggle(isOn);
+            }
+          })
+      }
+      .width('100%')
+      Text(`状态：${this.ipv6StatusText()}`)
+        .fontSize(TYPE_CAPTION_FP)
+        .fontColor($r('app.color.nb_text_secondary'))
+        .width('100%')
+      if (this.ipv6PendingNote().length > 0) {
+        Text(this.ipv6PendingNote())
+          .fontSize(TYPE_CAPTION_FP)
+          .fontColor($r('app.color.nb_status_warning'))
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .borderRadius(16)
+    .border({ width: 1, color: $r('app.color.nb_card_border') })
+    .backgroundColor($r('app.color.nb_card_background'))
+    .alignItems(HorizontalAlign.Start)
   }
 
   build() {
