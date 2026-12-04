@@ -59,14 +59,37 @@
 //!   lists and sets the flag — i.e. it also covers networks that only appear
 //!   later. An explicit selection clears the flag and re-enables default-on for
 //!   everything that is not explicitly deselected.
-//! - Exit nodes (IPv4 `0.0.0.0/0`, [`crate::config::Route::is_default`]) are
-//!   special: without an explicit user selection a candidate is only eligible
-//!   when `skip_auto_apply == false`; an explicit user pick overrides that flag.
-//!   At most **one** exit NetID stays active. An explicit exit selection
-//!   deselects every other known exit in the same request, and management
-//!   reconciliation ([`RouteSelector::reconcile_exit_nodes`]) picks the
-//!   lexicographically smallest preferred NetID for determinism. The flag is
-//!   never auto-cleared by reconciliation.
+//! - Exit nodes are dual-family: an IPv4 `0.0.0.0/0` row **or** a `::/0` row
+//!   that forms a v4/v6 exit pair ([`is_paired_v6_exit`], upstream
+//!   `route.V6ExitSuffix` + `SyncPairedSelection`). Without an explicit user
+//!   selection a candidate is only eligible when `skip_auto_apply == false`;
+//!   an explicit user pick overrides that flag. At most **one** exit NetID
+//!   stays active. An explicit exit selection deselects every other known exit
+//!   in the same request, and management reconciliation
+//!   ([`RouteSelector::reconcile_exit_nodes`]) picks the lexicographically
+//!   smallest preferred NetID for determinism. The flag is never auto-cleared
+//!   by reconciliation.
+//!
+//! ## The v4/v6 exit pair is ONE toggle
+//!
+//! Management synthesizes a `::/0` row with `NetID = "<base>-v6"` for every
+//! `0.0.0.0/0` exit (upstream `filterAndExpandRoutes`). The pair is selected
+//! together: the base NetID is the only thing the user selects or the
+//! arbitration counts, and [`RouteSelector::mirror_v6_exit_pairs`] (upstream
+//! `SyncPairedSelection`) copies the base's explicit state onto the partner,
+//! clearing any stale partner state when the base has none. A `::/0` row that
+//! cannot form a pair — no base, a base that is not exactly `0.0.0.0/0`, or a
+//! base NetID that itself ends in `-v6` (ambiguous) — is rejected BEFORE
+//! selection ([`v6_pair_rejects`]): it never enters the known set, the
+//! selection set or the logical-network list, and it can never activate a v6
+//! default route. A normal (non-default) route whose NetID merely ends in
+//! `-v6` is a legitimate original NetID and is left alone.
+//!
+//! After the single-exit arbitration the two families are verified to agree
+//! (base selected ⇔ partner selected); a mismatch is repaired with the base as
+//! the truth and reported as a [`V6PairFix`] (the connector renders it as
+//! `N6_ROUTE_MAP|pair-fix|...`). `deselect_all` leaves the pair off like every
+//! other network.
 //! - `skip_auto_apply` is consulted **only** for exit nodes (upstream
 //!   `applyExitNodeFilter`); it never disables a plain subnet route, and this
 //!   module does not invent such a bypass.
@@ -79,12 +102,12 @@
 //!
 //! ## Out of scope (deliberately)
 //!
-//! No IPv6 and no `-v6` exit pairing: the management parser rejects IPv6
-//! prefixes today ([`crate::network_map`]), so upstream `SyncPairedSelection` /
-//! `mirrorV6ExitPairSelections` has no input here. No DNS, no persistence, no
-//! NAPI surface and no connector dependency (the connector calls in; this
-//! module never calls out), no compatibility layer for the upstream Go document
-//! shape (see below).
+//! No DNS, no persistence, no NAPI surface and no connector dependency (the
+//! connector calls in; this module never calls out), no compatibility layer for
+//! the upstream Go document shape (see below). The v6 pairs are only
+//! synthesized by management once this peer advertises the IPv6-overlay
+//! capability, so S2's pairing has no real input yet (design §7 C2): the
+//! behavior is proven with map fixtures.
 //!
 //! ## Persisted JSON shape (local state, snake_case)
 //!
@@ -186,7 +209,8 @@ pub struct LogicalNetwork<'a> {
     pub candidate_count: usize,
     /// Current selection state ([`RouteSelector::is_selected`]).
     pub enabled: bool,
-    /// True when the network is an IPv4 exit node (`0.0.0.0/0`).
+    /// True when the network is an exit node: a `0.0.0.0/0` base, or the
+    /// valid `::/0` partner merged into it.
     pub is_exit: bool,
     /// True when management lets this network be applied automatically: at
     /// least one candidate row carries `skip_auto_apply == false` — the exact
@@ -200,22 +224,173 @@ pub struct LogicalNetwork<'a> {
 // pure helpers
 // ---------------------------------------------------------------------------
 
-/// True when the route is an IPv4 exit node (`0.0.0.0/0`).
-pub fn is_exit_route(route: &ManagedRoute) -> bool {
-    route.network.is_default()
+/// Suffix management appends to a v4 exit NetID to synthesize its v6 partner
+/// (upstream `route.V6ExitSuffix`).
+pub const V6_EXIT_SUFFIX: &str = "-v6";
+
+/// The base NetID of a synthesized `-v6` exit row (`"net-d-v6"` → `"net-d"`).
+/// `None` when the NetID carries no suffix — a plain `::/0` row is therefore
+/// never a pair on its own.
+pub fn v6_exit_pair_base(net_id: &str) -> Option<String> {
+    net_id.strip_suffix(V6_EXIT_SUFFIX).map(str::to_string)
+}
+
+/// Why a `::/0` row was rejected before it could enter selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V6PairRejectReason {
+    /// No base row with the stripped NetID (includes a `::/0` row whose NetID
+    /// has no `-v6` suffix at all).
+    NoBase,
+    /// A base row exists but carries no `0.0.0.0/0` route.
+    BaseNotDefault,
+    /// The stripped base NetID itself ends in `-v6`, so `X-v6-v6` cannot be
+    /// told apart from a legitimate original NetID.
+    Ambiguous,
+}
+
+impl V6PairRejectReason {
+    /// Stable reason token used by the `N6_ROUTE_MAP|pair-reject` diagnostic.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            V6PairRejectReason::NoBase => "no-base",
+            V6PairRejectReason::BaseNotDefault => "base-not-default",
+            V6PairRejectReason::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// One original `::/0` row rejected before selection, for the diagnostic line
+/// (`N6_ROUTE_MAP|pair-reject|net=…|network=…|reason=…`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V6PairReject<'a> {
+    pub route: &'a ManagedRoute,
+    pub reason: V6PairRejectReason,
+}
+
+/// Selection token of a repaired pair, used by the `pair-fix` diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionState {
+    Selected,
+    Deselected,
+}
+
+impl SelectionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelectionState::Selected => "selected",
+            SelectionState::Deselected => "deselected",
+        }
+    }
+
+    fn of(selected: bool) -> Self {
+        if selected {
+            SelectionState::Selected
+        } else {
+            SelectionState::Deselected
+        }
+    }
+}
+
+/// One post-arbitration pair repair: the partner's selection was forced to the
+/// base's (the base is the single truth). Rendered by the connector as
+/// `N6_ROUTE_MAP|pair-fix|net=<base>|from=…|to=…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V6PairFix {
+    /// Base NetID (the pair identity the user selects).
+    pub base: String,
+    /// Partner's effective selection before the repair.
+    pub from: SelectionState,
+    /// Base's effective selection (the value the partner now follows).
+    pub to: SelectionState,
+}
+
+/// The reason `route` is a rejected `::/0` row, or `None` when it is not a v6
+/// default row or when the pair is valid.
+fn v6_pair_reject_reason(
+    route: &ManagedRoute,
+    routes: &[ManagedRoute],
+) -> Option<V6PairRejectReason> {
+    if !route.network.is_default_v6() {
+        return None;
+    }
+    let Some(base) = v6_exit_pair_base(&route.net_id) else {
+        return Some(V6PairRejectReason::NoBase);
+    };
+    if base.ends_with(V6_EXIT_SUFFIX) {
+        return Some(V6PairRejectReason::Ambiguous);
+    }
+    let mut base_exists = false;
+    let mut base_is_default = false;
+    for candidate in routes {
+        if candidate.net_id != base {
+            continue;
+        }
+        base_exists = true;
+        if candidate.network.is_default_v4() {
+            base_is_default = true;
+            break;
+        }
+    }
+    if !base_exists {
+        Some(V6PairRejectReason::NoBase)
+    } else if !base_is_default {
+        Some(V6PairRejectReason::BaseNotDefault)
+    } else {
+        None
+    }
+}
+
+/// True when this `::/0` row is the synthesized partner of a `0.0.0.0/0` base
+/// in the SAME map: the NetID ends in `-v6`, the base NetID (suffix removed)
+/// names a `0.0.0.0/0` route, and this row is exactly `::/0`
+/// (upstream `route.V6ExitMergeSet`).
+pub fn is_paired_v6_exit(route: &ManagedRoute, routes: &[ManagedRoute]) -> bool {
+    route.network.is_default_v6() && v6_pair_reject_reason(route, routes).is_none()
+}
+
+/// True when the row must be dropped before selection/WG/platform: a `::/0`
+/// row whose pair does not hold (orphan or naming conflict). A non-default
+/// route whose NetID merely ends in `-v6` is never rejected.
+pub fn is_rejected_v6_exit(route: &ManagedRoute, routes: &[ManagedRoute]) -> bool {
+    v6_pair_reject_reason(route, routes).is_some()
+}
+
+/// Every rejected `::/0` row in map order, with its reason (the diagnostic
+/// feed for `N6_ROUTE_MAP|pair-reject`). Empty for a graph without v6 rows.
+pub fn v6_pair_rejects(routes: &[ManagedRoute]) -> Vec<V6PairReject<'_>> {
+    routes
+        .iter()
+        .filter_map(|route| {
+            v6_pair_reject_reason(route, routes)
+                .map(|reason| V6PairReject { route, reason })
+        })
+        .collect()
+}
+
+/// True when the route is an exit node: an IPv4 `0.0.0.0/0` row, or a `::/0`
+/// row whose v4/v6 pair holds in this map.
+pub fn is_exit_route(route: &ManagedRoute, routes: &[ManagedRoute]) -> bool {
+    route.network.is_default_v4() || is_paired_v6_exit(route, routes)
 }
 
 /// Every distinct NetID in the map, sorted ascending (the "known set" the
-/// mutation APIs validate against).
+/// mutation APIs validate against). Rejected `::/0` rows are not known.
 pub fn known_net_ids(routes: &[ManagedRoute]) -> Vec<String> {
-    routes.iter().map(|r| r.net_id.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+    routes
+        .iter()
+        .filter(|r| !is_rejected_v6_exit(r, routes))
+        .map(|r| r.net_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
-/// Every distinct exit-node NetID in the map, sorted ascending.
+/// Every distinct exit-node NetID in the map, sorted ascending. A valid pair
+/// contributes both `base` and `base-v6`.
 pub fn exit_net_ids(routes: &[ManagedRoute]) -> Vec<String> {
     routes
         .iter()
-        .filter(|r| is_exit_route(r))
+        .filter(|r| is_exit_route(r, routes))
         .map(|r| r.net_id.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -224,6 +399,72 @@ pub fn exit_net_ids(routes: &[ManagedRoute]) -> Vec<String> {
 
 fn min_net_id(ids: &[String]) -> Option<String> {
     ids.iter().min().cloned()
+}
+
+/// Every valid exit pair as `(base, partner)` in deterministic (sorted) order.
+fn paired_v6_exit_pairs(routes: &[ManagedRoute]) -> Vec<(String, String)> {
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for route in routes {
+        if !is_paired_v6_exit(route, routes) {
+            continue;
+        }
+        if let Some(base) = v6_exit_pair_base(&route.net_id) {
+            pairs.insert((base, route.net_id.clone()));
+        }
+    }
+    pairs.into_iter().collect()
+}
+
+/// NetIDs of every valid `-v6` partner in the map, sorted. These rows are
+/// merged into their base for the UI/public IPv4 projection, so the connector
+/// hides their selection state from the public catalog document (the persisted
+/// selector state keeps them — see [`RouteSelector::to_json`]).
+pub fn v6_pair_partner_net_ids(routes: &[ManagedRoute]) -> Vec<String> {
+    paired_v6_exit_pairs(routes).into_iter().map(|(_, partner)| partner).collect()
+}
+
+/// True when `net_id` names a valid `-v6` partner (not a base exit).
+fn is_paired_v6_partner(net_id: &str, routes: &[ManagedRoute]) -> bool {
+    routes.iter().any(|r| r.net_id == net_id && is_paired_v6_exit(r, routes))
+}
+
+/// The partner NetID of a base exit, when the pair holds.
+fn paired_partner_for_base(base: &str, routes: &[ManagedRoute]) -> Option<String> {
+    for route in routes {
+        if route.net_id != format!("{base}{V6_EXIT_SUFFIX}") {
+            continue;
+        }
+        if is_paired_v6_exit(route, routes) {
+            return Some(route.net_id.clone());
+        }
+    }
+    None
+}
+
+/// Normalize a selection request to whole pairs (upstream `ExpandV6ExitPairs`):
+/// a `-v6` partner named directly is the base's toggle, and a named base exit
+/// also names its partner so exclusivity keeps the pair together.
+fn expand_exit_pairs(ids: &[String], routes: &[ManagedRoute]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let base = if is_paired_v6_partner(id, routes) {
+            v6_exit_pair_base(id).unwrap_or_else(|| id.clone())
+        } else {
+            id.clone()
+        };
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    let bases = out.clone();
+    for base in &bases {
+        if let Some(partner) = paired_partner_for_base(base, routes) {
+            if !out.contains(&partner) {
+                out.push(partner);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -371,12 +612,42 @@ impl RouteSelector {
         }
     }
 
+    /// Copy every valid base exit's explicit selection onto its synthesized
+    /// `-v6` partner (upstream `RouteSelector.SyncPairedSelection`), and CLEAR
+    /// the partner's stale explicit state when the base carries none. A global
+    /// `deselect_all` is a no-op (the flag already covers both rows).
+    ///
+    /// This runs before every read of the selection
+    /// ([`RouteSelector::reconcile_exit_nodes`]) and after every write
+    /// (select/deselect), so the pair is one toggle: the `-v6` row never
+    /// carries an independent decision of its own.
+    pub fn mirror_v6_exit_pairs(&mut self, routes: &[ManagedRoute]) {
+        if self.deselect_all {
+            return;
+        }
+        for (base, partner) in paired_v6_exit_pairs(routes) {
+            let base_selected = self.selected_routes.contains(&base);
+            let base_deselected = self.deselected_routes.contains(&base);
+            self.selected_routes.remove(&partner);
+            self.deselected_routes.remove(&partner);
+            if base_selected {
+                self.selected_routes.insert(partner);
+            } else if base_deselected {
+                self.deselected_routes.insert(partner);
+            }
+        }
+    }
+
     /// Make `preferred` the only selected exit NetID among `exit_net_ids`
     /// (upstream `RouteSelector.SetExclusiveExitNode`): every other exit ID in
     /// the list is deselected, `preferred` (when non-empty) is selected, all in
     /// one step. Non-exit selections are never referenced. A global
     /// deselect-all is left untouched. `preferred == None` turns every listed
     /// exit off without touching anything else.
+    ///
+    /// Callers pass BASE exit NetIDs only: a `-v6` partner is not an
+    /// independent unit, it follows its base through
+    /// [`RouteSelector::mirror_v6_exit_pairs`].
     pub fn set_exclusive_exit_node(&mut self, preferred: Option<&str>, exit_net_ids: &[String]) {
         if self.deselect_all {
             return;
@@ -395,24 +666,38 @@ impl RouteSelector {
     }
 
     /// Reconcile the single active exit node against the current map (upstream
-    /// `DefaultManager.updateRouteSelectorFromManagement`): the user's persisted
-    /// pick wins (lexicographically smallest if legacy state holds several),
-    /// otherwise the map's auto-applicable exit (`skip_auto_apply == false`,
-    /// lexicographically smallest if several), otherwise no exit is activated at
-    /// all. Does nothing while `deselect_all` is set — an explicit "all off"
-    /// must not be undone by management auto-apply. IPv4 only; the upstream
-    /// `-v6` pair mirroring has no input because the parser rejects IPv6.
-    pub fn reconcile_exit_nodes(&mut self, routes: &[ManagedRoute]) {
+    /// `DefaultManager.updateRouteSelectorFromManagement`): first mirror every
+    /// v4/v6 pair, then let the user's persisted pick win (lexicographically
+    /// smallest if legacy state holds several), otherwise the map's
+    /// auto-applicable exit (`skip_auto_apply == false`, lexicographically
+    /// smallest if several), otherwise activate no exit at all. Only BASE exit
+    /// NetIDs are arbitrated; a `-v6` partner inherits through the mirror.
+    ///
+    /// Finally the two families are verified to agree (base selected ⇔ partner
+    /// selected). A mismatch is repaired with the base as the truth and
+    /// returned for the `N6_ROUTE_MAP|pair-fix` diagnostic. Does nothing while
+    /// `deselect_all` is set — an explicit "all off" must not be undone by
+    /// management auto-apply.
+    pub fn reconcile_exit_nodes(&mut self, routes: &[ManagedRoute]) -> Vec<V6PairFix> {
+        self.mirror_v6_exit_pairs(routes);
         if self.deselect_all {
-            return;
+            return Vec::new();
         }
         let exits = exit_net_ids(routes);
         if exits.is_empty() {
-            return;
+            return Vec::new();
+        }
+        let base_exits: Vec<String> = exits
+            .iter()
+            .filter(|id| !is_paired_v6_partner(id, routes))
+            .cloned()
+            .collect();
+        if base_exits.is_empty() {
+            return Vec::new();
         }
         let mut user_selected: Vec<String> = Vec::new();
         let mut management_selected: Vec<String> = Vec::new();
-        for id in &exits {
+        for id in &base_exits {
             if self.has_user_selection(id) {
                 if self.is_selected(id) {
                     user_selected.push(id.clone());
@@ -422,7 +707,34 @@ impl RouteSelector {
             }
         }
         let preferred = min_net_id(&user_selected).or_else(|| min_net_id(&management_selected));
-        self.set_exclusive_exit_node(preferred.as_deref(), &exits);
+        self.set_exclusive_exit_node(preferred.as_deref(), &base_exits);
+        self.repair_v6_pair_consistency(routes)
+    }
+
+    /// After arbitration, force every partner to the base's effective selection.
+    /// Returns one [`V6PairFix`] per repaired pair (deterministic order).
+    fn repair_v6_pair_consistency(&mut self, routes: &[ManagedRoute]) -> Vec<V6PairFix> {
+        let mut fixes = Vec::new();
+        for (base, partner) in paired_v6_exit_pairs(routes) {
+            let base_selected = self.is_selected(&base);
+            let partner_selected = self.is_selected(&partner);
+            if base_selected == partner_selected {
+                continue;
+            }
+            self.selected_routes.remove(&partner);
+            self.deselected_routes.remove(&partner);
+            if base_selected {
+                self.selected_routes.insert(partner);
+            } else {
+                self.deselected_routes.insert(partner);
+            }
+            fixes.push(V6PairFix {
+                base,
+                from: SelectionState::of(partner_selected),
+                to: SelectionState::of(base_selected),
+            });
+        }
+        fixes
     }
 
     /// Select one logical network by NetID, validating against the live map and
@@ -435,13 +747,18 @@ impl RouteSelector {
 
     /// Deselect one logical network by NetID, validating against the live map.
     /// Unknown NetID: error, state untouched. (Deselecting an exit simply turns
-    /// it off; exclusivity only constrains activation.)
+    /// it off; exclusivity only constrains activation.) A `-v6` partner is the
+    /// base's toggle, so both members of the pair are deselected together.
     pub fn deselect(
         &mut self,
         net_id: &str,
         routes: &[ManagedRoute],
     ) -> Result<(), RouteSelectorError> {
-        self.deselect_routes(&[net_id.to_string()], &known_net_ids(routes))
+        let known = known_net_ids(routes);
+        let targets = expand_exit_pairs(&[net_id.to_string()], routes);
+        let result = self.deselect_routes(&targets, &known);
+        self.mirror_v6_exit_pairs(routes);
+        result
     }
 
     /// Batch selection against the live map, with exit-node exclusivity
@@ -449,6 +766,13 @@ impl RouteSelector {
     /// if the request activates an exit NetID, every other known exit NetID is
     /// deselected. Exclusivity runs even when the selection reports a partial
     /// (unknown-ID) failure, because the valid part of the request was applied.
+    ///
+    /// Requests are expanded to whole pairs (upstream `ExpandV6ExitPairs`): a
+    /// named base exit also selects its `-v6` partner, so the unit of
+    /// exclusivity is the pair. A `-v6` partner named directly is the base's
+    /// toggle (a `::/0` row is never an independent option); an orphan `::/0`
+    /// row is not in the known set and is reported as unknown without
+    /// activating any v6 default route.
     pub fn select_routes_exclusive(
         &mut self,
         net_ids: &[String],
@@ -456,8 +780,9 @@ impl RouteSelector {
         routes: &[ManagedRoute],
     ) -> Result<(), RouteSelectorError> {
         let known = known_net_ids(routes);
-        let request: BTreeSet<&str> = net_ids.iter().map(String::as_str).collect();
-        let result = self.select_routes(net_ids, append, &known);
+        let expanded = expand_exit_pairs(net_ids, routes);
+        let request: BTreeSet<&str> = expanded.iter().map(String::as_str).collect();
+        let result = self.select_routes(&expanded, append, &known);
 
         let exits = exit_net_ids(routes);
         let activates = exits.iter().any(|id| request.contains(id.as_str()));
@@ -470,6 +795,7 @@ impl RouteSelector {
                 let _ = self.deselect_routes(&others, &known);
             }
         }
+        self.mirror_v6_exit_pairs(routes);
         result
     }
 
@@ -490,11 +816,19 @@ impl RouteSelector {
     }
 
     /// Borrowing variant of [`RouteSelector::filter_selected`] (no clone).
+    ///
+    /// A rejected orphan `::/0` row is never part of the selected set, so it
+    /// is dropped here even though its NetID was never explicitly deselected.
     pub fn filter_selected_refs<'a>(&self, routes: &'a [ManagedRoute]) -> Vec<&'a ManagedRoute> {
         if self.deselect_all {
             return Vec::new();
         }
-        routes.iter().filter(|r| !self.deselected_routes.contains(&r.net_id)).collect()
+        routes
+            .iter()
+            .filter(|r| {
+                !is_rejected_v6_exit(r, routes) && !self.deselected_routes.contains(&r.net_id)
+            })
+            .collect()
     }
 
     /// Routes to apply with the exit-node rule applied (upstream
@@ -516,11 +850,17 @@ impl RouteSelector {
         if self.deselect_all {
             return Vec::new();
         }
-        let exit_nets: BTreeSet<&str> =
-            routes.iter().filter(|r| is_exit_route(r)).map(|r| r.net_id.as_str()).collect();
+        let exit_nets: BTreeSet<&str> = routes
+            .iter()
+            .filter(|r| is_exit_route(r, routes))
+            .map(|r| r.net_id.as_str())
+            .collect();
         routes
             .iter()
             .filter(|r| {
+                if is_rejected_v6_exit(r, routes) {
+                    return false;
+                }
                 let net_id = r.net_id.as_str();
                 if self.deselected_routes.contains(net_id) {
                     return false;
@@ -536,23 +876,44 @@ impl RouteSelector {
     }
 
     /// Group the map into one [`LogicalNetwork`] per NetID, in first-seen order.
+    ///
+    /// A valid v4/v6 exit pair is ONE logical network: it is listed under the
+    /// base NetID and its `prefixes` carry both families; the synthesized
+    /// `-v6` row is not a second network. Rejected orphan `::/0` rows are
+    /// excluded entirely. First-seen order and the `Eq`-dedup of prefixes are
+    /// unchanged.
     pub fn logical_networks<'a>(&self, routes: &'a [ManagedRoute]) -> Vec<LogicalNetwork<'a>> {
         let mut out: Vec<LogicalNetwork<'a>> = Vec::new();
         for route in routes {
+            if is_rejected_v6_exit(route, routes) {
+                continue;
+            }
+            if is_paired_v6_exit(route, routes) {
+                // Merged into its base's entry (below); never its own network.
+                continue;
+            }
             if let Some(net) = out.iter_mut().find(|n| n.net_id == route.net_id.as_str()) {
                 net.candidate_count += 1;
                 if !net.prefixes.contains(&route.network) {
                     net.prefixes.push(route.network);
                 }
-                net.is_exit |= is_exit_route(route);
+                net.is_exit |= is_exit_route(route, routes);
                 net.auto_apply |= !route.skip_auto_apply;
             } else {
+                let mut prefixes = vec![route.network];
+                if let Some(partner) = paired_partner_for_base(&route.net_id, routes) {
+                    if let Some(partner_row) = routes.iter().find(|r| r.net_id == partner) {
+                        if !prefixes.contains(&partner_row.network) {
+                            prefixes.push(partner_row.network);
+                        }
+                    }
+                }
                 out.push(LogicalNetwork {
                     net_id: route.net_id.as_str(),
-                    prefixes: vec![route.network],
+                    prefixes,
                     candidate_count: 1,
                     enabled: self.is_selected(&route.net_id),
-                    is_exit: is_exit_route(route),
+                    is_exit: is_exit_route(route, routes),
                     auto_apply: !route.skip_auto_apply,
                 });
             }
@@ -567,6 +928,33 @@ impl RouteSelector {
             "{{\"selected_routes\":{},\"deselected_routes\":{},\"deselect_all\":{}}}",
             net_id_array(&self.selected_routes),
             net_id_array(&self.deselected_routes),
+            self.deselect_all,
+        )
+    }
+
+    /// Serialize exactly like [`RouteSelector::to_json`] while OMITTING the
+    /// given NetIDs. The connector uses this for the public
+    /// `connector_routes_json()` document: the synthesized `-v6` partner
+    /// states stay internal (the persisted document keeps them), so the public
+    /// IPv4 projection is byte-identical to the same map without pairs.
+    /// `hidden.is_empty()` is byte-identical to [`RouteSelector::to_json`].
+    pub fn to_json_hiding(&self, hidden: &[String]) -> String {
+        if hidden.is_empty() {
+            return self.to_json();
+        }
+        let hidden: BTreeSet<&str> = hidden.iter().map(String::as_str).collect();
+        let selected: BTreeSet<String> =
+            self.selected_routes.iter().filter(|id| !hidden.contains(id.as_str())).cloned().collect();
+        let deselected: BTreeSet<String> = self
+            .deselected_routes
+            .iter()
+            .filter(|id| !hidden.contains(id.as_str()))
+            .cloned()
+            .collect();
+        format!(
+            "{{\"selected_routes\":{},\"deselected_routes\":{},\"deselect_all\":{}}}",
+            net_id_array(&selected),
+            net_id_array(&deselected),
             self.deselect_all,
         )
     }
@@ -707,7 +1095,7 @@ mod tests {
     ) -> ManagedRoute {
         ManagedRoute {
             id: id.into(),
-            network: Route { addr: network, prefix_len },
+            network: Route::new_v4(network, prefix_len).expect("valid v4 test prefix"),
             domains: vec![],
             net_id: net_id.into(),
             network_type: 1,
@@ -731,6 +1119,312 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn v6_default(net_id: &str, id: &str) -> ManagedRoute {
+        ManagedRoute {
+            id: id.into(),
+            network: Route::new_v6([0u8; 16], 0).expect("::/0"),
+            domains: vec![],
+            net_id: net_id.into(),
+            network_type: 2,
+            peer: "exit-router-key".into(),
+            metric: 10,
+            masquerade: true,
+            keep_route: true,
+            skip_auto_apply: false,
+        }
+    }
+
+    /// A synthesized `-v6` `::/0` row (the v6 partner of a v4 exit).
+    fn v6_exit(net_id: &str, id: &str, skip_auto_apply: bool) -> ManagedRoute {
+        let mut route = v6_default(net_id, id);
+        route.skip_auto_apply = skip_auto_apply;
+        route
+    }
+
+    /// One valid v4/v6 exit pair: `base` (`0.0.0.0/0`) + `base-v6` (`::/0`).
+    fn exit_pair(base: &str, skip_auto_apply: bool) -> Vec<ManagedRoute> {
+        vec![
+            exit(base, &format!("r-{base}-v4"), skip_auto_apply),
+            v6_exit(&format!("{base}-v6"), &format!("r-{base}-v6"), skip_auto_apply),
+        ]
+    }
+
+    /// S2: the synthesized `::/0` row is an exit ONLY as the partner of a
+    /// `0.0.0.0/0` base in the same map; an orphan `::/0` is rejected before
+    /// selection and can never activate a v6 default route.
+    #[test]
+    fn paired_v6_default_is_an_exit_while_orphans_are_not() {
+        let v4_exit = exit("net-d", "r-v4-exit", false);
+        let v6_row = v6_default("net-d-v6", "r-v6-default");
+        let orphan = v6_default("orphan-v6", "r-orphan");
+        let routes = vec![v4_exit.clone(), v6_row.clone(), orphan.clone()];
+
+        assert!(is_exit_route(&v4_exit, &routes));
+        assert!(is_paired_v6_exit(&v6_row, &routes));
+        assert!(is_exit_route(&v6_row, &routes));
+        assert!(!is_exit_route(&orphan, &routes), "an unpaired ::/0 is not an exit");
+        assert_eq!(exit_net_ids(&routes), ids(&["net-d", "net-d-v6"]));
+        assert_eq!(
+            known_net_ids(&routes),
+            ids(&["net-d", "net-d-v6"]),
+            "the orphan NetID is rejected before the known set"
+        );
+        assert!(exit_net_ids(&[orphan.clone()]).is_empty());
+
+        // Reconcile activates the pair (base explicitly, partner by mirror /
+        // default-on); the orphan never appears in the effective set.
+        let mut selector = RouteSelector::new();
+        assert!(selector.reconcile_exit_nodes(&routes).is_empty());
+        assert_eq!(selector.selected_routes().iter().cloned().collect::<Vec<_>>(), ids(&["net-d"]));
+        assert!(selector.is_selected("net-d-v6"));
+        let filtered = selector.filter_selected_exit_nodes(&routes);
+        assert!(filtered.iter().any(|r| r.id == "r-v4-exit"));
+        assert!(filtered.iter().any(|r| r.id == "r-v6-default"));
+        assert!(!filtered.iter().any(|r| r.id == "r-orphan"));
+        assert!(
+            selector.filter_selected(&routes).iter().all(|r| r.id != "r-orphan"),
+            "the generic filter drops the orphan too"
+        );
+    }
+
+    /// The pair is ONE toggle: selecting/deselecting the base copies its
+    /// explicit state onto the `-v6` partner; a partner named directly is the
+    /// base's alias, never an independent option.
+    #[test]
+    fn selecting_or_deselecting_the_base_mirrors_the_v6_partner() {
+        let routes = exit_pair("net-d", false);
+
+        let mut selector = RouteSelector::new();
+        selector.select("net-d", &routes).expect("known base");
+        assert!(selector.is_selected("net-d"));
+        assert!(selector.is_selected("net-d-v6"));
+        assert!(selector.selected_routes().contains("net-d-v6"), "mirrored into persistence");
+
+        // A directly named partner is normalized to the pair.
+        let mut alias = RouteSelector::new();
+        alias.select("net-d-v6", &routes).expect("the partner is the base's alias");
+        assert!(alias.is_selected("net-d"));
+        assert!(alias.is_selected("net-d-v6"));
+
+        selector.deselect("net-d", &routes).expect("known base");
+        assert!(!selector.is_selected("net-d"));
+        assert!(!selector.is_selected("net-d-v6"), "the partner follows the base off");
+        assert!(selector.deselected_routes().contains("net-d"));
+        assert!(selector.deselected_routes().contains("net-d-v6"));
+        assert!(selector.filter_selected_exit_nodes(&routes).is_empty());
+
+        // Deselecting the partner alone also turns the whole pair off.
+        let mut other = RouteSelector::new();
+        other.deselect("net-d-v6", &routes).expect("alias");
+        assert!(!other.is_selected("net-d"));
+        assert!(!other.is_selected("net-d-v6"));
+    }
+
+    #[test]
+    fn deselect_all_turns_the_whole_pair_off() {
+        let routes = exit_pair("net-d", false);
+        let mut selector = RouteSelector::new();
+        selector.select("net-d", &routes).expect("known");
+
+        selector.deselect_all();
+        assert!(selector.is_deselect_all());
+        assert!(!selector.is_selected("net-d"));
+        assert!(!selector.is_selected("net-d-v6"));
+        assert!(selector.selected_routes().is_empty());
+        assert!(selector.deselected_routes().is_empty());
+        assert!(selector.filter_selected_exit_nodes(&routes).is_empty());
+    }
+
+    /// `select_routes_exclusive` expands a base into its pair and treats the
+    /// pair as the exclusivity unit: the other exit and ITS partner go off.
+    #[test]
+    fn exclusive_selection_treats_the_pair_as_one_unit() {
+        let mut routes = exit_pair("exit-a", false);
+        routes.extend(exit_pair("exit-b", false));
+        routes.push(subnet("lan", "r-lan"));
+
+        let mut selector = RouteSelector::new();
+        selector.select("exit-b", &routes).expect("known");
+        assert!(selector.is_selected("exit-b"));
+        assert!(selector.is_selected("exit-b-v6"), "the requested pair stays together");
+        assert!(!selector.is_selected("exit-a"), "the other base exit is off");
+        assert!(!selector.is_selected("exit-a-v6"), "its partner follows it off");
+        assert!(selector.is_selected("lan"), "non-exit selections are untouched");
+
+        // The pair is one unit for replacement requests too.
+        let request = ids(&["exit-a"]);
+        selector
+            .select_routes_exclusive(&request, false, &routes)
+            .expect("known");
+        assert!(selector.is_selected("exit-a") && selector.is_selected("exit-a-v6"));
+        assert!(!selector.is_selected("exit-b") && !selector.is_selected("exit-b-v6"));
+    }
+
+    /// Orphan / naming-conflict `::/0` rows are rejected before selection with
+    /// a reason, while a legitimate non-default route whose NetID merely ends in
+    /// `-v6` is untouched.
+    #[test]
+    fn orphan_and_naming_conflict_v6_defaults_are_rejected_with_reasons() {
+        let no_base = v6_default("ghost-v6", "r-ghost");
+        let base_subnet = subnet("lan", "r-lan");
+        let base_not_default = v6_default("lan-v6", "r-lan-v6");
+        let base_a = exit("a", "r-a", false);
+        let a_v6 = v6_default("a-v6", "r-a-v6");
+        let ambiguous = v6_default("a-v6-v6", "r-a-v6-v6");
+        let mut plain = subnet("office-v6", "r-office");
+        plain.network = Route::new_v4([10, 0, 0, 0], 8).expect("valid v4 test prefix");
+
+        let routes = vec![
+            no_base,
+            base_subnet,
+            base_not_default,
+            base_a,
+            a_v6,
+            ambiguous,
+            plain.clone(),
+        ];
+
+        let rejects = v6_pair_rejects(&routes);
+        let reasons: Vec<(&str, &str)> = rejects
+            .iter()
+            .map(|reject| (reject.route.net_id.as_str(), reject.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("ghost-v6", "no-base"),
+                ("lan-v6", "base-not-default"),
+                ("a-v6-v6", "ambiguous"),
+            ]
+        );
+
+        // Rejected rows are not known, not exits and not logical networks.
+        assert_eq!(
+            known_net_ids(&routes),
+            ids(&["a", "a-v6", "lan", "office-v6"]),
+            "the orphan/ambiguous NetIDs never enter the known set"
+        );
+        assert_eq!(exit_net_ids(&routes), ids(&["a", "a-v6"]));
+        assert!(!is_rejected_v6_exit(&plain, &routes), "a -v6 suffix is not a default route");
+        assert!(!is_exit_route(&plain, &routes));
+        assert_eq!(known_net_ids(&[plain.clone()]), ids(&["office-v6"]));
+
+        let networks = RouteSelector::new().logical_networks(&routes);
+        assert_eq!(
+            networks.iter().map(|n| n.net_id).collect::<Vec<_>>(),
+            vec!["lan", "a", "office-v6"]
+        );
+        // The valid pair is ONE logical network carrying both families.
+        let pair = &networks[1];
+        assert_eq!(pair.candidate_count, 1);
+        assert_eq!(
+            pair.prefixes,
+            vec![
+                Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test prefix"),
+                Route::new_v6([0; 16], 0).expect("::/0"),
+            ]
+        );
+        assert!(pair.is_exit);
+
+        let mut selector = RouteSelector::new();
+        assert!(selector.reconcile_exit_nodes(&routes).is_empty());
+        let active: Vec<String> = selector
+            .filter_selected_exit_nodes(&routes)
+            .iter()
+            .map(|r| r.net_id.clone())
+            .collect();
+        assert_eq!(active, ids(&["lan", "a", "a-v6", "office-v6"]));
+    }
+
+    /// A persisted `-v6` state that no longer has a base is tolerated: loading
+    /// and reconciling never error and it can never activate a v6 default row.
+    #[test]
+    fn stale_partner_state_without_a_base_is_tolerated_and_inactive() {
+        let routes = vec![subnet("lan", "r-lan")];
+        let mut selector = RouteSelector::from_json(
+            "{\"selected_routes\":[\"gone-v6\"],\"deselected_routes\":[],\"deselect_all\":false}",
+        )
+        .expect("stale state loads");
+
+        assert!(selector.reconcile_exit_nodes(&routes).is_empty());
+        assert!(selector.is_selected("gone-v6"), "the stale preference is preserved");
+        assert_eq!(selector.filter_selected(&routes).len(), 1);
+        assert!(selector.filter_selected_exit_nodes(&routes).iter().all(|r| r.net_id == "lan"));
+        assert!(selector.to_json().contains("\"gone-v6\""));
+
+        // With a base present but NO explicit base state, the mirror CLEARS a
+        // stale partner state (upstream SyncPairedSelection) instead of letting
+        // it decide the pair.
+        let pair = exit_pair("net-d", false);
+        for stale in [
+            "{\"selected_routes\":[\"net-d-v6\"],\"deselected_routes\":[],\"deselect_all\":false}",
+            "{\"selected_routes\":[],\"deselected_routes\":[\"net-d-v6\"],\"deselect_all\":false}",
+        ] {
+            let mut selector = RouteSelector::from_json(stale).expect("loads");
+            assert!(selector.reconcile_exit_nodes(&pair).is_empty());
+            assert!(selector.is_selected("net-d"));
+            assert!(selector.is_selected("net-d-v6"), "the stale partner state was cleared");
+            assert!(selector.selected_routes().contains("net-d"));
+            assert!(!selector.selected_routes().contains("net-d-v6"));
+            assert!(!selector.deselected_routes().contains("net-d-v6"));
+        }
+    }
+
+    /// After the single-exit arbitration the two families must agree: the
+    /// non-preferred pair's partner is forced to the base's verdict and the
+    /// repair is reported for the `pair-fix` diagnostic.
+    #[test]
+    fn arbitration_repairs_an_inconsistent_pair_with_the_base_as_truth() {
+        let mut routes = exit_pair("exit-a", false);
+        routes.extend(exit_pair("exit-b", false));
+
+        let mut selector = RouteSelector::new();
+        let fixes = selector.reconcile_exit_nodes(&routes);
+        assert_eq!(
+            fixes,
+            vec![V6PairFix {
+                base: "exit-b".into(),
+                from: SelectionState::Selected,
+                to: SelectionState::Deselected,
+            }],
+            "the losing pair's ::/0 row follows its base off"
+        );
+        assert!(selector.is_selected("exit-a") && selector.is_selected("exit-a-v6"));
+        assert!(!selector.is_selected("exit-b") && !selector.is_selected("exit-b-v6"));
+        assert!(selector.deselected_routes().contains("exit-b-v6"));
+
+        // A second reconcile is stable (no further repair).
+        assert!(selector.reconcile_exit_nodes(&routes).is_empty());
+        assert!(!selector.is_selected("exit-b-v6"));
+    }
+
+    /// Off-state neutrality: a map with no pairs selects, serializes and groups
+    /// exactly as before S2 (the pair code has no input).
+    #[test]
+    fn legacy_graph_without_pairs_stays_byte_identical() {
+        let routes = vec![
+            subnet("lan", "r-lan"),
+            exit("exit-a", "r-a", false),
+            subnet("corp", "r-corp"),
+        ];
+        let mut selector = RouteSelector::new();
+        assert!(selector.reconcile_exit_nodes(&routes).is_empty());
+        let json = "{\"selected_routes\":[\"exit-a\"],\"deselected_routes\":[],\"deselect_all\":false}";
+        assert_eq!(selector.to_json(), json);
+        assert_eq!(RouteSelector::from_json(json).expect("loads").to_json(), json);
+        assert_eq!(known_net_ids(&routes), ids(&["corp", "exit-a", "lan"]));
+        assert_eq!(exit_net_ids(&routes), ids(&["exit-a"]));
+
+        let networks = selector.logical_networks(&routes);
+        assert_eq!(
+            networks.iter().map(|n| (n.net_id, n.prefixes.len(), n.candidate_count)).collect::<Vec<_>>(),
+            vec![("lan", 1, 1), ("exit-a", 1, 1), ("corp", 1, 1)],
+            "first-seen order and one-prefix groups are unchanged"
+        );
+        assert_eq!(selector.filter_selected_exit_nodes(&routes).len(), 3);
+        assert_eq!(selector.filter_selected(&routes).len(), 3);
     }
 
     #[test]
@@ -1165,7 +1859,10 @@ mod tests {
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].net_id, "HostInternal");
         assert_eq!(view[0].candidate_count, 2);
-        assert_eq!(view[0].prefixes, vec![Route { addr: [192, 168, 50, 0], prefix_len: 24 }]);
+        assert_eq!(
+            view[0].prefixes,
+            vec![Route::new_v4([192, 168, 50, 0], 24).expect("valid v4 test prefix")]
+        );
         assert!(!view[0].enabled);
         assert!(!view[0].is_exit);
         assert!(view[0].auto_apply, "both HA candidates are auto-applicable");
@@ -1174,7 +1871,10 @@ mod tests {
         assert!(view[1].enabled);
         assert!(view[1].is_exit);
         assert!(view[1].auto_apply);
-        assert_eq!(view[1].prefixes, vec![Route { addr: [0, 0, 0, 0], prefix_len: 0 }]);
+        assert_eq!(
+            view[1].prefixes,
+            vec![Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test prefix")]
+        );
     }
 
     /// `auto_apply` is the aggregate `reconcile_exit_nodes` uses: ANY candidate
@@ -1231,8 +1931,8 @@ mod tests {
         let routes = vec![subnet("b", "r-1"), exit("a", "r-2", false), subnet("b", "r-3")];
         assert_eq!(known_net_ids(&routes), ids(&["a", "b"]));
         assert_eq!(exit_net_ids(&routes), ids(&["a"]));
-        assert!(is_exit_route(&routes[1]));
-        assert!(!is_exit_route(&routes[0]));
+        assert!(is_exit_route(&routes[1], &routes));
+        assert!(!is_exit_route(&routes[0], &routes));
         assert!(known_net_ids(&[]).is_empty());
         assert!(exit_net_ids(&[]).is_empty());
     }

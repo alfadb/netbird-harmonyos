@@ -226,6 +226,7 @@ fn direct_to_carrier_marks_the_never_direct_startup_edge_as_initial() {
         &[WgPeerSpec {
             pub_key_b64: peer_key.clone(),
             allowed_ips: vec![([10, 77, 0, 2], 32)],
+            allowed_ips_v6: vec![],
             preshared_key_b64: None,
         }],
         sys::mono_ms(),

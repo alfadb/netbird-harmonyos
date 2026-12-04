@@ -48,9 +48,12 @@ pub(crate) const OP_DONE: i32 = 0;
 pub(crate) const OP_NETWORK: i32 = 1;
 pub(crate) const OP_ERROR: i32 = 2;
 pub(crate) const OP_TUN_V4: i32 = 4;
-/// OP_TUN_V6 (boringtun-0.7.1/src/ffi/mod.rs result_type): decapsulated IPv6
-/// plaintext — a data-plane inbound frame like OP_TUN_V4.
-pub(crate) const OP_TUN_V6: i32 = 5;
+/// OP_TUN_V6 (boringtun-0.7.1 `src/wireguard_ffi.h` `enum result_type`:
+/// `WRITE_TO_TUNNEL_IPV6 = 6`): decapsulated IPv6 plaintext — a data-plane
+/// inbound frame like OP_TUN_V4. (S1 fix: the constant used to be 5, so every
+/// valid inbound IPv6 plaintext was treated as an unknown op and dropped as a
+/// `decrypt_errors` entry; the FFI enum is 0/1/2/4/6.)
+pub(crate) const OP_TUN_V6: i32 = 6;
 
 const BUF: usize = 2048;
 /// Sink port for the TUN closure (D5's sink owns 47002 while this runs).

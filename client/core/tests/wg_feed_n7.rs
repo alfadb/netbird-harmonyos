@@ -322,7 +322,7 @@ impl Peer {
             pub_key_b64: peer_key.to_string(),
             allowed_ips: peer_ips
                 .iter()
-                .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+                .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
                 .collect(),
         }])
         .expect("apply_peers");
@@ -381,7 +381,7 @@ impl SlotEnd {
             pub_key_b64: peer_key.to_string(),
             allowed_ips: peer_ips
                 .iter()
-                .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+                .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
                 .collect(),
         }])
         .expect("buffered peers");
@@ -598,6 +598,7 @@ async fn connector_status_reflects_fed_device_and_stop_tears_it_down() {
             os_name: "harmonyos".into(),
             os_version: "0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         netbird_core::backoff::ExponentialBackoff::new(
             std::time::Duration::from_millis(5),
@@ -651,7 +652,7 @@ fn missing_feed_fails_closed_and_takes_no_unprotected_socket() {
     let slot = Arc::new(WgDeviceFeed::new(feed_config(&SECRET_A)));
     slot.apply_peers(&[WgPeerEntry {
         pub_key_b64: key_b().to_string(),
-        allowed_ips: vec![config::Route { addr: ADDR_B, prefix_len: 32 }],
+        allowed_ips: vec![config::Route::new_v4(ADDR_B, 32).expect("valid v4 test route")],
     }])
     .expect("buffered peers");
     slot.feed_tun(tun_raw).expect("tun feed");
@@ -750,7 +751,7 @@ fn fd_contract_native_uses_only_dups_originals_stay_caller_owned() {
     let slot = Arc::new(WgDeviceFeed::new(feed_config(&SECRET_A)));
     slot.apply_peers(&[WgPeerEntry {
         pub_key_b64: key_b().to_string(),
-        allowed_ips: vec![config::Route { addr: ADDR_B, prefix_len: 32 }],
+        allowed_ips: vec![config::Route::new_v4(ADDR_B, 32).expect("valid v4 test route")],
     }])
     .expect("peers");
     slot.feed_tun(tun_raw).expect("tun feed");
@@ -796,11 +797,11 @@ async fn status_json_attributes_the_session_to_the_right_peer() {
         .apply_peers(&[
             WgPeerEntry {
                 pub_key_b64: key_b().to_string(),
-                allowed_ips: vec![config::Route { addr: ADDR_B, prefix_len: 32 }],
+                allowed_ips: vec![config::Route::new_v4(ADDR_B, 32).expect("valid v4 test route")],
             },
             WgPeerEntry {
                 pub_key_b64: key_c().to_string(),
-                allowed_ips: vec![config::Route { addr: ADDR_C, prefix_len: 32 }],
+                allowed_ips: vec![config::Route::new_v4(ADDR_C, 32).expect("valid v4 test route")],
             },
         ])
         .expect("two buffered peers");
@@ -825,6 +826,7 @@ async fn status_json_attributes_the_session_to_the_right_peer() {
             os_name: "harmonyos".into(),
             os_version: "0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         netbird_core::backoff::ExponentialBackoff::new(
             std::time::Duration::from_millis(5),

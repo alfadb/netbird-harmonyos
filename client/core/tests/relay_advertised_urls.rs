@@ -413,6 +413,7 @@ fn spawn_connector(
             os_name: "harmonyos".into(),
             os_version: "5.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         ExponentialBackoff::upstream_stream_default(),
         SyncPolicy::production(),

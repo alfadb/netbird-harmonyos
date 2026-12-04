@@ -387,7 +387,7 @@ fn mk_dev(secret_b64: &str, peer_key: &str, peer_vpn: [u8; 4]) -> Dev {
     feed.feed_wg_socket(wg_raw).expect("wg socket feed");
     feed.apply_peers(&[WgPeerEntry {
         pub_key_b64: peer_key.to_string(),
-        allowed_ips: vec![Route { addr: peer_vpn, prefix_len: 32 }],
+        allowed_ips: vec![Route::new_v4(peer_vpn, 32).expect("valid v4 test route")],
     }])
     .expect("device peers");
     assert!(feed.device_up(), "both feeds present → device up");
@@ -1041,6 +1041,7 @@ fn spawn_connector(
             os_name: "harmonyos".into(),
             os_version: "5.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         ExponentialBackoff::upstream_stream_default(),
         SyncPolicy::production(),

@@ -521,6 +521,7 @@ fn login_params(setup_key: &str) -> LoginParams {
             os_name: "harmonyos".into(),
             os_version: "26.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
     }
 }

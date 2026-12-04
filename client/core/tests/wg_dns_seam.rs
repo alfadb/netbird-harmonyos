@@ -63,10 +63,8 @@ mod wg_seam {
             feed.set_dns_handle(Some(handle));
             feed.apply_peers(&[WgPeerEntry {
                 pub_key_b64: key(0xb6),
-                allowed_ips: vec![netbird_core::config::Route {
-                    addr: [0, 0, 0, 0],
-                    prefix_len: 0,
-                }],
+                allowed_ips: vec![netbird_core::config::Route::new_v4([0, 0, 0, 0], 0)
+                    .expect("valid v4 test route")],
             }])
             .unwrap();
             feed.feed_wg_socket(wg.as_raw_fd()).unwrap();

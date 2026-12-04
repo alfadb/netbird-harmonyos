@@ -333,6 +333,22 @@ unsafe extern "C" fn napi_init(env: NapiEnv, exports: NapiValue) -> NapiValue {
     // keeps its position and its created function object).
     reg!("connector_network_available", napi_connector_network_available);
     reg!("connector_host_resumed", napi_connector_host_resumed);
+    // S3 (design §3.5): the v6 generation readout + the shell's platform
+    // receipt for that generation. The export names are the camelCase JSON
+    // contract the ArkTS bridge (`NetBirdConnector.ets`) calls verbatim.
+    // Appended at the TAIL — append-only, every pre-existing name keeps its
+    // position and its created function object.
+    reg!("connectorV6Generation", napi_connector_v6_generation);
+    reg!("connectorPlatformV6Receipt", napi_connector_platform_v6_receipt);
+    // S4 (design §3.6): the runtime IPv6 overlay switch + the v6 capture
+    // self-check readout. Appended at the TAIL — append-only, every
+    // pre-existing name keeps its position and its created function object.
+    reg!("connectorSetDisableIpv6", napi_connector_set_disable_ipv6);
+    reg!("connectorV6NoRoute", napi_connector_v6_no_route);
+    // S4-d (design §3.7.1): the CORE-native v6 probe. Appended at the TAIL —
+    // append-only, every pre-existing name keeps its position and its created
+    // function object.
+    reg!("connectorV6SelfCheck", napi_connector_v6_self_check);
     exports
 }
 
@@ -893,6 +909,8 @@ mod tests {
             "socket_supply_path_state",
             "connector_network_available",
             "connector_host_resumed",
+            "connectorV6Generation",
+            "connectorPlatformV6Receipt",
         ] {
             let call = calls.iter().find(|(_, n, _)| n == name)
                 .unwrap_or_else(|| panic!("{} not attached to exports", name));
@@ -905,15 +923,16 @@ mod tests {
 
         // Append-only surface (increments 131/132 + the additive heap readout,
         // then the 0.0.34 status-edge trio, then R1's reprotect pair, then R2's
-        // path-state readout, then R3's availability pair): the route pair,
-        // `alloc_stats`, the status surface, the two reprotect exports,
-        // `socket_supply_path_state` and the two R3 entries are the LAST
-        // registrations, in that order, and every export name is registered
-        // exactly once — no pre-existing name lost its position or its created
-        // function object to the new bindings.
+        // path-state readout, then R3's availability pair, then the S3 v6 pair,
+        // then the S4 v6 switch/readout pair, then the S4-d native probe): the route pair, `alloc_stats`,
+        // the status surface, the two reprotect exports,
+        // `socket_supply_path_state`, the two R3 entries, the two S3 v6 entries
+        // and the two S4 entries are the LAST registrations, in that order, and
+        // every export name is registered exactly once — no pre-existing name
+        // lost its position or its created function object to the new bindings.
         let names: Vec<&str> = calls.iter().map(|(_, name, _)| name.as_str()).collect();
         assert_eq!(
-            names[names.len() - 11..].to_vec(),
+            names[names.len() - 16..].to_vec(),
             vec![
                 "connector_routes",
                 "connector_route_selection_set",
@@ -926,8 +945,13 @@ mod tests {
                 "socket_supply_path_state",
                 "connector_network_available",
                 "connector_host_resumed",
+                "connectorV6Generation",
+                "connectorPlatformV6Receipt",
+                "connectorSetDisableIpv6",
+                "connectorV6NoRoute",
+                "connectorV6SelfCheck",
             ],
-            "the route surface, the heap readout, the status-edge trio, the reprotect pair, R2's path-state readout and R3's availability pair must stay appended at the registration tail"
+            "the route surface, the heap readout, the status-edge trio, the reprotect pair, R2's path-state readout, R3's availability pair, the S3 v6 pair, the S4 pair and the S4-d probe must stay appended at the registration tail"
         );
         let mut seen = std::collections::HashSet::new();
         for name in &names {
@@ -1201,6 +1225,140 @@ mod tests {
             reply(unsafe { napi_connector_route_set_applied(env, 0xC9 as NapiCallbackInfo) }),
             ACK_KIND_INVALID,
             "the kind is checked before the document"
+        );
+    }
+
+    /// S3-c (design §3.5 item 4): the shell calls
+    /// `connectorPlatformV6Receipt(gen, ok)` — a NUMBER generation and a
+    /// BOOLEAN verdict — and reads `{"accepted":<bool>}`. Driven end to end
+    /// through the host stubs so the WRAPPER's argument handling is what
+    /// answers: the documented two-argument call and a missing verdict both
+    /// answer the frozen document. The generation VALUE is not observable here
+    /// (a receipt with no live connector is refused for every argument — the
+    /// same reason the connector-level
+    /// `v6_napi_exports_answer_the_documented_shapes_without_a_connector` pins
+    /// the shape), so the `(number, boolean)` parameter types are pinned by the
+    /// core entry's `fn(u64, bool)` signature below.
+    #[test]
+    fn platform_v6_receipt_callback_takes_a_number_and_a_boolean() {
+        let _quiet = crate::n2_ring::test_guard();
+        reset();
+        let env = 0x1 as NapiEnv;
+        let gen = 0xE1usize;
+        let ok_true = 0xE3usize;
+        set_bool(ok_true, true);
+
+        // (number, boolean) — the documented call.
+        set_call_args(0xE4, &[gen, ok_true]);
+        assert_eq!(
+            reply(unsafe { napi_connector_platform_v6_receipt(env, 0xE4 as NapiCallbackInfo) }),
+            "{\"accepted\":false}",
+            "a two-argument (gen, ok) receipt with no connector is refused"
+        );
+
+        // ONE argument: the verdict defaults to false — never "accepted".
+        set_call_args(0xE5, &[gen]);
+        assert_eq!(
+            reply(unsafe { napi_connector_platform_v6_receipt(env, 0xE5 as NapiCallbackInfo) }),
+            "{\"accepted\":false}",
+            "a missing verdict defaults to false"
+        );
+
+        // The core entry behind the wrapper takes exactly `(gen: number,
+        // ok: boolean)` and answers the same document.
+        let receipt: fn(u64, bool) -> String = crate::connector::connector_platform_v6_receipt_json;
+        assert_eq!(receipt(7, true), "{\"accepted\":false}");
+        assert_eq!(receipt(0, false), "{\"accepted\":false}");
+    }
+
+    /// S4 (design §3.6): `connectorSetDisableIpv6(enabled: boolean)` takes ONE
+    /// boolean (the `disable_ipv6` switch value; missing = `true` = OFF, the
+    /// safe side) and answers `{"ok":true}` with no live connector — there is
+    /// nothing to withdraw and nothing to reconnect. `connectorV6NoRoute()`
+    /// takes no argument and answers `{"dst":null,"count":0}` off any Active
+    /// v6 generation.
+    #[test]
+    fn s4_v6_switch_and_no_route_callbacks_have_the_documented_shapes() {
+        let _quiet = crate::n2_ring::test_guard();
+        reset();
+        let env = 0x1 as NapiEnv;
+
+        let disable = 0xF1usize;
+        set_bool(disable, true);
+        set_call_args(0xF2, &[disable]);
+        assert_eq!(
+            reply(unsafe { napi_connector_set_disable_ipv6(env, 0xF2 as NapiCallbackInfo) }),
+            "{\"ok\":true}",
+            "withdrawal with no live connector"
+        );
+
+        // A missing argument defaults to OFF (`true`) — never an accidental
+        // enable — and still answers the plain ok.
+        set_call_args(0xF3, &[]);
+        assert_eq!(
+            reply(unsafe { napi_connector_set_disable_ipv6(env, 0xF3 as NapiCallbackInfo) }),
+            "{\"ok\":true}",
+            "missing switch value defaults to OFF"
+        );
+
+        // Enabling with no live connector needs no reconnect marker: the next
+        // connector_start reads the persisted config.
+        let enable = 0xF4usize;
+        set_bool(enable, false);
+        set_call_args(0xF5, &[enable]);
+        assert_eq!(
+            reply(unsafe { napi_connector_set_disable_ipv6(env, 0xF5 as NapiCallbackInfo) }),
+            "{\"ok\":true}"
+        );
+
+        set_call_args(0xF6, &[]);
+        assert_eq!(
+            reply(unsafe { napi_connector_v6_no_route(env, 0xF6 as NapiCallbackInfo) }),
+            "{\"dst\":null,\"count\":0}",
+            "no Active v6 generation => no destination is invented"
+        );
+
+        // The core entries behind the wrappers take exactly the documented
+        // signatures and answer the same documents.
+        let switch: fn(bool) -> String = crate::connector::connector_set_disable_ipv6_json;
+        assert_eq!(switch(true), "{\"ok\":true}");
+        assert_eq!(switch(false), "{\"ok\":true}");
+        let readout: fn() -> String = crate::connector::connector_v6_no_route_json;
+        assert_eq!(readout(), "{\"dst\":null,\"count\":0}");
+    }
+
+    /// S4-d: `connectorV6SelfCheck(targetsJson: string)` takes ONE string (the
+    /// shell's target array) and answers the documented document. With no live
+    /// connector nothing can be validated or probed: the honest answer is
+    /// `unavailable:"no-connector"`, never a fabricated all-failed verdict —
+    /// and the same holds for a missing argument.
+    #[test]
+    fn s4d_v6_self_check_callback_takes_one_targets_json() {
+        let _quiet = crate::n2_ring::test_guard();
+        reset();
+        let env = 0x1 as NapiEnv;
+
+        let targets = 0xF7usize;
+        set_string(targets, r#"["fd2a:85e7:f05b:9218::dead:beef"]"#);
+        set_call_args(0xF8, &[targets]);
+        assert_eq!(
+            reply(unsafe { napi_connector_v6_self_check(env, 0xF8 as NapiCallbackInfo) }),
+            "{\"sent\":[],\"failed\":[],\"unavailable\":\"no-connector\"}"
+        );
+
+        // Missing argument ⇒ "" ⇒ still the no-connector answer (never a
+        // silently accepted empty target list).
+        set_call_args(0xF9, &[]);
+        assert_eq!(
+            reply(unsafe { napi_connector_v6_self_check(env, 0xF9 as NapiCallbackInfo) }),
+            "{\"sent\":[],\"failed\":[],\"unavailable\":\"no-connector\"}"
+        );
+
+        // The core entry behind the wrapper has the documented signature.
+        let self_check: fn(&str) -> String = crate::connector::connector_v6_self_check_json;
+        assert_eq!(
+            self_check(r#"["fd2a::1"]"#),
+            "{\"sent\":[],\"failed\":[],\"unavailable\":\"no-connector\"}"
         );
     }
 
@@ -2084,6 +2242,56 @@ unsafe extern "C" fn napi_connector_resource_status(env: NapiEnv, _info: NapiCal
 // address, routes + default marks, DNS, peer summary — public keys only).
 unsafe extern "C" fn napi_connector_network_config(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     ret_json(env, crate::connector::connector_network_config_json())
+}
+
+// S3 (design §3.5): the v6 generation bound to the current desired v6
+// configuration + H4's no-retry latch. Read-only, no generation is allocated.
+unsafe extern "C" fn napi_connector_v6_generation(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    ret_json(env, crate::connector::connector_v6_generation_json())
+}
+
+// S3 (design §3.5 item 4): the shell reports the platform's verdict for v6
+// generation `gen` — `connectorPlatformV6Receipt(gen: number, ok: boolean)`
+// → `{"accepted":<bool>}`. A missing / negative / non-numeric first argument
+// answers `false` (a rejected receipt is honest; it can never activate a
+// generation).
+unsafe extern "C" fn napi_connector_platform_v6_receipt(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let a = cb_args(env, info);
+    let gen = a.i32_at(0, -1);
+    let ok = a.bool_at(1, false);
+    ret_json(
+        env,
+        crate::connector::connector_platform_v6_receipt_json(gen.max(0) as u64, ok),
+    )
+}
+
+// S4 (design §3.6): `connectorSetDisableIpv6(enabled: boolean)` →
+// `{"ok":true}` (withdrawal) / `{"ok":true,"reconnect_required":true}`
+// (enabling: only a NEW connection may start dual-stack, D2).
+//
+// `enabled` is the `disable_ipv6` switch value: `true` = IPv6 overlay OFF
+// (the omitted-config product default), i.e. the parameter names the SAME
+// flag the Rust method [`crate::connector::ConnectorHandle::set_disable_ipv6`]
+// takes. A missing argument defaults to `true` (OFF) — the safe side.
+unsafe extern "C" fn napi_connector_set_disable_ipv6(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let enabled = cb_args(env, info).bool_at(0, true);
+    ret_json(env, crate::connector::connector_set_disable_ipv6_json(enabled))
+}
+
+// S4-d v6 capture self-check: `connectorV6NoRoute()` → the generation readout
+// (`{"dst":…,"count":…}` off any generation; the full S4-d document with a
+// generation — see `crate::connector::connector_v6_no_route_json`).
+unsafe extern "C" fn napi_connector_v6_no_route(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    ret_json(env, crate::connector::connector_v6_no_route_json())
+}
+
+// S4-d CORE-native probe: `connectorV6SelfCheck(targetsJson: string)` takes the
+// shell's declared target array (`["<v6>",…]`) as ONE string; the CORE
+// validates every entry against the current `desired_cfg` and sends the probe
+// itself. Answers `{"sent":[…],"failed":[[dst,reason]…],"unavailable":null|"…"}`.
+unsafe extern "C" fn napi_connector_v6_self_check(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let a = cb_args(env, info);
+    ret_json(env, crate::connector::connector_v6_self_check_json(&a.string_at(0)))
 }
 
 unsafe extern "C" fn napi_connector_stop(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {

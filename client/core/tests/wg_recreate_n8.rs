@@ -321,7 +321,7 @@ impl Peer {
             pub_key_b64: peer_key.to_string(),
             allowed_ips: peer_ips
                 .iter()
-                .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+                .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
                 .collect(),
         }])
         .expect("apply_peers");
@@ -382,7 +382,7 @@ impl SlotEnd {
             pub_key_b64: peer_key.to_string(),
             allowed_ips: peer_ips
                 .iter()
-                .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+                .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
                 .collect(),
         }])
         .expect("buffered peers");

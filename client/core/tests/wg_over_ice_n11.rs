@@ -316,7 +316,8 @@ impl Node {
                 .iter()
                 .map(|(key, vpn)| WgPeerEntry {
                     pub_key_b64: key.clone(),
-                    allowed_ips: vec![config::Route { addr: *vpn, prefix_len: 32 }],
+                    allowed_ips: vec![config::Route::new_v4(*vpn, 32)
+                        .expect("valid v4 test route")],
                 })
                 .collect::<Vec<_>>(),
         )
@@ -523,14 +524,15 @@ fn gated_config(
         peer: None,
         peers: vec![netbird_core::network_map::PeerInfo {
             wg_pub_key: "peer".into(),
-            allowed_ips: vec![config::Route { addr: [10, 77, 0, 2], prefix_len: 32 }],
+            allowed_ips: vec![config::Route::new_v4([10, 77, 0, 2], 32)
+                .expect("valid v4 test route")],
             fqdn: None,
         }],
         peers_is_empty: false,
         offline_peers: vec![],
         routes: vec![netbird_core::network_map::ManagedRoute {
             id: "r-default".into(),
-            network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+            network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-d".into(),
             network_type: 1,
@@ -542,6 +544,7 @@ fn gated_config(
         }],
         skipped_routes: vec![],
         dns: None,
+        own_v6: None,
     };
     ShellNetworkConfig::from_map_gated(&map, false, tunnel_ready && ice_ready_for_default_route(ice))
 }
@@ -930,7 +933,7 @@ fn roam_node(secret_b64: &str, peer_key: &str, peer_vpn: [u8; 4]) -> (Arc<WgDevi
     feed.feed_wg_socket(wg_raw).expect("wg");
     feed.apply_peers(&[WgPeerEntry {
         pub_key_b64: peer_key.to_string(),
-        allowed_ips: vec![config::Route { addr: peer_vpn, prefix_len: 32 }],
+        allowed_ips: vec![config::Route::new_v4(peer_vpn, 32).expect("valid v4 test route")],
     }])
     .expect("peers");
     (feed, wg_raw, sv[1], sv[0])

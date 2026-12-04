@@ -619,6 +619,7 @@ async fn failing_provider_fails_closed_to_terminal_error() {
             os_name: "harmonyos".into(),
             os_version: "5.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         deterministic_backoff(Some(Duration::ZERO)),
         SyncPolicy {
@@ -693,6 +694,7 @@ async fn every_redial_takes_a_fresh_fd_matching_attempts() {
             os_name: "harmonyos".into(),
             os_version: "5.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         deterministic_backoff(None),
         SyncPolicy {

@@ -140,8 +140,8 @@ use crate::backoff::{Clock, ExponentialBackoff, MonotonicClock, OsRandom, Rng};
 use crate::config::{self, ConfigError, Json};
 use crate::envelope::EnvelopeKeyPair;
 use crate::grpc::{
-    is_login_needed, GrpcTransport, LoginOutcome, LoginParams, ManagementGrpcClient, PeerKeySet,
-    PeerMeta,
+    is_login_needed, GrpcTransport, Ipv6CapabilitySwitch, LoginOutcome, LoginParams,
+    ManagementGrpcClient, PeerKeySet, PeerMeta,
 };
 use crate::hilog;
 use crate::management::ManagementError;
@@ -156,7 +156,7 @@ use crate::route_selector::RouteSelector;
 use crate::signal::{SignalMessage, SignalOutgoing};
 use crate::state::{ConnEvent, ConnState, StateMachine};
 use crate::sync::{SyncLoopEvent, SyncSession, SyncUpdate};
-use crate::util::{jbool, jinum, jnum, jstr};
+use crate::util::{jbool, jinum, jnum, jstr, json_escape};
 
 /// Pinned upstream commit the lifecycle semantics are modeled on (same pin
 /// as [`crate::grpc::UPSTREAM_COMMIT`]).
@@ -240,9 +240,10 @@ impl RecreateStatus {
 /// — the `kind` argument of the NAPI
 /// `connector_route_set_applied(routesJson, isRecreate, kind?)`. The automatic
 /// controlled-recreate budget ([`RECREATE_MAX`] / [`RECREATE_COOLDOWN_MS`]) is
-/// spent ONLY by [`RouteAckKind::Auto`]; `Initial` and `User` record the applied
-/// set and clear the pending request without touching it, because a user's live
-/// route toggle must never eat the automatic churn budget.
+/// spent ONLY by [`RouteAckKind::Auto`]; `Initial`, `User` and `V6Fallback`
+/// record the applied set and clear the pending request without touching it,
+/// because a user's live route toggle — and the MANDATED v4-only fallback —
+/// must never eat (or be refused by) the automatic churn budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteAckKind {
     /// The initial `create()` (legacy `is_recreate=false`).
@@ -253,17 +254,27 @@ enum RouteAckKind {
     /// A recreate the USER forced (live route toggle): records the applied set,
     /// spends no automatic budget, arms no cooldown.
     User,
+    /// S3-c (design §3.5 item 4): the MANDATED v4-only rebuild after the
+    /// platform refused the v6 configuration. Budget accounting is `User`'s
+    /// (the fallback is not routine churn — `RECREATE_MAX`/the cooldown can
+    /// never refuse it), but it is a DISTINCT kind: the recreate log names it
+    /// `kind=v6-fallback` and the applied fingerprint drops the v6 half the
+    /// platform no longer holds.
+    V6Fallback,
 }
 
 impl RouteAckKind {
-    /// Parse the NAPI `kind` argument: `initial` | `auto` | `user`. An ABSENT
-    /// argument never reaches here — the legacy 2-arg entry maps its boolean
-    /// instead (see [`connector_route_set_applied_json`]).
+    /// Parse the NAPI `kind` argument: `initial` | `auto` | `user` |
+    /// `v6-fallback`. An ABSENT argument never reaches here — the legacy 2-arg
+    /// entry maps its boolean instead (see
+    /// [`connector_route_set_applied_json`]). Unknown tokens are refused (no
+    /// silent fallback onto the budget-spending kind).
     fn parse(text: &str) -> Option<Self> {
         match text {
             "initial" => Some(RouteAckKind::Initial),
             "auto" => Some(RouteAckKind::Auto),
             "user" => Some(RouteAckKind::User),
+            "v6-fallback" => Some(RouteAckKind::V6Fallback),
             _ => None,
         }
     }
@@ -612,6 +623,55 @@ pub trait WgPeerApplier: Send + Sync + 'static {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    /// S1-b: submit v6 generation `gen` to the data plane (design §3.3 item 0:
+    /// the connector allocates the number at platform-submission time and calls
+    /// this ONCE per desired v6 configuration). Default: a no-op — a seam with
+    /// no v6 data plane (the registry/test seams) simply has nothing to tell.
+    fn begin_v6_generation(&self, _gen: u64) {}
+
+    /// S1-b: apply the platform receipt for `gen`. `true` iff this device now
+    /// holds `gen` as its Active generation: a PENDING same-number generation
+    /// is activated, and a duplicate receipt for the already-Active same
+    /// generation is idempotent (`true`, no state change). Any late / unknown /
+    /// already-retired number stays non-Active and returns `false` (the device
+    /// enforces the same-generation rule and logs `receipt-stale`). Default
+    /// `false`: a seam that cannot host v6 must never pretend it confirmed a
+    /// generation.
+    fn confirm_v6_generation(&self, _gen: u64) -> bool {
+        false
+    }
+
+    /// S1-b: invalidate the live v6 generation (`reason` is the retire token:
+    /// `v6-withdrawn`, `mtu-below-floor`, `platform-rejected`, `vpn-destroy`,
+    /// `vpn-recreate`). Default: a no-op — no v6 generation can exist.
+    fn retire_v6_generation(&self, _reason: &str) {}
+
+    /// S4-d: bind OUR v6 overlay interface address to the current generation
+    /// (design §3.7.1, S4-d signal 1). `None` withdraws it. Default: a no-op —
+    /// a seam with no v6 data plane has nothing to attribute kernel evidence
+    /// to. Must stay SILENT (no log line): the off state calls it with `None`
+    /// on every map apply and its log stream must remain byte-identical (H3).
+    fn set_v6_own_addr(&self, _addr: Option<std::net::Ipv6Addr>) {}
+
+    /// S4-d: the per-generation v6 self-check readout behind
+    /// `connectorV6NoRoute()` (no-route capture, the kernel's own address
+    /// evidence, the native probe targets and the probe-unavailable reason).
+    /// `None` = no v6 generation on the data plane — the caller renders the
+    /// pre-S4-d `{"dst":null,"count":0}` document. Default `None`.
+    fn v6_self_check_snapshot(&self) -> Option<crate::wg_device::V6SelfCheckState> {
+        None
+    }
+
+    /// S4-d: send the CORE-native v6 probe to `targets` (design §3.7.1, S4-d
+    /// signal 2). Default: an honest "this seam has no v6 data plane" answer —
+    /// a registry-style test seam must never pretend it probed.
+    fn v6_probe_send(
+        &self,
+        targets: &[std::net::Ipv6Addr],
+    ) -> crate::wg_device::ProbeSendResult {
+        crate::wg_device::ProbeSendResult::unavailable("no-v6-dataplane", targets)
+    }
 }
 
 /// In-process WG peer registry — the N3-5..N6 production default, kept as
@@ -932,6 +992,15 @@ pub struct ConnectorConfig {
     /// data plane cannot carry traffic (traffic-black-hole risk acknowledged
     /// by the caller). Default FALSE; honored state is logged loudly.
     pub force_default_route: bool,
+    /// S3 / design §3.6 / §7 D2：IPv6 overlay 产品开关（JSON 键
+    /// `disable_ipv6`，**默认 `true` = 关闭**；省略即关闭）。这是壳层 UI
+    /// 开关下发的唯一入口：`false` 才允许 `desired_cfg` 含 v6、快照才带
+    /// v6 尾字段。S4 起它**同时**门控管理端能力位宣告
+    /// （`PeerCapabilityIPv6Overlay`）；关闭态的 meta 仍与 HEAD 逐字节相同
+    /// （H1）。运行时切换走
+    /// [`ConnectorHandle::set_disable_ipv6`]。非法值让整个 start 配置解析
+    /// 失败（`invalid-config`）。
+    pub disable_ipv6: bool,
     /// N3-7: dev opt-in — permit an UNPROTECTED direct management dial
     /// (`connector_start` without a protected socket). NOT upstream
     /// behavior; the production path is `connector_start_with_socket`.
@@ -1037,6 +1106,7 @@ impl ConnectorConfig {
     ///   "netbird_version": "0.1.0",
     ///   "connect_timeout_ms": 5000, "request_timeout_ms": 10000,
     ///   "force_default_route": false,
+    ///   "disable_ipv6": true,
     ///   "allow_unprotected_management": false,
     ///   "relay_enabled": false,
     ///   "ice_fixed_port": 0,
@@ -1132,6 +1202,8 @@ impl ConnectorConfig {
         let mut request_timeout = DEFAULT_REQUEST_TIMEOUT;
         let mut force_default_route = false;
         let mut allow_unprotected_management = false;
+        // S3: IPv6 overlay product switch (omitted = `true` = OFF, T0 D2).
+        let mut disable_ipv6: Option<bool> = None;
         let mut ice_fixed_port: u16 = 0;
         let mut advertised_candidates: Vec<crate::ice::Candidate> = Vec::new();
         let mut relay_enabled = false;
@@ -1196,6 +1268,15 @@ impl ConnectorConfig {
                 }
                 "force_default_route" => {
                     force_default_route = field_bool(val, "force_default_route")?
+                }
+                "disable_ipv6" => {
+                    if disable_ipv6.is_some() {
+                        return Err(ConfigError::Field {
+                            field: "disable_ipv6",
+                            reason: "duplicate field".into(),
+                        });
+                    }
+                    disable_ipv6 = Some(field_bool(val, "disable_ipv6")?);
                 }
                 "allow_unprotected_management" => {
                     allow_unprotected_management =
@@ -1345,14 +1426,27 @@ impl ConnectorConfig {
             GrpcTransport::Plaintext
         };
 
+        // S4: omitted = OFF (T0 D2). The switch now gates BOTH `desired_cfg`
+        // and the management capability bit (H1 lifted at S4): the SAME shared
+        // switch rides `meta.disable_ipv6`, so a runtime toggle reaches the next
+        // Login / Sync first frame / SyncMeta.
+        let disable_ipv6 = disable_ipv6.unwrap_or(true);
+
         Ok(ConnectorConfig {
             management_url,
             transport,
             keys: EnvelopeKeyPair::from_secret_bytes(&private_key),
-            meta: PeerMeta { hostname, os_name, os_version, netbird_version },
+            meta: PeerMeta {
+                hostname,
+                os_name,
+                os_version,
+                netbird_version,
+                disable_ipv6: Ipv6CapabilitySwitch::new(disable_ipv6),
+            },
             connect_timeout,
             request_timeout,
             force_default_route,
+            disable_ipv6,
             allow_unprotected_management,
             ice_fixed_port,
             advertised_candidates,
@@ -1669,8 +1763,16 @@ pub const PEER_AUTH_LEGACY_SERVER_DIAG: &str = "connector: peer_auth enabled but
 struct AdvertisedRoutes {
     /// `NetworkMap.serial` of the snapshot these rows came from.
     serial: u64,
-    /// Every advertised managed route, in map order (unfiltered).
+    /// Every advertised **IPv4** managed route, in map order (unfiltered).
+    /// The public catalog (`routes_document`) is the IPv4 product projection
+    /// until S3, so this stays v4-only.
     routes: Vec<crate::network_map::ManagedRoute>,
+    /// The rows the selector arbitrates over AND the WG seam installs: the
+    /// IPv4 rows above plus every PAIRED `-v6` exit row (right after its base)
+    /// plus the non-default IPv6 subnet rows. Orphan `::/0` rows are already
+    /// dropped here (design §3.4). Internal only — never rendered into the
+    /// public catalog.
+    arbitration_routes: Vec<crate::network_map::ManagedRoute>,
 }
 
 /// T0 e15ac: outcome of one live route-selection update
@@ -1695,34 +1797,139 @@ struct RouteSelectionOutcome {
     wg_apply_failed: bool,
 }
 
-/// T0 e15ac: does the platform route set have to be replaced?
+/// S3: the v6 half of `desired_cfg` (design §3.3 item 0 / §3.5 item 1), as
+/// resolved at map-apply time: the interface address with HOST BITS PRESERVED,
+/// its prefix length, the masked network (`own_v6_cidr`, the shell's v6 tunnel
+/// subnet route source) and the generation the tracker bound to it.
 ///
-/// Compares the PREFIX SET, not the row list: the platform installs one route
-/// per prefix, so an HA owner/metric swap on the same prefixes (management can
-/// move which peer serves a network, and the WG device picks the actual owner
-/// per session, without changing the advertised prefixes) must NOT ask for an OS
-/// replace — the WG table is re-applied either way. An UNKNOWN applied set
-/// (`None`: the shell never ACKed one, e.g. an older shell) always reports the
-/// need, so the signal is never silently absent.
+/// `None` on the state = `desired_cfg` carries no v6 (off state, switch off,
+/// MTU below the floor, or H4 no-retry) — every public v6 key is omitted then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesiredV6 {
+    addr: std::net::Ipv6Addr,
+    prefix_len: u8,
+    cidr: String,
+    generation: u64,
+}
+
+/// S3 (design §3.5 item 3): the NORMALIZED configuration the recreate decision
+/// compares. `generation` / `serial` / confirmation state are deliberately
+/// ABSENT — they only associate receipts and must never force a rebuild.
 ///
-/// T0 native5f: the same rule now ALSO governs the automatic
-/// `recreate.required` signal in [`ConnectorShared::refresh_net_gate_at`], so
-/// the setter's `recreate_needed` and the watcher's auto signal can never
-/// disagree about a row-shape-only change (an HA owner swap on unchanged
-/// prefixes must not consume the [`RECREATE_MAX`] / [`RECREATE_COOLDOWN_MS`]
-/// budget). The budget, the cooldown, the ACK kinds and the frozen
-/// `connector_status` fields are unchanged.
-fn recreate_needed_for(desired: &[String], applied: Option<&[String]>) -> bool {
-    let Some(applied) = applied else {
-        return true;
-    };
-    let mut desired: Vec<&str> = desired.iter().map(String::as_str).collect();
-    let mut applied: Vec<&str> = applied.iter().map(String::as_str).collect();
-    desired.sort_unstable();
-    desired.dedup();
-    applied.sort_unstable();
-    applied.dedup();
-    desired != applied
+/// Fields (the documented list): v4 address/prefix, v6 interface address/
+/// prefix, v6 network (`own_v6_cidr`), the effective MTU **and its source**,
+/// the family set, and the route set **with family**. The route set is a
+/// deduplicated sorted set of `(network, family)` pairs, preserving the
+/// pre-v6 prefix-set rule (an HA owner/metric swap or a duplicate/permuted row
+/// is NOT a desired-set change).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormalizedTunnelConfig {
+    address_v4: Option<String>,
+    address_v4_prefix_len: Option<u8>,
+    address_v6: Option<String>,
+    address_v6_prefix_len: Option<u8>,
+    own_v6_cidr: Option<String>,
+    mtu: u16,
+    mtu_source: &'static str,
+    families: Vec<u8>,
+    routes: Vec<(String, u8)>,
+}
+
+fn route_family_from_text(network: &str) -> u8 {
+    if network.contains(':') {
+        2
+    } else {
+        1
+    }
+}
+
+impl NormalizedTunnelConfig {
+    /// Replace the route set (the only field that moves after the map apply:
+    /// the live default-route gate / selection setter re-gate it) and rebuild
+    /// the derived family set from the tunnel address lanes + route families.
+    fn with_routes(&self, routes: &[String]) -> Self {
+        let mut normalized: Vec<(String, u8)> = routes
+            .iter()
+            .map(|network| (network.clone(), route_family_from_text(network)))
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        let mut families: Vec<u8> = Vec::new();
+        if self.address_v4.is_some() {
+            families.push(1);
+        }
+        if self.address_v6.is_some() {
+            families.push(2);
+        }
+        for (_, family) in &normalized {
+            if !families.contains(family) {
+                families.push(*family);
+            }
+        }
+        families.sort_unstable();
+        Self { routes: normalized, families, ..self.clone() }
+    }
+
+    /// S3-c (design §3.5 item 4): the v4-ONLY twin of this configuration — what
+    /// the platform holds after the mandated fallback rebuild, which drops
+    /// every v6 field (no v6 link address, no v6 network). The family set is
+    /// rebuilt from the v4 address lane plus the ACKed route strings, so a
+    /// route family only survives if the shell actually reported such a route.
+    fn without_v6(&self, routes: &[String]) -> Self {
+        Self {
+            address_v6: None,
+            address_v6_prefix_len: None,
+            own_v6_cidr: None,
+            ..self.clone()
+        }
+        .with_routes(routes)
+    }
+}
+
+/// Build the normalized config from one applied map plus its `desired_cfg`
+/// v6 half and the EXPORTED (gated) route strings.
+fn normalized_tunnel_config(
+    map: &NetworkMap,
+    desired_v6: Option<&DesiredV6>,
+    routes: &[String],
+) -> NormalizedTunnelConfig {
+    let (address_v4, address_v4_prefix_len) =
+        split_own_v4_address(map.peer.as_ref().and_then(|peer| peer.address.as_deref()));
+    let announced = map
+        .peer
+        .as_ref()
+        .and_then(|peer| peer.mtu)
+        .and_then(|mtu| u32::try_from(mtu).ok());
+    let (mtu, mtu_source) = crate::v6_lifecycle::effective_tunnel_mtu(None, announced);
+    NormalizedTunnelConfig {
+        address_v4,
+        address_v4_prefix_len,
+        address_v6: desired_v6.map(|v6| v6.addr.to_string()),
+        address_v6_prefix_len: desired_v6.map(|v6| v6.prefix_len),
+        own_v6_cidr: desired_v6.map(|v6| v6.cidr.clone()),
+        mtu,
+        mtu_source,
+        families: Vec::new(),
+        routes: Vec::new(),
+    }
+    .with_routes(routes)
+}
+
+/// S3: does the platform route set have to be replaced for the desired
+/// configuration to take effect? Compares the whole NORMALIZED configuration
+/// (see [`NormalizedTunnelConfig`]), not a serial / generation / receipt
+/// state. An UNKNOWN applied config (`None`: the shell never ACKed one) always
+/// reports the need, so the signal is never silently absent (unchanged N8
+/// rule).
+fn recreate_needed_for(
+    desired: Option<&NormalizedTunnelConfig>,
+    applied: Option<&NormalizedTunnelConfig>,
+) -> bool {
+    match (desired, applied) {
+        (_, None) => true,
+        (None, Some(_)) => true,
+        (Some(desired), Some(applied)) => desired != applied,
+    }
 }
 
 /// 证书姿态 S1/S2（certificate posture）：management 下发的 certificate-posture
@@ -1865,8 +2072,74 @@ fn effective_routes(
     selection: &mut RouteSelector,
     routes: &[crate::network_map::ManagedRoute],
 ) -> Vec<crate::network_map::ManagedRoute> {
-    selection.reconcile_exit_nodes(routes);
+    // S2: the reconcile mirrors every v4/v6 exit pair first and returns the
+    // post-arbitration repairs (`N6_ROUTE_MAP|pair-fix|…`). The repair list is
+    // empty for a graph without pairs, so the IPv4-only path emits nothing new.
+    for fix in selection.reconcile_exit_nodes(routes) {
+        hilog::emit(&crate::route_audit::pair_fix_line(
+            &fix.base,
+            fix.from.as_str(),
+            fix.to.as_str(),
+        ));
+    }
     selection.filter_selected_exit_nodes(routes)
+}
+
+/// The rows the route selector arbitrates over and the WG seam installs.
+///
+/// It is the ORIGINAL map order with two changes (design §3.4 S2):
+/// - every valid paired `-v6` exit row is moved right after its base's first
+///   `0.0.0.0/0` candidate, so the pair stays together in the effective list;
+/// - every `::/0` row whose pair does not hold (orphan / naming conflict) is
+///   dropped before selection, WG and the platform can see it.
+///
+/// Non-default IPv6 subnet rows (and every IPv4 row) are kept in place. The
+/// public catalog, shell snapshot and `route_count` remain IPv4 projections.
+fn routing_rows(routes: &[crate::network_map::ManagedRoute]) -> Vec<crate::network_map::ManagedRoute> {
+    use crate::route_selector::{is_paired_v6_exit, is_rejected_v6_exit, V6_EXIT_SUFFIX};
+    let mut out: Vec<crate::network_map::ManagedRoute> = Vec::with_capacity(routes.len());
+    let mut emitted_partner = std::collections::BTreeSet::new();
+    // HA exit groups: the whole synthesized `-v6` partner group follows the
+    // LAST v4 candidate of its base NetID, so every HA candidate of the pair
+    // reaches the WG table and the v4 rows stay first.
+    let mut base_total: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for route in routes {
+        if route.network.is_default_v4() {
+            *base_total.entry(route.net_id.clone()).or_default() += 1;
+        }
+    }
+    let mut base_seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for route in routes {
+        if is_rejected_v6_exit(route, routes) {
+            continue;
+        }
+        if route.network.is_default_v6() {
+            // Paired partners are emitted next to their base below.
+            continue;
+        }
+        if !route.network.is_default_v4() {
+            out.push(route.clone());
+            continue;
+        }
+        let seen = base_seen.entry(route.net_id.clone()).or_default();
+        *seen += 1;
+        let last_base_row =
+            *seen >= base_total.get(&route.net_id).copied().unwrap_or(1);
+        out.push(route.clone());
+        if !last_base_row {
+            continue;
+        }
+        let partner_id = format!("{}{V6_EXIT_SUFFIX}", route.net_id);
+        if !emitted_partner.insert(partner_id.clone()) {
+            continue;
+        }
+        for partner in routes.iter().filter(|r| r.net_id == partner_id) {
+            if is_paired_v6_exit(partner, routes) {
+                out.push(partner.clone());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -1916,6 +2189,35 @@ struct StateInner {
     advertised_routes: Option<AdvertisedRoutes>,
     /// N3-7: the (dev opt-in) force flag for the default-route gate.
     force_default_route: bool,
+    /// S3 / T0 D2: IPv6 overlay product switch (`true` = OFF, the omitted
+    /// config default). S4: it gates BOTH `desired_cfg` and the management
+    /// capability declaration; its live twin on [`ConnectorShared`] is
+    /// `v6_capability`.
+    disable_ipv6: bool,
+    /// S3: the v6 half of `desired_cfg` (`None` = no v6 in the desired
+    /// configuration — every public v6 key / v6 route / v6 vpn address is
+    /// omitted then).
+    desired_v6: Option<DesiredV6>,
+    /// S3-c1b (design §3.5 item 4): the connection-level "the platform refused
+    /// v6, the DESIRED configuration stays v4-only" latch. Same lifetime as the
+    /// tracker's `no_retry` (a NEW connection is a new state — `connector_start`
+    /// builds a fresh one): set by [`ConnectorShared::suppress_v6_desired`] on
+    /// a rejected platform receipt and consulted by
+    /// [`ConnectorShared::apply_v6_lifecycle`], so no later map of this
+    /// connection re-introduces the v6 half — the snapshot stays v4-only from
+    /// the rejection onward.
+    v6_suppressed: bool,
+    /// S3-c1b: the EFFECTIVE map (selection-filtered, applied DNS substituted)
+    /// the last snapshot was built from — the INPUT of the ONE construction path
+    /// ([`ConnectorShared::install_effective_snapshot`]), kept so a v6
+    /// suppression can re-derive the v4-only document without re-running the
+    /// apply's data-plane side effects. Cleared on stop like the snapshot.
+    last_snapshot_map: Option<NetworkMap>,
+    /// S3: the NORMALIZED desired configuration (recreate comparison side).
+    desired_cfg: Option<NormalizedTunnelConfig>,
+    /// S3: the NORMALIZED configuration the shell last ACKed as applied
+    /// (`None` = never ACKed yet — the recreate signal stays silent then).
+    applied_cfg: Option<NormalizedTunnelConfig>,
     /// N8: the route set the shell last reported as APPLIED to the platform
     /// VpnConfig at its (re)create() time (`None` = the shell never ACKed —
     /// e.g. an older shell; recreate signaling stays silent in that case).
@@ -1924,6 +2226,11 @@ struct StateInner {
     last_recreate_ms: Option<u64>,
     /// N8: the controlled-recreate state machine (required/count/exhausted).
     recreate: RecreateStatus,
+    /// S1-b: the v6 generation allocator + receipt bookkeeping (design §3.3
+    /// item 0). Default = no candidate seen, no generation, no retry bar —
+    /// which is exactly today's pre-v6 connection (off-state neutral: no
+    /// begin/retire call, no new log line, no new JSON key).
+    v6: crate::v6_lifecycle::V6GenerationTracker,
 }
 
 /// State shared between the connector worker tasks and the status/stop
@@ -1988,6 +2295,12 @@ struct ConnectorShared {
     /// start config refuses enabled-without-key, but test constructions may
     /// reach this type directly.
     peer_auth_has_key: bool,
+    /// S4 (design §3.6): the LIVE IPv6 overlay capability switch. It is the
+    /// SAME `Arc` every `PeerMeta` clone of this connection carries, so
+    /// flipping it here changes what the NEXT Login / Sync first frame /
+    /// SyncMeta declares; [`StateInner::disable_ipv6`] is its desired-side
+    /// twin and is kept in step by the switch entry points.
+    v6_capability: Ipv6CapabilitySwitch,
     /// N13-D1: LOCAL WG public key + injected seams (set at spawn; `None`
     /// = relay never attachable).
     relay_attach: Option<RelayAttach>,
@@ -2271,6 +2584,9 @@ impl ConnectorShared {
             // test-only constructor: an enabled generation always carries its
             // identity key in these tests (the real start config enforces it).
             peer_auth_enabled,
+            // test-only constructor: IPv6 overlay stays at the product OFF
+            // default unless a test opts in (`set_disable_ipv6`).
+            Ipv6CapabilitySwitch::default(),
         )
     }
 
@@ -2288,18 +2604,23 @@ impl ConnectorShared {
             route_selection,
             false,
             false,
+            // Test/reference constructions start in the product OFF state;
+            // the S1-b tests that exercise the v6 path opt in explicitly.
+            Ipv6CapabilitySwitch::default(),
         )
     }
 
     /// [`ConnectorShared::new_selected`] plus the L2 peer-auth switch (the
     /// production spawn passes it from [`ConnectorSecrets`]; the test-only
-    /// constructors keep it `false` unless they opt in).
+    /// constructors keep it `false` unless they opt in) and the S3 IPv6
+    /// overlay switch (`disable_ipv6`, default `true` = OFF).
     fn new_selected_with_peer_auth(
         force_default_route: bool,
         relay_attach: Option<RelayAttach>,
         route_selection: RouteSelector,
         peer_auth_enabled: bool,
         peer_auth_has_key: bool,
+        v6_capability: Ipv6CapabilitySwitch,
     ) -> Self {
         let relay_enabled = relay_attach.is_some();
         ConnectorShared {
@@ -2321,9 +2642,16 @@ impl ConnectorShared {
                 route_selection,
                 advertised_routes: None,
                 force_default_route,
+                disable_ipv6: v6_capability.disabled(),
+                desired_v6: None,
+                v6_suppressed: false,
+                last_snapshot_map: None,
+                desired_cfg: None,
+                applied_cfg: None,
                 applied_route_set: None,
                 last_recreate_ms: None,
                 recreate: RecreateStatus::default(),
+                v6: crate::v6_lifecycle::V6GenerationTracker::default(),
             }),
             cert_posture: Mutex::new(CertPostureState::default()),
             cert_store_dir: OnceLock::new(),
@@ -2337,6 +2665,7 @@ impl ConnectorShared {
             relay_enabled,
             peer_auth_enabled,
             peer_auth_has_key,
+            v6_capability,
             relay_attach,
             relay: Mutex::new(RelaySlot::default()),
             relay_carrier: Arc::new(std::sync::OnceLock::new()),
@@ -2510,7 +2839,11 @@ impl ConnectorShared {
     /// recreate state.
     fn routes_json(&self) -> String {
         let g = self.lock();
-        routes_document(&g.route_selection, g.advertised_routes.as_ref())
+        routes_document(
+            &g.route_selection,
+            g.advertised_routes.as_ref(),
+            g.desired_v6.is_some(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -2537,9 +2870,10 @@ impl ConnectorShared {
     /// Order of operations (the contract):
     /// 1. take `route_apply`, then `inner`; store the selection, remember
     ///    whether it actually changed;
-    /// 2. reconcile the exit-node selection against, then re-filter, the
-    ///    UNFILTERED advertised catalog
-    ///    ([`AdvertisedRoutes::routes`] — it is never rewritten, so the public
+    /// 2. mirror the v4/v6 exit pairs onto the request, then reconcile the
+    ///    exit-node selection against and re-filter the UNFILTERED
+    ///    [`AdvertisedRoutes::arbitration_routes`] (the v4 rows plus the valid
+    ///    `-v6` partners and v6 subnets — never rewritten, so the public
     ///    catalog keeps showing disabled candidates), rebuild
     ///    `net_routes_all`, `route_count` and the gated `net_config.routes`
     ///    (same default-route gate rule as [`ConnectorShared::refresh_net_gate`]
@@ -2555,16 +2889,29 @@ impl ConnectorShared {
     /// this function never claims an applied route set it cannot see.
     fn route_selection_set_at(
         &self,
-        selection: RouteSelector,
+        mut selection: RouteSelector,
         wg: &dyn WgPeerApplier,
     ) -> RouteSelectionOutcome {
         let mut g = self.lock();
-        let changed = g.route_selection != selection;
-        g.route_selection = selection;
         // The advertised catalog is never rewritten, but the reconcile mutates
         // the selection underneath it: take a local row copy (route lists are
-        // small) so the two borrows cannot alias.
-        let advertised = g.advertised_routes.as_ref().map(|adv| adv.routes.clone());
+        // small) so the two borrows cannot alias. The selection (and the WG
+        // seam) runs on `arbitration_routes`, which carries the PAIRED `-v6`
+        // exit rows as well as the v4 rows; the public catalog keeps the bare
+        // IPv4 projection.
+        let advertised = g
+            .advertised_routes
+            .as_ref()
+            .map(|adv| adv.arbitration_routes.clone());
+        // S2: the live request is a RAW document (the shell reads it back from
+        // the public catalog, which hides the internal `-v6` partner state).
+        // Mirror the pairs onto it BEFORE the change comparison so `changed`
+        // reflects the semantic selection and the reconcile starts consistent.
+        if let Some(routes) = advertised.as_ref() {
+            selection.mirror_v6_exit_pairs(routes);
+        }
+        let changed = g.route_selection != selection;
+        g.route_selection = selection;
         let filtered =
             advertised.map(|routes| effective_routes(&mut g.route_selection, &routes));
         let mut outcome = RouteSelectionOutcome { available: false, changed, ..Default::default() };
@@ -2573,11 +2920,20 @@ impl ConnectorShared {
             outcome.available = true;
             // net_routes_all is the UNGATED record of the EFFECTIVE list (the
             // live gate re-exports from it); route_count follows it.
+            // S3: when `desired_cfg` carries v6 the record follows the full
+            // family set (every entry names its family); off state stays the
+            // IPv4 projection.
+            let v6_enabled = g.desired_v6.is_some();
             g.net_routes_all = filtered
                 .iter()
+                .filter(|r| v6_enabled || r.network.family() == config::Family::V4)
                 .map(|r| ShellRouteEntry {
                     network: route_network_string(&r.network),
                     is_default: r.network.is_default(),
+                    family: v6_enabled.then(|| match r.network.family() {
+                        config::Family::V4 => 1,
+                        config::Family::V6 => 2,
+                    }),
                 })
                 .collect();
             let count = g.net_routes_all.len();
@@ -2598,8 +2954,15 @@ impl ConnectorShared {
             if let Some(snap) = g.net_config.as_mut() {
                 snap.routes = gated;
             }
-            outcome.recreate_needed =
-                recreate_needed_for(&outcome.desired_routes, g.applied_route_set.as_deref());
+            // S3: the desired fingerprint follows the re-gated route set; the
+            // recreate comparison sees the normalized config, not a serial.
+            if let Some(desired) = g.desired_cfg.as_mut() {
+                *desired = desired.with_routes(&outcome.desired_routes);
+            }
+            outcome.recreate_needed = recreate_needed_for(
+                g.desired_cfg.as_ref(),
+                g.applied_cfg.as_ref(),
+            );
             wg_routes = Some(filtered);
         }
         drop(g);
@@ -2755,13 +3118,18 @@ impl ConnectorShared {
                 .cloned()
                 .collect();
         }
-        // N8: desired (live-gated) vs applied route set → recreate signal.
+        // N8: desired (live-gated) vs applied configuration → recreate signal.
         let desired: Vec<String> = inner
             .net_routes_all
             .iter()
             .filter(|r| !r.is_default || allowed)
             .map(|r| r.network.clone())
             .collect();
+        // S3: the desired fingerprint follows the live-gated route set (an
+        // opened/held default route is a real config change).
+        if let Some(config) = inner.desired_cfg.as_mut() {
+            *config = config.with_routes(&desired);
+        }
         let dns_changed = {
             let slot = self.dns.lock_poison();
             snap.local_dns.local_resolver_ready = slot.runtime.as_ref().is_some_and(|runtime| runtime.handle().stats().running);
@@ -2769,30 +3137,47 @@ impl ConnectorShared {
                 |applied| applied != &snap.local_dns.platform_key())
         };
         inner.recreate.cooling_down = false;
-        match inner.applied_route_set.as_ref() {
-            // the shell never ACKed an applied set (older shell / initial
-            // create still pending): the signal stays silent — N7 behavior
+        match inner.applied_cfg.as_ref() {
+            // the shell never ACKed an applied configuration (older shell /
+            // initial create still pending): the signal stays silent — N7.
             None => {
                 inner.recreate.required = false;
                 inner.recreate.reason = "none".to_string();
             }
-            // T0 native5f: the SAME PREFIX-SET rule the live setter uses
-            // ([`recreate_needed_for`]). The platform installs one route per
-            // prefix, so an HA owner/metric swap — or merely duplicate/permuted
-            // rows — on the same prefixes is NOT a desired-set change and must
-            // neither raise the signal nor spend automatic recreate budget.
-            Some(applied) if !dns_changed && !recreate_needed_for(&desired, Some(applied)) => {
+            // S3: the NORMALIZED-config comparison ([`recreate_needed_for`]).
+            // Same configuration (same address/mtu/family/route set) ⇒ no
+            // rebuild, regardless of serial / generation / receipts. The route
+            // set stays a SET, so an HA owner/metric swap — or merely
+            // duplicate/permuted rows — on the same prefixes is NOT a
+            // desired-set change and must neither raise the signal nor spend
+            // automatic recreate budget.
+            Some(applied) if !dns_changed
+                && !recreate_needed_for(inner.desired_cfg.as_ref(), Some(applied)) =>
+            {
                 inner.recreate.required = false;
                 inner.recreate.reason = "none".to_string();
             }
             Some(_) => {
-                if inner.recreate.exhausted {
+                // S3-c1b (design §3.5 item 4): a mandated v4-only fallback is
+                // NOT routine churn. While the connection is v6-suppressed and
+                // the platform still holds a v6 config, the pending divergence
+                // IS that fallback — the automatic budget (`RECREATE_MAX`) and
+                // its cooldown bound ROUTINE recreates only, so neither may
+                // refuse/park it. It clears with the shell's `v6-fallback` ACK,
+                // not with the budget.
+                let fallback_pending = inner.v6_suppressed
+                    && inner
+                        .applied_cfg
+                        .as_ref()
+                        .is_some_and(|applied| applied.address_v6.is_some());
+                if inner.recreate.exhausted && !fallback_pending {
                     // budget spent: never again this connector lifetime
                     inner.recreate.required = false;
                     inner.recreate.reason = "limit-reached".to_string();
-                } else if inner
-                    .last_recreate_ms
-                    .map_or(false, |t| now_ms.saturating_sub(t) < RECREATE_COOLDOWN_MS)
+                } else if !fallback_pending
+                    && inner
+                        .last_recreate_ms
+                        .map_or(false, |t| now_ms.saturating_sub(t) < RECREATE_COOLDOWN_MS)
                 {
                     // parked inside the cooldown; the next periodic read
                     // re-raises it once the window has passed
@@ -2855,6 +3240,19 @@ impl ConnectorShared {
     fn ack_applied_platform_set(&self, routes: Vec<String>, applied_dns: Option<(String, Vec<String>)>, kind: RouteAckKind, now_ms: u64) {
         let mut g = self.lock();
         g.applied_route_set = Some(routes.clone());
+        // S3: record the NORMALIZED applied configuration. The platform ACK
+        // carries the route set only; the tunnel/address/MTU half is the
+        // current `desired_cfg` base (the config the shell just submitted).
+        // `generation` / `serial` never enter this value.
+        // S3-c: the v6-fallback rebuild submitted a v4-ONLY platform config, so
+        // the applied record drops the v6 half too — recording it as applied
+        // would claim a v6 link address / network the platform does not hold
+        // (design §3.5 item 4: "回退后的 v4-only 配置要成为新的 applied").
+        let applied_cfg = g.desired_cfg.as_ref().map(|desired| match kind {
+            RouteAckKind::V6Fallback => desired.without_v6(&routes),
+            _ => desired.with_routes(&routes),
+        });
+        g.applied_cfg = applied_cfg;
         // Only create's receipt is evidence. Missing legacy payload is unknown,
         // even if a newer desired config is already available here.
         self.dns.lock_poison().applied = applied_dns;
@@ -2894,6 +3292,20 @@ impl ConnectorShared {
                 g.recreate.required = false;
                 hilog::emit(&format!(
                     "connector: user route change acked (auto budget untouched, routes={})",
+                    routes.len()
+                ));
+            }
+            RouteAckKind::V6Fallback => {
+                // S3-c (design §3.5 item 4): the SAME accounting as `User` —
+                // deliberately NOT touching `count` / `last_recreate_ms` /
+                // `exhausted` (and not re-rendering `cooling_down`): the
+                // budget and its cooldown bound ROUTINE recreates only, and
+                // the mandated v4-only fallback must never be refused by them.
+                // A DISTINCT log line keeps a fallback from being mistaken for
+                // a user toggle.
+                g.recreate.required = false;
+                hilog::emit(&format!(
+                    "connector: v6 fallback acked (kind=v6-fallback, auto budget untouched, routes={})",
                     routes.len()
                 ));
             }
@@ -3860,6 +4272,17 @@ impl ConnectorShared {
                 route,
             ));
         }
+        // S2 (design §3.4): every `::/0` row that cannot form a v4/v6 exit pair
+        // is rejected BEFORE selection/WG/platform. The original row is kept in
+        // the diagnostic only; `routing_rows` below drops it from every product
+        // consumer. A map without v6 rows emits nothing here.
+        for reject in crate::route_selector::v6_pair_rejects(&map.routes) {
+            hilog::emit(&crate::route_audit::pair_reject_line(
+                &reject.route.net_id,
+                &reject.route.network,
+                reject.reason.as_str(),
+            ));
+        }
         // decision B — the ONE filtering point. Order matters and is the
         // contract:
         //   1. the audit lines above ran on the UNFILTERED map (every
@@ -3881,11 +4304,33 @@ impl ConnectorShared {
         // This is a DELIBERATE behavior change from the v1 contract ("all exits
         // on", byte-identical to the pre-increment behavior) — see
         // `artifacts/upstream-eval-2026-11-30/spec-exit-wiring.md` §7 step 1.
+        // S0/S1/S2 (design §4): the dual-family ORIGINAL map stays the internal
+        // model, but every PRODUCT consumer keeps the pre-v6 IPv4 semantics.
+        // Route arbitration, the public catalog, the shell snapshot,
+        // `route_count`, the peer `allowed_ips` count and `host.apply` all run
+        // on the explicit IPv4 projection below. The raw v6 rows ride the
+        // effective list so the S1 WG data plane can install them into its v6
+        // table (the S0 boundary filter is gone; no counter moves here).
+        // S2: the arbitration input is no longer the bare v4 projection — it
+        // also carries the PAIRED `-v6` exit rows (right after their base) and
+        // the non-default v6 subnet rows, so a selected base mirrors its
+        // `::/0` partner into the WG v6 table. Orphan/ambiguous `::/0` rows are
+        // already dropped by `routing_rows`.
+        let v4_routes: Vec<crate::network_map::ManagedRoute> = map
+            .routes
+            .iter()
+            .filter(|r| r.network.family() == config::Family::V4)
+            .cloned()
+            .collect();
+        let arbitration_routes = routing_rows(&map.routes);
         let effective = {
             let mut g = self.lock();
-            let selected = effective_routes(&mut g.route_selection, &map.routes);
-            g.advertised_routes =
-                Some(AdvertisedRoutes { serial: map.serial, routes: map.routes.clone() });
+            let selected = effective_routes(&mut g.route_selection, &arbitration_routes);
+            g.advertised_routes = Some(AdvertisedRoutes {
+                serial: map.serial,
+                routes: v4_routes,
+                arbitration_routes,
+            });
             let mut effective = map.clone();
             effective.routes = selected;
             effective
@@ -3906,43 +4351,23 @@ impl ConnectorShared {
             }
         };
         let (local_dns, applied_dns) = self.apply_dns(map);
+        // S1-b/S3: the v6 generation lifecycle (design §3.3 item 0). It runs
+        // BEFORE the snapshot block: `desired_cfg` (and the generation bound at
+        // submission time) is what the shell snapshot must carry.
+        self.apply_v6_lifecycle(wg, map);
         {
             let mut g = self.lock();
-            g.last_serial = map.serial;
-            g.peer_count = peers;
-            g.route_count = map.routes.len();
-            // N3-6/N3-7: snapshot the shell-applicable subset, through the
-            // default-route safety gate (force flag + live WG readiness).
-            // N5d: the signal URI rides the snapshot so the shell can
-            // resolve + protect + feed the signal socket.
-            // N13-D1: relay readiness is the second carrier (independent of
-            // the ICE view — never merged into ICE counters).
-            let relay_ready = self.relay_ready();
-            let data_plane_ready =
-                two_path_readiness(wg.tunnel_ready(), ice_ready, relay_ready);
             let mut dns_map = map.clone();
             dns_map.dns = applied_dns;
-            let mut snapshot =
-                ShellNetworkConfig::from_map_gated(&dns_map, g.force_default_route, data_plane_ready);
-            snapshot.local_dns = local_dns;
-            if data_plane_ready && !g.force_default_route && !ice_ready && relay_ready {
-                // the relay path enabled the route — name it in the token
-                snapshot.default_route_reason = DEFAULT_ROUTE_REASON_RELAY_READY.to_string();
-            }
-            snapshot.signal = signal_uri;
-            // N2-H I2: the announced stun URIs (verbatim; empty = honest gap)
-            snapshot.stuns = stun_uris.unwrap_or_default();
-            // N7: keep the UNGATED route record so `refresh_net_gate` can
-            // re-export / re-hold the default route as live readiness moves
-            g.net_routes_all = map
-                .routes
-                .iter()
-                .map(|r| ShellRouteEntry {
-                    network: route_network_string(&r.network),
-                    is_default: r.network.is_default(),
-                })
-                .collect();
-            g.net_config = Some(snapshot);
+            self.install_effective_snapshot(
+                &mut g,
+                &dns_map,
+                local_dns,
+                signal_uri,
+                stun_uris,
+                ice_ready,
+                wg.tunnel_ready(),
+            );
         }
         // N5c: reconcile the per-peer ICE orchestrator with the map's
         // connectable peers (allowed_ips only — that is the data plane this
@@ -4002,15 +4427,428 @@ impl ConnectorShared {
             g.wg_apply_failed = true;
             g.wg_apply_errors += 1;
         }
-        // Routes / DNS / own address go to the shell side.
-        host.apply(map);
+        // S1-b: the v6 generation lifecycle ran BEFORE the snapshot block (it
+        // resolves `desired_cfg`, which the snapshot carries).
+        // Routes / DNS / own address go to the shell side. S0: the host seam
+        // is a PRODUCT consumer — hand it an explicit IPv4 projection so no v6
+        // route / allowed-ip / own address can ever reach the platform config
+        // (H3: with no v6 input this is byte-identical to the raw map).
+        let mut host_map = map.clone();
+        host_map.own_v6 = None;
+        host_map.routes.retain(|r| r.network.family() == config::Family::V4);
+        if let Some(peer) = host_map.peer.as_mut() {
+            peer.address_v6 = None;
+        }
+        for peer in host_map.peers.iter_mut().chain(host_map.offline_peers.iter_mut()) {
+            peer.allowed_ips.retain(|r| r.family() == config::Family::V4);
+        }
+        host.apply(&host_map);
         self.lock().last_update_unix = Some(unix_now());
         hilog::emit(&format!(
             "connector: network map applied serial={} peers={} routes={}",
             map.serial,
             map.peers.len(),
-            map.routes.len()
+            // S1: the applied-route count stays the IPv4 product count (the
+            // v6 rows above are consumed by the WG v6 table).
+            map.routes.iter().filter(|r| r.network.family() == config::Family::V4).count()
         ));
+    }
+
+    /// THE shell-snapshot construction path (design §3.5 item 1, shared since
+    /// S3-c1b): from the EFFECTIVE map (`dns_map` = selection-filtered map with
+    /// the applied DNS substituted) it derives, under the caller's state lock,
+    /// the shell snapshot, the un-gated route record (`net_routes_all`), the
+    /// route counter and the normalized DESIRED configuration — and remembers
+    /// the input in [`StateInner::last_snapshot_map`].
+    ///
+    /// `apply_update` calls it for every applied map; the v6 suppression
+    /// ([`ConnectorShared::suppress_v6_desired`]) calls it again with
+    /// `desired_v6 = None`, so the v4-only document it produces is EXACTLY what
+    /// a map apply without a v6 half would have produced (one path, no third
+    /// construction form). The v6 tail fields / per-route `family` keys / peer
+    /// v6 addresses appear only when `desired_v6` is `Some`; off state stays
+    /// byte-identical (H3).
+    fn install_effective_snapshot(
+        &self,
+        g: &mut StateInner,
+        dns_map: &NetworkMap,
+        local_dns: ShellLocalDns,
+        signal_uri: Option<String>,
+        stun_uris: Option<Vec<String>>,
+        ice_ready: bool,
+        wg_tunnel_ready: bool,
+    ) {
+        g.last_serial = dns_map.serial;
+        g.peer_count = dns_map.peers.len() + dns_map.offline_peers.len();
+        // S3: when `desired_cfg` carries v6 the route counter follows the full
+        // (gated) route set; off state stays the IPv4 product count.
+        let v6_enabled = g.desired_v6.is_some();
+        g.route_count = dns_map
+            .routes
+            .iter()
+            .filter(|r| v6_enabled || r.network.family() == config::Family::V4)
+            .count();
+        // N3-6/N3-7: snapshot the shell-applicable subset, through the
+        // default-route safety gate (force flag + live WG readiness).
+        // N5d: the signal URI rides the snapshot so the shell can resolve +
+        // protect + feed the signal socket.
+        // N13-D1: relay readiness is the second carrier (independent of the ICE
+        // view — never merged into ICE counters).
+        let relay_ready = self.relay_ready();
+        let data_plane_ready = two_path_readiness(wg_tunnel_ready, ice_ready, relay_ready);
+        let mut snapshot = match g.desired_v6.as_ref() {
+            Some(v6) => ShellNetworkConfig::from_map_gated_with_v6(
+                dns_map,
+                g.force_default_route,
+                data_plane_ready,
+                Some((v6.addr, v6.prefix_len)),
+                Some(v6.generation),
+            ),
+            None => {
+                ShellNetworkConfig::from_map_gated(dns_map, g.force_default_route, data_plane_ready)
+            }
+        };
+        snapshot.local_dns = local_dns;
+        if data_plane_ready && !g.force_default_route && !ice_ready && relay_ready {
+            // the relay path enabled the route — name it in the token
+            snapshot.default_route_reason = DEFAULT_ROUTE_REASON_RELAY_READY.to_string();
+        }
+        snapshot.signal = signal_uri;
+        // N2-H I2: the announced stun URIs (verbatim; empty = honest gap)
+        snapshot.stuns = stun_uris.unwrap_or_default();
+        // N7: keep the UNGATED route record so `refresh_net_gate` can re-export
+        // / re-hold the default route as live readiness moves.
+        g.net_routes_all = dns_map
+            .routes
+            .iter()
+            .filter(|r| v6_enabled || r.network.family() == config::Family::V4)
+            .map(|r| ShellRouteEntry {
+                network: route_network_string(&r.network),
+                is_default: r.network.is_default(),
+                family: v6_enabled.then(|| match r.network.family() {
+                    config::Family::V4 => 1,
+                    config::Family::V6 => 2,
+                }),
+            })
+            .collect();
+        // S3 recreate fingerprint: the normalized DESIRED configuration. Serial
+        // / generation / receipt state never enter it (design §3.5 item 3).
+        let exported: Vec<String> = snapshot.routes.iter().map(|r| r.network.clone()).collect();
+        let desired_cfg = Some(normalized_tunnel_config(dns_map, g.desired_v6.as_ref(), &exported));
+        g.desired_cfg = desired_cfg;
+        g.net_config = Some(snapshot);
+        // S3-c1b: remember the input of THIS path (re-derivation without replay).
+        g.last_snapshot_map = Some(dns_map.clone());
+    }
+
+    // -- S1-b: IPv6 generation lifecycle (design §3.3 item 0 / §4 S1) --------
+
+    /// Feed one applied full network map to the v6 generation tracker and
+    /// perform the resulting data-plane calls.
+    ///
+    /// Order (design §3.3 item 0): `desired_v6` gate (own_v6 ∧ switch on ∧
+    /// MTU ≥ 1280 ∧ not rejected) → MTU gate → retire of a live generation
+    /// that the new map invalidates → begin of the new generation. The
+    /// candidate dedupe is unchanged (a repeated map never re-begins).
+    ///
+    /// **Off-state neutral**: with no `own_v6` (or the switch OFF) the tracker
+    /// decides nothing and no v6 line is emitted.
+    ///
+    /// The resolved [`DesiredV6`] is stored on the state here — the shell
+    /// snapshot block right after reads it. That is why this runs BEFORE the
+    /// snapshot: `desired_cfg` is what the shell submits, and it must carry the
+    /// generation bound at submission time (design §3.3, 代号时点).
+    fn apply_v6_lifecycle(&self, wg: &dyn WgPeerApplier, map: &NetworkMap) {
+        let (decision, mtu, desired_present, own_v6) = {
+            let mut g = self.lock();
+            let policy = crate::v6_lifecycle::V6Policy::from_flag(g.disable_ipv6);
+            // The unified selection (shell `selectTunnelMtu` semantics): the
+            // announced `PeerConfig.mtu` wins when usable, else the base value,
+            // else 1280. The connector has no local-MTU input of its own today
+            // (`config.rs`'s local `mtu` is not part of the start document), so
+            // the base is the same official default the shell template carries.
+            let announced = map
+                .peer
+                .as_ref()
+                .and_then(|p| p.mtu)
+                .and_then(|m| u32::try_from(m).ok());
+            let mtu = crate::v6_lifecycle::effective_tunnel_mtu(None, announced);
+            // The S3 `desired_cfg` v6 half: the FOUR conditions (own_v6,
+            // switch, MTU floor, no-retry) — plus S3-c1b's connection-level
+            // suppression: once the platform refused v6, EVERY later map of
+            // this connection resolves v4-only, whatever it carries.
+            let desired = if g.v6_suppressed {
+                None
+            } else {
+                crate::v6_lifecycle::desired_v6(map, &policy, &g.v6)
+            };
+            // Diagnostics: a raw candidate blocked ONLY by the MTU floor still
+            // goes through `on_map` so the device retires with
+            // `mtu-below-floor` and the skip line keeps its meaning. Every
+            // other blocked case (switch off / withdrawn / rejected) feeds
+            // `None` (no begin, no skip line).
+            let candidate = if g.v6_suppressed {
+                None
+            } else if desired.is_some()
+                || (!policy.disable_ipv6
+                    && map.own_v6.is_some()
+                    && mtu.0 < crate::v6_lifecycle::V6_MTU_FLOOR)
+            {
+                map.own_v6
+            } else {
+                None
+            };
+            let decision =
+                g.v6.on_map(crate::v6_lifecycle::V6Candidate::from_map(candidate), mtu);
+            let generation = g.v6.generation();
+            g.desired_v6 = desired.and_then(|(addr, prefix_len)| {
+                let cidr = map.own_v6_cidr()?;
+                Some(DesiredV6 {
+                    addr,
+                    prefix_len,
+                    cidr: cidr.to_string(),
+                    generation: generation?,
+                })
+            });
+            if g.desired_v6.is_none() && candidate.is_some() {
+                // A tracked candidate that the four-condition gate no longer
+                // allows (e.g. the masked network could not be derived) must
+                // not leave the tracker's state live: withdraw it. The MTU /
+                // plain-withdrawal cases were already handled by the first
+                // call above (this is then a no-op).
+                let _ = g.v6.on_map(None, mtu);
+            }
+            (decision, mtu, g.desired_v6.is_some(), g.desired_v6.as_ref().map(|v| v.addr))
+        };
+        if let Some(reason) = decision.retire {
+            wg.retire_v6_generation(reason);
+        }
+        if let Some(gen) = decision.begin {
+            wg.begin_v6_generation(gen);
+        }
+        // S4-d: the device attributes kernel evidence (DAD NS / MLDv2) and the
+        // native probe's capture window to THIS generation's address. Silent
+        // with `None`, so the off state's log stream is untouched (H3).
+        wg.set_v6_own_addr(own_v6);
+        // The MTU provenance line is emitted ONLY when `desired_cfg` carries
+        // v6 (H3: a pre-v6 connection's log stream stays byte-identical).
+        if desired_present {
+            hilog::emit(&crate::v6_lifecycle::tunnel_mtu_line(mtu.0, mtu.1));
+        }
+        if let Some((mtu, source)) = decision.skip_mtu {
+            hilog::emit(&crate::v6_lifecycle::v6_gen_skip_line(mtu, source));
+        }
+    }
+
+    /// S1-b receipt hook (design §3.3 item 0, "代号与回执纪律"): `ok` applies
+    /// the platform receipt for `gen`; a failure retires the live generation
+    /// (`platform-rejected`) and arms H4's "no automatic retry this
+    /// connection" rule — and, since S3-c1b, immediately re-derives the DESIRED
+    /// side as v4-only ([`Self::suppress_v6_desired`]) so the shell's mandated
+    /// fallback rebuild and the core's desired configuration agree.
+    ///
+    /// Returns whether a generation is now Active on `gen` (the S3 shell path
+    /// uses this to decide the forwarding/rollback branch). Driven only by the
+    /// shell in S3; S1-b exercises it through unit tests.
+    fn platform_v6_receipt(&self, wg: &dyn WgPeerApplier, gen: u64, ok: bool) -> bool {
+        if ok {
+            wg.confirm_v6_generation(gen)
+        } else {
+            // Bind the decision FIRST so the state lock is released before the
+            // data-plane call (lock order: connector state → seam, never held
+            // across it).
+            let retire = self.lock().v6.on_platform_rejected();
+            if let Some(reason) = retire {
+                wg.retire_v6_generation(reason);
+            }
+            self.suppress_v6_desired(wg);
+            false
+        }
+    }
+
+    /// S3-c1b (design §3.5 item 4): the platform refused the v6 configuration —
+    /// withdraw v6 from the DESIRED side of THIS connection, immediately.
+    ///
+    /// Before this, the refusal only retired the generation + latched the
+    /// tracker's `no_retry`, both of which the NEXT map apply would honour. That
+    /// left a window in which `desired_cfg` still carried the v6 half while the
+    /// shell was rebuilding v4-only: the shell (which never retries dual-stack)
+    /// would ACK a v4-only set, `desired(v6) != applied(v4)` would raise
+    /// `recreate.required` again, and the automatic budget would be spent on
+    /// identical v4-only rebuilds until exhausted. Re-deriving here closes the
+    /// window: desired becomes v4-only NOW, the ONE `required` this raise
+    /// produces is the fallback rebuild the shell must do anyway, and the
+    /// `v6-fallback` ACK converges (`desired == applied`, `required=false`).
+    ///
+    /// Re-derivation goes through the SAME snapshot path a map apply uses
+    /// ([`Self::install_effective_snapshot`]) on the SAME effective map, with
+    /// `desired_v6 = None`; nothing is re-applied to the data plane (no DNS, ICE,
+    /// WG or host side effects), the serial stays the map's current one.
+    fn suppress_v6_desired(&self, wg: &dyn WgPeerApplier) {
+        // Same serialization as a map apply / the live selection setter
+        // (lock order: `route_apply` → state).
+        let _route_apply = self.route_apply.lock_poison();
+        // The gate inputs a map apply uses, read in the same order (orchestrator
+        // before the state lock).
+        let ice_ready = match self.ice.get().map(|ice| ice.lock_poison().summary()) {
+            Some(summary) => ice_ready_for_default_route(&summary),
+            None => true,
+        };
+        let mut g = self.lock();
+        let Some(map) = g.last_snapshot_map.clone() else {
+            // No map applied yet (nothing to withdraw — the first create is
+            // v4-only by construction, design §3.5 item 4 boundary ①).
+            g.v6_suppressed = true;
+            return;
+        };
+        let Some(snap) = g.net_config.as_ref() else {
+            g.v6_suppressed = true;
+            return;
+        };
+        // The sync-carried snapshot fields are not part of the map: carry the
+        // applied ones over unchanged (a v4-only re-derivation never touches
+        // DNS / signal / STUN).
+        let local_dns = snap.local_dns.clone();
+        let signal_uri = snap.signal.clone();
+        let stuns = snap.stuns.clone();
+        // H4: for the rest of this connection the desired configuration has no
+        // v6 half — later maps cannot re-introduce it (`v6_suppressed`).
+        g.v6_suppressed = true;
+        g.desired_v6 = None;
+        self.install_effective_snapshot(
+            &mut g,
+            &map,
+            local_dns,
+            signal_uri,
+            Some(stuns),
+            ice_ready,
+            wg.tunnel_ready(),
+        );
+        // The ONE rebuild the shell must perform is now visible (level-based:
+        // it clears only when the shell ACKs the v4-only applied set). Raised
+        // here rather than left to the next status read so the routine cooldown
+        // cannot park a MANDATED fallback (design §3.5 item 4: the budget bounds
+        // routine recreates only). An unknown/equal applied side raises nothing.
+        if g.applied_cfg.is_some()
+            && recreate_needed_for(g.desired_cfg.as_ref(), g.applied_cfg.as_ref())
+        {
+            if !g.recreate.required {
+                hilog::emit(&format!(
+                    "connector: recreate required (v6 desired withdrawn, fallback rebuild pending, routes={})",
+                    g.net_routes_all.len()
+                ));
+            }
+            g.recreate.required = true;
+            g.recreate.reason = "route-set-changed".to_string();
+            g.recreate.cooling_down = false;
+        }
+    }
+
+    /// S1-b: a connection-level destroy/recreate invalidates the live v6
+    /// generation. Returns whether the data plane was told (off state: no
+    /// call at all, so the pre-v6 seam call pattern is unchanged).
+    fn retire_v6_generation(&self, wg: &dyn WgPeerApplier, reason: &'static str) {
+        let retire = self.lock().v6.on_connection_retire();
+        if retire {
+            wg.retire_v6_generation(reason);
+        }
+    }
+
+    /// S1-b: the generation bound to the current desired v6 configuration
+    /// (`None` = no v6 in `desired_cfg`).
+    fn v6_generation(&self) -> Option<u64> {
+        self.lock().v6.generation()
+    }
+
+    /// S4-d: the v6 target-validation context of the CURRENT `desired_cfg` —
+    /// our own overlay address plus every v6 route the desired configuration
+    /// declares. The route set is the exported/gated `desired_cfg.routes` v6
+    /// entries PLUS the interface subnet (`own_v6_cidr`): the shell derives
+    /// `withTunnelSubnetRoute` from that same value, so the connected `/64`
+    /// really is part of what the platform was handed and a target inside it
+    /// is a legitimate probe destination (true-negative trap otherwise: the
+    /// trial's only declared v6 route WAS the tunnel subnet). Off state:
+    /// `(None, [])`.
+    fn v6_self_check_context(&self) -> V6SelfCheckContext {
+        let g = self.lock();
+        let own = g.desired_v6.as_ref().map(|v| v.addr);
+        let mut routes: Vec<config::Route> = match g.desired_cfg.as_ref() {
+            Some(cfg) => cfg
+                .routes
+                .iter()
+                .filter(|(_, family)| *family == 2)
+                .filter_map(|(network, _)| parse_v6_route_text(network))
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(v6) = g.desired_v6.as_ref() {
+            if let Some(own_subnet) = parse_v6_route_text(&v6.cidr) {
+                if !routes.contains(&own_subnet) {
+                    routes.push(own_subnet);
+                }
+            }
+        }
+        V6SelfCheckContext { own, routes }
+    }
+
+    /// TEST-ONLY: opt a v6-path fixture IN (`false`) / OUT (`true`) before a
+    /// map is applied. It moves BOTH sides of the switch (the shared
+    /// capability cell and the desired-side flag) with no withdrawal side
+    /// effects, because the fixtures call it before any v6 state exists. The
+    /// RUNTIME toggle is [`Self::user_set_disable_ipv6`].
+    #[cfg(test)]
+    fn set_disable_ipv6(&self, disable: bool) {
+        self.v6_capability.set_disabled(disable);
+        self.lock().disable_ipv6 = disable;
+    }
+
+    /// S4 (design §3.6 / §3.6.1 step ①): the user moved the IPv6 overlay
+    /// switch on the LIVE connection. Returns whether a NEW connection is
+    /// required for the new value to take effect.
+    ///
+    /// - `disable=true` (user turns IPv6 OFF): the shared capability switch
+    ///   flips FIRST, so the NEXT Login / Sync first frame / SyncMeta — whenever
+    ///   it is sent — carries no `PeerCapabilityIPv6Overlay` (H1: 撤宣告先于新
+    ///   Sync). A live generation is retired with reason `user-disabled` and
+    ///   the desired side is re-derived v4-only through the SAME snapshot path
+    ///   as the S3 platform-rejection fallback (one `required` rebuild for the
+    ///   shell, no automatic budget spent). No reconnect is performed here.
+    /// - `disable=false` (user turns IPv6 ON): ONLY a new connection may start
+    ///   dual-stack (D2: first batch explicit opt-in; the platform-rejection
+    ///   `no_retry` stays per connection). The live connection keeps the
+    ///   capability withdrawn and latches `v6_suppressed`, so no later map of
+    ///   this connection auto-begins a generation; the caller is told a
+    ///   reconnect is required.
+    fn user_set_disable_ipv6(&self, wg: &dyn WgPeerApplier, disable: bool) -> bool {
+        if !disable {
+            let mut g = self.lock();
+            g.disable_ipv6 = false;
+            // A live connection must not start advertising / forwarding v6 on
+            // its own; the next `connector_start` builds a fresh state.
+            g.v6_suppressed = true;
+            return true;
+        }
+        // Withdraw FIRST (the switch is read when the next frame is built).
+        self.v6_capability.set_disabled(true);
+        let was_enabled = {
+            let mut g = self.lock();
+            let was = !g.disable_ipv6;
+            g.disable_ipv6 = true;
+            was
+        };
+        if was_enabled {
+            self.retire_v6_generation(wg, crate::v6_lifecycle::V6_RETIRE_USER_DISABLED);
+            // Same v4-only re-derivation as the platform-refusal fallback: the
+            // desired configuration converges NOW; the shell's ONE rebuild
+            // clears `required` when it ACKs the v4-only applied set.
+            self.suppress_v6_desired(wg);
+        }
+        false
+    }
+
+    /// S1-b / H4: did the platform reject v6 on this connection?
+    fn v6_no_retry_this_connection(&self) -> bool {
+        self.lock().v6.no_retry()
     }
 }
 
@@ -6090,6 +6928,10 @@ const NO_NETWORK_MAP_JSON: &str = "{\"available\":false,\"reason\":\"no-network-
 pub struct ShellRouteEntry {
     pub network: String,
     pub is_default: bool,
+    /// S3: `1` (IPv4) / `2` (IPv6) when `desired_cfg` carries v6; `None` in the
+    /// off state, where the `family` key MUST NOT appear (H3②). The key is
+    /// tail-appended after `is_default`.
+    pub family: Option<u8>,
 }
 
 /// One resolver of the shell snapshot (management order, deduplicated).
@@ -6185,14 +7027,45 @@ pub struct ShellNetworkConfig {
     /// management/internals/shared/grpc/conversion.go:121 leaves it 0), so the
     /// shell keeps the official default 1280.
     pub mtu: Option<u16>,
+    /// S3（design §3.5 item 1 / §3.2 注）：本机 IPv6 overlay **接口地址**，
+    /// **保留主机位**（壳层 `LinkAddress` 需要主机地址 + 前缀；丢掉主机位
+    /// 会把接口配成网络号）。仅当 `desired_cfg` 含 v6 时出现；关态整组
+    /// 省略（不写 `null`、不写空数组，H3）。
+    pub address_v6: Option<String>,
+    /// S3：`address_v6` 的前缀长度（0..=128）。与 `address_v6` 同进同出。
+    pub address_v6_prefix_len: Option<u8>,
+    /// S3：**掩码后**的本机 v6 网段（账号 `/64` ⇒
+    /// `fd2a:85e7:f05b:9218::/64`），壳层 v6 隧道子网路由的唯一来源。
+    /// 与接口地址是两个值，不得混用（§3.2 注）。
+    pub own_v6_cidr: Option<String>,
+    /// S3：平台提交那一刻绑定到 `desired_cfg` 的 v6 代号（`u64`）。仅用于
+    /// 回执关联；**不参与重建判定**（§3.3 / §3.5 item 3）。
+    pub v6_gen: Option<u64>,
 }
 
-/// Canonical dotted-quad/prefix rendering of a parsed route network.
+/// Canonical family-aware rendering of a parsed route network. IPv4 output is
+/// byte-identical to the pre-dual-family form (`a.b.c.d/len`).
 fn route_network_string(route: &config::Route) -> String {
-    format!(
-        "{}.{}.{}.{}/{}",
-        route.addr[0], route.addr[1], route.addr[2], route.addr[3], route.prefix_len
-    )
+    route.to_string()
+}
+
+/// Split `PeerConfig.address` ("ip/prefix") into the platform `LinkAddress`
+/// pair: a BARE IPv4 address plus its prefix (default `/32`). A non-IPv4 /
+/// unparseable value is NOT handed to the shell (`(None, None)`).
+fn split_own_v4_address(raw_address: Option<&str>) -> (Option<String>, Option<u8>) {
+    match raw_address {
+        Some(raw) => {
+            let mut parts = raw.splitn(2, '/');
+            let ip = parts.next().unwrap_or("").trim().to_string();
+            let prefix = parts.next().and_then(|p| p.trim().parse::<u8>().ok());
+            if config::parse_ipv4(&ip).is_some() {
+                (Some(ip), Some(prefix.unwrap_or(32)))
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    }
 }
 
 /// Render the `connector_routes_json()` document (decision B) from the
@@ -6225,9 +7098,23 @@ fn route_network_string(route: &config::Route) -> String {
 /// deselected) the catalog is still `available:true` and every row simply
 /// carries `enabled:false`. Fixed key order, existing escaping helpers, no
 /// secrets (NetIDs/prefixes are public routing material).
-fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRoutes>) -> String {
-    let routes: &[crate::network_map::ManagedRoute] =
-        advertised.map(|a| a.routes.as_slice()).unwrap_or(&[]);
+fn routes_document(
+    selection: &RouteSelector,
+    advertised: Option<&AdvertisedRoutes>,
+    v6_enabled: bool,
+) -> String {
+    // S3: with `desired_cfg` carrying v6 the catalog follows the dual-family
+    // arbitration rows (paired `::/0` + v6 subnets); the off state keeps the
+    // IPv4-only projection byte-identical (H3).
+    let routes: &[crate::network_map::ManagedRoute] = advertised
+        .map(|a| {
+            if v6_enabled {
+                a.arbitration_routes.as_slice()
+            } else {
+                a.routes.as_slice()
+            }
+        })
+        .unwrap_or(&[]);
     // The map-seen `Option` IS the availability state: `Some` = the map was
     // applied (even with zero advertised routes — the UI must be able to tell
     // "connected, no routes" from "no snapshot"); `None` = no catalog yet.
@@ -6236,13 +7123,20 @@ fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRout
     // empty map renders its OWN serial.
     let serial = advertised.map(|a| a.serial).unwrap_or(0);
     let networks = selection.logical_networks(routes);
+    // S2: the public catalog is the IPv4 product projection. The synthesized
+    // `-v6` partner rows are merged into their base in `logical_networks`, and
+    // their selection state is hidden here so a paired map renders exactly like
+    // the same map without pairs (the persisted selector state keeps it).
+    let hidden_partners: Vec<String> = advertised
+        .map(|a| crate::route_selector::v6_pair_partner_net_ids(&a.arbitration_routes))
+        .unwrap_or_default();
 
     let mut out = String::from("{");
     out.push_str(&jbool("available", available));
     out.push(',');
     out.push_str(&jnum("serial", serial));
     out.push_str(",\"selection\":");
-    out.push_str(&selection.to_json());
+    out.push_str(&selection.to_json_hiding(&hidden_partners));
     out.push_str(",\"networks\":[");
     for (index, net) in networks.iter().enumerate() {
         if index > 0 {
@@ -6251,7 +7145,11 @@ fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRout
         out.push_str("{\"net_id\":");
         out.push_str(&format!("\"{}\"", crate::util::json_escape(net.net_id)));
         out.push_str(",\"networks\":[");
-        for (prefix_index, prefix) in net.prefixes.iter().enumerate() {
+        let mut prefix_index = 0usize;
+        for prefix in net.prefixes.iter() {
+            if !v6_enabled && prefix.family() != config::Family::V4 {
+                continue;
+            }
             if prefix_index > 0 {
                 out.push(',');
             }
@@ -6259,6 +7157,7 @@ fn routes_document(selection: &RouteSelector, advertised: Option<&AdvertisedRout
                 "\"{}\"",
                 crate::util::json_escape(&route_network_string(prefix))
             ));
+            prefix_index += 1;
         }
         out.push_str("],");
         out.push_str(&jnum("candidate_count", net.candidate_count as u64));
@@ -6309,10 +7208,33 @@ impl ShellNetworkConfig {
     /// gate decides whether `0.0.0.0/0` stays in `routes`: when held, the
     /// entry is REMOVED (a mapping-only shell cannot install what is not
     /// exported) and the reason token records the hold.
+    ///
+    /// This is the OFF-STATE constructor (no v6 in `desired_cfg`): byte-shape
+    /// identical to the pre-v6 snapshot. Production goes through
+    /// [`Self::from_map_gated_with_v6`] with the resolved `desired_cfg`.
     pub fn from_map_gated(
         map: &NetworkMap,
         force_default_route: bool,
         tunnel_ready: bool,
+    ) -> ShellNetworkConfig {
+        Self::from_map_gated_with_v6(map, force_default_route, tunnel_ready, None, None)
+    }
+
+    /// [`Self::from_map_gated`] plus the S3 `desired_cfg` v6 half.
+    ///
+    /// `desired_v6` = the interface `(address, prefix_len)` resolved by
+    /// [`crate::v6_lifecycle::desired_v6`] (host bits preserved), `v6_gen` =
+    /// the generation bound at platform-submission time. When they are present
+    /// the snapshot carries the v6 tail fields and every route entry names its
+    /// `family`; when absent the output is EXACTLY the off-state document
+    /// (H3). The default-route gate (D1) is the SAME decision for both
+    /// families: a held gate drops `0.0.0.0/0` and `::/0` together.
+    pub fn from_map_gated_with_v6(
+        map: &NetworkMap,
+        force_default_route: bool,
+        tunnel_ready: bool,
+        desired_v6: Option<(std::net::Ipv6Addr, u8)>,
+        v6_gen: Option<u64>,
     ) -> ShellNetworkConfig {
         // NetBird delivers "ip/prefix" ("100.102.55.28/16"): the platform
         // VpnConfig LinkAddress takes a BARE IP plus a separate prefixLength.
@@ -6321,35 +7243,41 @@ impl ShellNetworkConfig {
         // ("invalid ip address"/"ParseAddress failed", code 401), and the
         // previous hardcoded 32 produced a /32 host route for a /16 overlay.
         // So: strip the suffix AND use the value it carries.
-        let raw_address = map.peer.as_ref().and_then(|p| p.address.clone());
-        let (address, address_prefix_len) = match raw_address.as_deref() {
-            Some(raw) => {
-                let mut parts = raw.splitn(2, '/');
-                let ip = parts.next().unwrap_or("").trim().to_string();
-                let prefix = parts.next().and_then(|p| p.trim().parse::<u8>().ok());
-                if config::parse_ipv4(&ip).is_some() {
-                    (Some(ip), Some(prefix.unwrap_or(32)))
-                } else {
-                    // IPv6 or unparseable: do not hand a bad address to the shell.
-                    (None, None)
-                }
-            }
-            None => (None, None),
-        };
+        let (address, address_prefix_len) =
+            split_own_v4_address(map.peer.as_ref().and_then(|p| p.address.as_deref()));
         let peer_count = map.peers.len() + map.offline_peers.len();
         let (default_route_allowed, default_route_reason) =
             Self::default_route_decision(peer_count, tunnel_ready, force_default_route);
+        // S3: the v6 output condition is `desired_cfg` carrying v6, NOT an
+        // applied generation (design §3.5 item 1). All-or-nothing: the four
+        // tail values and the per-route `family` keys appear together or not
+        // at all.
+        let v6_tail = match (desired_v6, v6_gen) {
+            (Some((addr, prefix_len)), Some(generation)) => map
+                .own_v6_cidr()
+                .map(|cidr| (addr, prefix_len, cidr.to_string(), generation)),
+            _ => None,
+        };
+        let v6_enabled = v6_tail.is_some();
         let mut routes = Vec::with_capacity(map.routes.len());
         for r in &map.routes {
+            if !v6_enabled && r.network.family() != config::Family::V4 {
+                continue;
+            }
             let is_default = r.network.is_default();
             if is_default && !default_route_allowed {
                 // held: not exported for install — the reason token is the
-                // observable proof (see to_json)
+                // observable proof (see to_json). D1: the same gate holds the
+                // v4 AND the v6 default route.
                 continue;
             }
             routes.push(ShellRouteEntry {
                 network: route_network_string(&r.network),
                 is_default,
+                family: v6_enabled.then(|| match r.network.family() {
+                    config::Family::V4 => 1,
+                    config::Family::V6 => 2,
+                }),
             });
         }
         let mut dns_servers: Vec<ShellDnsServer> = Vec::new();
@@ -6374,16 +7302,34 @@ impl ShellNetworkConfig {
             .chain(map.offline_peers.iter().map(|p| (p, false)))
             .map(|(p, mgmt_online)| ShellPeerSummary {
                 pub_key_b64: p.wg_pub_key.clone(),
-                allowed_ips: p.allowed_ips.len(),
+                // Off state: the IPv4 product count. With `desired_cfg`
+                // carrying v6 the peer's `<v6>/128` entries join the count.
+                allowed_ips: p
+                    .allowed_ips
+                    .iter()
+                    .filter(|r| v6_enabled || r.family() == config::Family::V4)
+                    .count(),
                 vpn_addresses: p
                     .allowed_ips
                     .iter()
+                    .filter(|r| v6_enabled || r.family() == config::Family::V4)
                     .map(route_network_string)
                     .collect(),
                 fqdn: p.fqdn.clone(),
                 mgmt_online,
             })
             .collect();
+        // S3 tail: interface address keeps its host bits; the masked network
+        // is the twin the shell derives its v6 tunnel-subnet route from.
+        let (address_v6, address_v6_prefix_len, own_v6_cidr, v6_gen) = match v6_tail {
+            Some((addr, prefix_len, cidr, generation)) => (
+                Some(addr.to_string()),
+                Some(prefix_len),
+                Some(cidr),
+                Some(generation),
+            ),
+            None => (None, None, None, None),
+        };
         ShellNetworkConfig {
             serial: map.serial,
             address,
@@ -6414,6 +7360,10 @@ impl ShellNetworkConfig {
                 .and_then(|p| p.mtu)
                 .filter(|m| (config::MTU_MIN as i32..=config::MTU_MAX as i32).contains(m))
                 .map(|m| m as u16),
+            address_v6,
+            address_v6_prefix_len,
+            own_v6_cidr,
+            v6_gen,
         }
     }
 
@@ -6426,10 +7376,18 @@ impl ShellNetworkConfig {
             if i > 0 {
                 routes.push(',');
             }
+            // S3: `family` is tail-appended AFTER `is_default`, and only when
+            // `desired_cfg` carries v6 (off state: the key does not appear —
+            // H3②).
+            let family = match r.family {
+                Some(family) => format!(",{}", jnum("family", family as u64)),
+                None => String::new(),
+            };
             routes.push_str(&format!(
-                "{{{},{}}}",
+                "{{{},{}{}}}",
                 jstr("network", &r.network),
-                jbool("is_default", r.is_default)
+                jbool("is_default", r.is_default),
+                family,
             ));
         }
         let mut dns_servers = String::new();
@@ -6515,8 +7473,28 @@ impl ShellNetworkConfig {
             Some(m) => jnum("mtu", m as u64),
             None => "\"mtu\":null".to_string(),
         };
+        // S3（design §3.5 item 1 / JSON 契约）：v6 尾字段严格 TAIL-append 在
+        // 既有末键 `mtu` 之后，键序固定：
+        //   address_v6 → address_v6_prefix_len → own_v6_cidr → v6_gen
+        // 仅当 `desired_cfg` 含 v6（四个字段同一批出现）。关态整组省略 —
+        // `,"mtu":null}` / `,"mtu":1380}` 等既有尾断言逐字节不变（H3）。
+        let v6_tail = match (
+            self.address_v6.as_ref(),
+            self.address_v6_prefix_len,
+            self.own_v6_cidr.as_ref(),
+            self.v6_gen,
+        ) {
+            (Some(address), Some(prefix_len), Some(cidr), Some(gen)) => format!(
+                ",{},{},{},{}",
+                jstr("address_v6", address),
+                jnum("address_v6_prefix_len", prefix_len as u64),
+                jstr("own_v6_cidr", cidr),
+                jnum("v6_gen", gen),
+            ),
+            _ => String::new(),
+        };
         format!(
-            "{{{},{},{},{},{},{},\"routes\":[{}],\"dns\":{{{},{}}},{},\"peers\":[{}],\"default_route\":{{{},{}}},\"stuns\":[{}],{},{}}}",
+            "{{{},{},{},{},{},{},\"routes\":[{}],\"dns\":{{{},{}}},{},\"peers\":[{}],\"default_route\":{{{},{}}},\"stuns\":[{}],{},{}{}}}",
             jbool("available", true),
             jnum("serial", self.serial),
             address,
@@ -6533,6 +7511,7 @@ impl ShellNetworkConfig {
             stuns,
             fqdn,
             mtu,
+            v6_tail,
         )
     }
 }
@@ -7553,6 +8532,8 @@ impl ConnectorHandle {
             // 无证书存储（S2 的默认：没配置就是不签，等价上游零配置移动端）。
             None,
             RouteSelector::new(),
+            // S3：未显式给出的既有构造入口保持产品默认（IPv6 overlay 关）。
+            true,
         )
     }
 
@@ -7584,10 +8565,16 @@ impl ConnectorHandle {
         relay_attach: Option<RelayAttach>,
         cert_store_dir: Option<String>,
         route_selection: RouteSelector,
+        // S3: the IPv6 overlay product switch from the start config
+        // (`disable_ipv6`, omitted = `true` = OFF, T0 D2).
+        disable_ipv6: bool,
     ) -> Arc<ConnectorHandle> {
         // The flag is authoritative: materials without the opt-in are
         // dropped (the device default keeps EVERY relay seam detached).
         let relay_attach = relay_enabled.then_some(relay_attach).flatten();
+        // S4: the shared switch below is installed into this meta, so the
+        // worker's Login/Sync/SyncMeta clones read the LIVE value.
+        let mut meta = meta;
         // L2: the peer-auth switch is fixed for the generation (it rides the
         // start config; no live toggle).
         let peer_auth_enabled = secrets.peer_auth_enabled;
@@ -7604,7 +8591,13 @@ impl ConnectorHandle {
             route_selection,
             peer_auth_enabled,
             peer_auth_enabled && secrets.peer_auth_key.is_some(),
+            Ipv6CapabilitySwitch::new(disable_ipv6),
         ));
+        // S4 (design §3.6): ONE cell for the whole connection — the connector
+        // state and every `PeerMeta` clone (Login / Sync first frame /
+        // SyncMeta) observe the same switch, so a runtime toggle reaches the
+        // NEXT frame without rebuilding the session.
+        meta.disable_ipv6 = shared.v6_capability.clone();
         // 证书姿态 S2：配置了 `cert_store_dir` 就只记下目录；目录内容由 S3
         // 在每次 challenge generation 变化时重新枚举（证书轮换无需重启会话）。
         // 这里**不读盘**，不调 `proofs`、不发任何东西（S3）。
@@ -8056,6 +9049,11 @@ impl ConnectorHandle {
         // (N13 plan §4). Runs even when never started (no-op).
         self.shared.stop_relay();
         self.ice.lock_poison().stop_all();
+        // S1-b: destroying the VPN generation invalidates the live v6
+        // generation (design §3.3 item 0 retire trigger; H4: no half-v6 state
+        // survives a teardown). `NeverEnabled` is a no-op on the device AND on
+        // the tracker, so a pre-v6 connection calls nothing and logs nothing.
+        self.retire_v6_generation(crate::v6_lifecycle::V6_RETIRE_VPN_DESTROY);
         // STAGE 3: the ONE shared socket goes with the sessions it served — the
         // mux (and with it its reader thread and its own dup) is released here,
         // after EVERY session has unregistered, so a stopped connector leaves no
@@ -8068,6 +9066,8 @@ impl ConnectorHandle {
             let mut g = self.shared.lock();
             g.net_config = None;
             g.net_routes_all.clear();
+            // S3-c1b: the re-derivation input goes with the snapshot it built.
+            g.last_snapshot_map = None;
             // decision B: the advertised catalog goes with the applied config
             // — the stop document must not keep offering routes of a session
             // that no longer exists (the NEXT start carries its own selection).
@@ -8075,6 +9075,10 @@ impl ConnectorHandle {
             // N8: the applied-set bookkeeping goes with the applied config —
             // a fresh start begins with no recreate history
             g.applied_route_set = None;
+            // S3: the v6 desired/applied configuration goes with the session.
+            g.desired_v6 = None;
+            g.desired_cfg = None;
+            g.applied_cfg = None;
             g.last_recreate_ms = None;
             g.recreate = RecreateStatus::default();
         }
@@ -8094,6 +9098,76 @@ impl ConnectorHandle {
             jbool("already_stopped", outcome.already_stopped),
             jstr("state", outcome.state.as_str()),
         )
+    }
+
+    // -- S1-b: v6 generation hooks (design §3.3 item 0) ---------------------
+    //
+    // These are the two seams the S3 shell path will drive; S1-b itself only
+    // exercises them through unit tests (the platform submission path is S3).
+    // They are plain Rust methods (no NAPI export yet) and they add NOTHING to
+    // any JSON document (H3: no new keys).
+
+    /// The v6 generation currently bound to the DESIRED configuration
+    /// (`NetworkMap.own_v6`), or `None` when `desired_cfg` carries no v6.
+    ///
+    /// The S3 shell path reads this right before submitting the platform
+    /// config and echoes it into the receipt below; a generation is only ever
+    /// allocated by the map-apply path
+    /// ([`ConnectorShared::apply_v6_lifecycle`]), never by this read.
+    pub fn v6_generation(&self) -> Option<u64> {
+        self.shared.v6_generation()
+    }
+
+    /// Report the platform's verdict for v6 generation `gen` (the S3 shell
+    /// path calls this after `create()` / `recreate()`).
+    ///
+    /// - `ok = true`: the receipt is applied ONLY if `gen` is the generation
+    ///   currently pending on the device; a late / mismatched / already-retired
+    ///   receipt changes nothing and returns `false` (the device logs
+    ///   `receipt-stale`). A duplicate confirmation of the same Active
+    ///   generation is idempotent.
+    /// - `ok = false`: H4 — the live generation is retired
+    ///   (`platform-rejected`) and this CONNECTION never automatically retries
+    ///   dual-stack ([`Self::v6_no_retry_this_connection`] turns true). Only a
+    ///   new connection (or an explicit user re-enable path) may try again.
+    pub fn platform_v6_receipt(&self, gen: u64, ok: bool) -> bool {
+        self.shared.platform_v6_receipt(self.wg.as_ref(), gen, ok)
+    }
+
+    /// S4 (design §3.6 / NAPI `connectorSetDisableIpv6`): move the IPv6
+    /// overlay product switch on the LIVE connection. Returns whether a NEW
+    /// connection is required for the value to take effect (`true` only when
+    /// turning IPv6 ON — a live connection never starts dual-stack on its
+    /// own). `disable=true` withdraws the capability immediately and retires a
+    /// live generation (`user-disabled`); see
+    /// [`ConnectorShared::user_set_disable_ipv6`].
+    pub fn set_disable_ipv6(&self, disable: bool) -> bool {
+        self.shared.user_set_disable_ipv6(self.wg.as_ref(), disable)
+    }
+
+    /// S4-d: the per-generation self-check state (`None` = no v6 generation on
+    /// the data plane, `connectorV6NoRoute()` then keeps its pre-S4-d shape).
+    pub fn v6_self_check_snapshot(&self) -> Option<crate::wg_device::V6SelfCheckState> {
+        self.wg.v6_self_check_snapshot()
+    }
+
+    /// S4-d: `connectorV6SelfCheck(targetsJson)` — validate the shell's target
+    /// list against the CURRENT desired configuration, then send the
+    /// CORE-native probe (see [`connector_v6_self_check_json`]).
+    pub fn v6_self_check_json(&self, targets_json: &str) -> String {
+        let ctx = self.shared.v6_self_check_context();
+        v6_self_check_json_with(targets_json, &ctx, &|valid| self.wg.v6_probe_send(valid))
+    }
+
+    /// H4: did the platform reject v6 on this connection (no automatic retry)?
+    pub fn v6_no_retry_this_connection(&self) -> bool {
+        self.shared.v6_no_retry_this_connection()
+    }
+
+    /// S1-b: invalidate the live v6 generation from a connection-level trigger
+    /// ([`ConnectorHandle::stop`] / the recreate ACK).
+    fn retire_v6_generation(&self, reason: &'static str) {
+        self.shared.retire_v6_generation(self.wg.as_ref(), reason);
     }
 
     /// The `connector_logout()` JSON document: ONE explicit user logout —
@@ -8867,6 +9941,8 @@ pub fn connector_start_json(config_json: &str, credentials_json: &str) -> String
         // decision B: the validated startup route selection (absent = default
         // all-selected) — stored on the connector before its first Sync.
         config.route_selection.clone(),
+        // S3 / T0 D2：IPv6 overlay 开关（省略 = true = 关闭）。
+        config.disable_ipv6,
     );
     let state = handle.status().state;
     *slot = Some(handle);
@@ -9035,6 +10111,8 @@ pub fn connector_start_with_socket_json(
         config.cert_store_dir.clone(),
         // decision B: see `connector_start_json` — same validated state.
         config.route_selection.clone(),
+        // S3 / T0 D2：同上（省略 = true = 关闭）。
+        config.disable_ipv6,
     );
     let state = handle.status().state;
     *slot = Some(handle);
@@ -9521,6 +10599,14 @@ fn wg_feed_json(fd: i32, kind: FeedFdKind) -> String {
 /// default-ENABLED network raise the recreate signal.
 pub fn connector_route_set_applied_json(routes_json: &str, is_recreate: bool) -> String {
     route_set_applied_entry(routes_json, move |handle, routes, dns| {
+        // S1-b: a recreate leg is a VPN-generation destroy+create — any v6
+        // generation applied to the OLD platform config is invalid. The
+        // connector-visible recreate entry point is this ACK (the destroy /
+        // create legs themselves live in the shell); `Initial` has nothing to
+        // retire, and a pre-v6 connection triggers no call at all.
+        if is_recreate {
+            handle.retire_v6_generation(crate::v6_lifecycle::V6_RETIRE_VPN_RECREATE);
+        }
         handle.shared.ack_applied_platform_set(routes, dns,
             if is_recreate { RouteAckKind::Auto } else { RouteAckKind::Initial }, crate::sys::mono_ms());
     })
@@ -9539,7 +10625,15 @@ pub fn connector_route_set_applied_json(routes_json: &str, is_recreate: bool) ->
 /// - `user` — a recreate the USER forced (live route toggle). It records the
 ///   same applied set and clears the pending request but touches NO automatic
 ///   count / cooldown / exhausted state, so user toggles can never eat the
-///   automatic churn budget (which stays fully available afterwards).
+///   automatic churn budget (which stays fully available afterwards);
+/// - `v6-fallback` — S3-c (design §3.5 item 4): the MANDATED whole-connection
+///   rebuild into v4-only after the platform refused the v6 configuration. The
+///   budget accounting is `user`'s (the fallback is not routine churn, so
+///   [`RECREATE_MAX`] / the cooldown can never refuse it), but it is a DISTINCT
+///   kind: the recreate log names it `kind=v6-fallback`, and the recorded
+///   applied configuration drops the v6 half (no v6 link address / network) —
+///   the v4-only configuration the platform now holds is what a later
+///   comparison sees.
 ///
 /// An ABSENT third NAPI argument is the legacy boolean, handled by
 /// [`connector_route_set_applied_json`] — it does not reach this function. Any
@@ -9566,6 +10660,12 @@ pub fn connector_route_set_applied_kind_json(routes_json: &str, kind: &str) -> S
         return format!("{{{},{}}}", jbool("ok", false), jstr("error", "kind-invalid"));
     };
     route_set_applied_entry(routes_json, move |handle, routes, dns| {
+        // S1-b: any recreate kind (`auto` / `user` / `v6-fallback`) replaced
+        // the platform config, so the v6 generation applied to the previous one
+        // is invalid; `initial` is the FIRST create and has nothing to retire.
+        if kind != RouteAckKind::Initial {
+            handle.retire_v6_generation(crate::v6_lifecycle::V6_RETIRE_VPN_RECREATE);
+        }
         handle.shared.ack_applied_platform_set(routes, dns, kind, crate::sys::mono_ms());
     })
 }
@@ -10169,6 +11269,294 @@ pub fn connector_network_config_json() -> String {
     }
 }
 
+/// S3 (design §3.5 / §3.3 item 0): the shell-facing v6 generation readout —
+/// `{"gen":<n>|null,"no_retry":<bool>}`. `gen` is the generation bound to the
+/// CURRENT desired v6 configuration (`null` = `desired_cfg` carries no v6);
+/// `no_retry` is H4's "the platform rejected v6 on this connection, no
+/// automatic retry" latch. Read-only: no generation is ever allocated here.
+pub fn connector_v6_generation_json() -> String {
+    let slot = connector_slot();
+    match slot.as_ref() {
+        Some(handle) => format!(
+            "{{{},{}}}",
+            match handle.v6_generation() {
+                Some(gen) => jnum("gen", gen),
+                None => "\"gen\":null".to_string(),
+            },
+            jbool("no_retry", handle.v6_no_retry_this_connection()),
+        ),
+        None => "{\"gen\":null,\"no_retry\":false}".to_string(),
+    }
+}
+
+/// S3 (design §3.5 item 4 / §3.3 item 0): the shell reports the platform's
+/// verdict for v6 generation `gen` — `{"accepted":<bool>}`. `true` only when
+/// that generation is (now) Active; a late / mismatched / already-retired
+/// number changes nothing and answers `false` (the device logs
+/// `receipt-stale`). `ok = false` is the H4 rejection: the live generation is
+/// retired and this connection never automatically retries dual-stack.
+pub fn connector_platform_v6_receipt_json(gen: u64, ok: bool) -> String {
+    let slot = connector_slot();
+    match slot.as_ref() {
+        Some(handle) => format!("{{{}}}", jbool("accepted", handle.platform_v6_receipt(gen, ok))),
+        // No connector: nothing can be accepted (never pretend otherwise).
+        None => "{\"accepted\":false}".to_string(),
+    }
+}
+
+/// S4 (design §3.6): the runtime IPv6 overlay switch entry —
+/// `connectorSetDisableIpv6(enabled: boolean)` →
+/// `{"ok":true}` / `{"ok":true,"reconnect_required":true}`.
+///
+/// `disable = true` is the withdrawal path (immediate: the next Login / Sync /
+/// SyncMeta declares no capability, a live generation is retired and the
+/// desired configuration is re-derived v4-only) and never needs a reconnect.
+/// `disable = false` only takes effect on a NEW connection (D2: no automatic
+/// dual-stack on a live one), so the answer carries `reconnect_required:true`.
+///
+/// With no live connector there is nothing to withdraw and the next
+/// `connector_start` reads the persisted config, so the answer is a plain
+/// `{"ok":true}`.
+pub fn connector_set_disable_ipv6_json(disable: bool) -> String {
+    let slot = connector_slot();
+    match slot.as_ref() {
+        Some(handle) => set_disable_ipv6_answer(handle.set_disable_ipv6(disable)),
+        // Either the withdrawal was applied on the live connection, or there is
+        // no live connection to act on (nothing to reconnect).
+        _ => "{\"ok\":true}".to_string(),
+    }
+}
+
+/// The `connectorSetDisableIpv6` answer shape (one place, so the two branches
+/// are pinned by a unit test even when the test process owns no connector).
+fn set_disable_ipv6_answer(reconnect_required: bool) -> String {
+    if reconnect_required {
+        "{\"ok\":true,\"reconnect_required\":true}".to_string()
+    } else {
+        "{\"ok\":true}".to_string()
+    }
+}
+
+/// S4-d v6 capture self-check readout — `connectorV6NoRoute()`.
+///
+/// With a v6 generation (`Pending`/`Active`) on the data plane the document is
+/// (fixed key order):
+///
+/// ```json
+/// {"dst":"<addr>|null","count":<n>,"own_v6":"<addr>",
+///  "addr_seen":null|"dad-ns"|"mld",
+///  "targets":[{"dst":"<addr>","captured":<bool>,"via":null|"no-route"|"ndp"}],
+///  "probe_unavailable":null|"<reason>"}
+/// ```
+///
+/// Without one it is EXACTLY the pre-S4-d `{"dst":null,"count":0}` (off-state
+/// neutrality, H3). `own_v6` renders `null` only for the defensive case of a
+/// generation that never received its address — in production the connector
+/// binds it in the same call that begins the generation.
+pub fn connector_v6_no_route_json() -> String {
+    let state = connector_slot()
+        .as_ref()
+        .and_then(|handle| handle.v6_self_check_snapshot());
+    v6_self_check_readout_json(state.as_ref())
+}
+
+/// The S4-d target-validation context: our own overlay address + the v6 routes
+/// of the current `desired_cfg` (what a probe target must fall inside).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct V6SelfCheckContext {
+    own: Option<std::net::Ipv6Addr>,
+    routes: Vec<config::Route>,
+}
+
+/// One route text (`fd00::/8`, the `config::Route` Display form the snapshot
+/// carries) back to a `config::Route`. The strings come from our own
+/// rendering, so an unparsable one simply contributes no match.
+fn parse_v6_route_text(text: &str) -> Option<config::Route> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: std::net::Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    config::Route::new_v6(addr.octets(), prefix)
+}
+
+/// S4-d target validation (design §3.7.1 + the S4-d scope item D/E). `None` =
+/// the target is acceptable; `Some(reason)` is the documented rejection token.
+/// A valid target must be a (already parsed) IPv6 address that is NOT
+/// multicast / link-local / loopback / unspecified, not OUR own overlay
+/// address, and must fall inside one of the `desired_cfg`'s v6 overlay routes
+/// (an exclusion route is not part of that set, so it cannot authorize a
+/// probe).
+fn v6_target_rejection(
+    target: std::net::Ipv6Addr,
+    ctx: &V6SelfCheckContext,
+) -> Option<&'static str> {
+    if target.is_multicast() {
+        return Some("multicast");
+    }
+    if target.is_unicast_link_local() {
+        return Some("link-local");
+    }
+    if target.is_loopback() {
+        return Some("loopback");
+    }
+    if target.is_unspecified() {
+        return Some("unspecified");
+    }
+    if ctx.own == Some(target) {
+        return Some("own-address");
+    }
+    let d = u128::from_be_bytes(target.octets());
+    let inside = ctx.routes.iter().any(|route| {
+        let Some(net) = route.addr_v6() else {
+            return false;
+        };
+        let plen = route.prefix_len() as u32;
+        let mask = if plen == 0 { 0 } else { u128::MAX << (128 - plen) };
+        (d & mask) == u128::from_be_bytes(net)
+    });
+    if inside {
+        None
+    } else {
+        Some("not-in-desired-v6-routes")
+    }
+}
+
+/// S4-d: parse + validate the shell's target array. `Err(reason)` = the input
+/// is not a JSON array of strings at all (`invalid-targets-json`); the parsed
+/// entries land in `Ok((valid, failed))`, with a per-target reason for every
+/// rejected one (the ORIGINAL text is kept for an unparsable entry).
+fn v6_self_check_plan(
+    targets_json: &str,
+    ctx: &V6SelfCheckContext,
+) -> Result<(Vec<std::net::Ipv6Addr>, Vec<(String, String)>), String> {
+    let parsed = crate::config::parse_document(targets_json)
+        .map_err(|_| "invalid-targets-json".to_string())?;
+    let crate::config::Json::Arr(entries) = parsed else {
+        return Err("invalid-targets-json".to_string());
+    };
+    let mut valid: Vec<std::net::Ipv6Addr> = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let crate::config::Json::Str(text) = entry else {
+            failed.push(("<non-string>".to_string(), "invalid-ipv6".to_string()));
+            continue;
+        };
+        match text.parse::<std::net::Ipv6Addr>() {
+            Err(_) => failed.push((text, "invalid-ipv6".to_string())),
+            Ok(addr) => match v6_target_rejection(addr, ctx) {
+                Some(reason) => failed.push((addr.to_string(), reason.to_string())),
+                None => valid.push(addr),
+            },
+        }
+    }
+    Ok((valid, failed))
+}
+
+/// S4-d: the `connectorV6SelfCheck(targetsJson)` document (fixed key order):
+/// `{"sent":[…],"failed":[[dst,reason]…],"unavailable":<null|"reason">}`.
+fn v6_self_check_document(
+    sent: &[std::net::Ipv6Addr],
+    failed: &[(String, String)],
+    unavailable: Option<&str>,
+) -> String {
+    let sent = sent
+        .iter()
+        .map(|dst| format!("\"{dst}\""))
+        .collect::<Vec<String>>()
+        .join(",");
+    let failed = failed
+        .iter()
+        .map(|(dst, reason)| format!("[\"{}\",\"{}\"]", json_escape(dst), json_escape(reason)))
+        .collect::<Vec<String>>()
+        .join(",");
+    let unavailable = match unavailable {
+        Some(reason) => jstr("unavailable", reason),
+        None => "\"unavailable\":null".to_string(),
+    };
+    format!("{{\"sent\":[{sent}],\"failed\":[{failed}],{unavailable}}}")
+}
+
+/// S4-d: the shared body of `connectorV6SelfCheck` (one place, so the
+/// validation + probe shape is pinned by unit tests without a live connector).
+fn v6_self_check_json_with(
+    targets_json: &str,
+    ctx: &V6SelfCheckContext,
+    probe: &dyn Fn(&[std::net::Ipv6Addr]) -> crate::wg_device::ProbeSendResult,
+) -> String {
+    let (valid, mut failed) = match v6_self_check_plan(targets_json, ctx) {
+        Ok(plan) => plan,
+        Err(reason) => return v6_self_check_document(&[], &[], Some(&reason)),
+    };
+    if valid.is_empty() {
+        // Every entry was rejected: nothing is sent, and that is NOT a
+        // probe-unavailable state (the probe was never attempted).
+        return v6_self_check_document(&[], &failed, None);
+    }
+    let outcome = probe(&valid);
+    for (dst, reason) in &outcome.failed {
+        failed.push((dst.to_string(), reason.clone()));
+    }
+    v6_self_check_document(&outcome.sent, &failed, outcome.unavailable.as_deref())
+}
+
+/// S4-d: `connectorV6SelfCheck(targets: string)` — the shell's declared v6
+/// self-check targets, validated by the CORE against the current `desired_cfg`
+/// and then probed natively (no shell socket involved).
+///
+/// No live connector answers `unavailable:"no-connector"` (nothing could be
+/// validated or probed — never a fabricated "all failed" verdict).
+pub fn connector_v6_self_check_json(targets_json: &str) -> String {
+    let slot = connector_slot();
+    match slot.as_ref() {
+        Some(handle) => handle.v6_self_check_json(targets_json),
+        None => v6_self_check_document(&[], &[], Some("no-connector")),
+    }
+}
+
+/// The `connectorV6NoRoute()` document renderer (see
+/// [`connector_v6_no_route_json`] for the shape). `None` = no v6 generation:
+/// the pre-S4-d document, byte-identical.
+fn v6_self_check_readout_json(state: Option<&crate::wg_device::V6SelfCheckState>) -> String {
+    let Some(state) = state else {
+        return "{\"dst\":null,\"count\":0}".to_string();
+    };
+    let dst = match state.dst {
+        Some(dst) => jstr("dst", &dst.to_string()),
+        None => "\"dst\":null".to_string(),
+    };
+    let own_v6 = match state.own_v6 {
+        Some(addr) => jstr("own_v6", &addr.to_string()),
+        None => "\"own_v6\":null".to_string(),
+    };
+    let addr_seen = match state.addr_seen {
+        Some(seen) => jstr("addr_seen", seen),
+        None => "\"addr_seen\":null".to_string(),
+    };
+    let targets = state
+        .targets
+        .iter()
+        .map(|target| {
+            format!(
+                "{{{},\"captured\":{},\"via\":{}}}",
+                jstr("dst", &target.dst.to_string()),
+                target.via.is_some(),
+                match target.via {
+                    Some(via) => format!("\"{}\"", json_escape(via)),
+                    None => "null".to_string(),
+                },
+            )
+        })
+        .collect::<Vec<String>>()
+        .join(",");
+    let probe_unavailable = match &state.probe_unavailable {
+        Some(reason) => jstr("probe_unavailable", reason),
+        None => "\"probe_unavailable\":null".to_string(),
+    };
+    format!(
+        "{{{dst},{},{own_v6},{addr_seen},\"targets\":[{targets}],{probe_unavailable}}}",
+        jnum("count", state.count),
+    )
+}
+
 /// The `connector_routes_json()` document (decision B, internal helper — the
 /// NAPI registration is a SEPARATE follow-up increment; nothing in `napi.rs`/ArkTS
 /// changes here). Dedicated document, NOT an extension of the frozen
@@ -10205,7 +11593,7 @@ pub fn connector_routes_json() -> String {
     let slot = connector_slot();
     match slot.as_ref() {
         Some(handle) => handle.routes_json(),
-        None => routes_document(&RouteSelector::new(), None),
+        None => routes_document(&RouteSelector::new(), None, false),
     }
 }
 
@@ -11470,6 +12858,47 @@ mod tests {
         assert!(matches!(err, ConfigError::Field { field: "force_default_route", .. }), "{err}");
     }
 
+    // S3 / T0 D2: the start config's IPv6 overlay switch — omitted = `true`
+    // (OFF); explicit `false` is the shell UI opt-in; bad / duplicate values
+    // fail the whole config (`invalid-config` at the start seam).
+    #[test]
+    fn connector_config_disable_ipv6_defaults_true_and_parses() {
+        let cfg = ConnectorConfig::from_json(&test_config_json()).expect("minimal config");
+        assert!(cfg.disable_ipv6, "省略 disable_ipv6 ⇒ 关闭（默认 true，T0 D2）");
+        assert!(
+            cfg.meta.disable_ipv6.disabled(),
+            "省略 ⇒ meta 的共享能力开关同样默认关闭"
+        );
+
+        let mk = |value: &str| {
+            format!(
+                "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+                 \"disable_ipv6\":{value}}}",
+                test_private_key_b64(3)
+            )
+        };
+        let opted = ConnectorConfig::from_json(&mk("false")).expect("explicit enable");
+        assert!(!opted.disable_ipv6, "显式 false = 开启");
+        assert!(
+            !opted.meta.disable_ipv6.disabled(),
+            "显式 false ⇒ meta 的共享能力开关随之打开（S4 宣告）"
+        );
+        let explicit = ConnectorConfig::from_json(&mk("true")).expect("explicit disable");
+        assert!(explicit.disable_ipv6);
+        assert!(explicit.meta.disable_ipv6.disabled());
+
+        let bad = ConnectorConfig::from_json(&mk("\"no\"")).unwrap_err();
+        assert!(matches!(bad, ConfigError::Field { field: "disable_ipv6", .. }), "{bad}");
+
+        let duplicate = format!(
+            "{{\"management_url\":\"http://127.0.0.1:8012\",\"private_key\":\"{}\",\
+             \"disable_ipv6\":false,\"disable_ipv6\":true}}",
+            test_private_key_b64(4)
+        );
+        let err = ConnectorConfig::from_json(&duplicate).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "disable_ipv6", .. }), "{err}");
+    }
+
     // S2: 证书存储目录的配置接线（缺失/空串 = None；重复键/非字符串拒绝）。
     #[test]
     fn config_cert_store_dir_is_optional_and_strict() {
@@ -12483,6 +13912,7 @@ mod tests {
                         pub_key_b64: "bjEzLWQxLXBlZXItc2Vzc2lvbg==".to_string(),
                         endpoint: None,
                         allowed_ips: vec![([10, 30, 30, 2], 32)],
+                        allowed_ips_v6: vec![],
                         session_established: true,
                         expired: false,
                         last_handshake_s: 12,
@@ -12496,6 +13926,7 @@ mod tests {
                         pub_key_b64: "bjEzLWQxLXBlZXItaWRsZQ==".to_string(),
                         endpoint: Some(([203, 0, 113, 9], 51820)),
                         allowed_ips: vec![([10, 30, 30, 3], 32), ([10, 30, 30, 4], 32)],
+                        allowed_ips_v6: vec![],
                         session_established: false,
                         expired: false,
                         last_handshake_s: -1,
@@ -13046,7 +14477,7 @@ mod tests {
         let peers = vec![
             WgPeerEntry {
                 pub_key_b64: "QUJDREVGRw==".into(),
-                allowed_ips: vec![config::Route { addr: [10, 30, 30, 1], prefix_len: 32 }],
+                allowed_ips: vec![config::Route::new_v4([10, 30, 30, 1], 32).expect("valid v4 test route")],
             },
             WgPeerEntry { pub_key_b64: "T0ZGTElORQ==".into(), allowed_ips: vec![] },
         ];
@@ -13067,7 +14498,7 @@ mod tests {
         let registry = WgPeerRegistry::new();
         let peers = vec![WgPeerEntry {
             pub_key_b64: "UDI=".into(),
-            allowed_ips: vec![config::Route { addr: [10, 0, 0, 1], prefix_len: 32 }],
+            allowed_ips: vec![config::Route::new_v4([10, 0, 0, 1], 32).expect("valid v4 test route")],
         }];
         registry.apply_peers(&peers).expect("apply");
         // unregistered peer is REJECTED, never silently stored
@@ -13191,12 +14622,12 @@ mod tests {
         assert!(
             routes
                 .iter()
-                .any(|r| r.network.prefix_len == 0 && r.peer == "relay" && r.metric == 9999)
+                .any(|r| r.network.prefix_len() == 0 && r.peer == "relay" && r.metric == 9999)
         );
         assert!(
             routes
                 .iter()
-                .any(|r| r.network.addr == [172, 16, 0, 0] && r.network.prefix_len == 12 && r.metric == 10)
+                .any(|r| r.network.addr_v4() == Some([172, 16, 0, 0]) && r.network.prefix_len() == 12 && r.metric == 10)
         );
         assert_eq!(registry.len(), 3, "peers ride the same snapshot");
         // a later snapshot without routes clears the seam's route set
@@ -13211,6 +14642,1470 @@ mod tests {
             },
         );
         assert!(registry.managed_routes().is_empty(), "route set is full-snapshot");
+    }
+
+    // -- S1-b: v6 generation lifecycle through the REAL apply_update path ----
+
+    /// Recording WG seam: counts every v6 lifecycle call and nothing else.
+    #[derive(Default)]
+    struct V6Recorder {
+        begins: Mutex<Vec<u64>>,
+        confirms: Mutex<Vec<u64>>,
+        retires: Mutex<Vec<String>>,
+        own_addrs: Mutex<Vec<Option<std::net::Ipv6Addr>>>,
+        confirm_ok: AtomicBool,
+    }
+
+    impl V6Recorder {
+        fn new(confirm_ok: bool) -> Arc<Self> {
+            Arc::new(V6Recorder {
+                confirm_ok: AtomicBool::new(confirm_ok),
+                ..V6Recorder::default()
+            })
+        }
+        fn begins(&self) -> Vec<u64> {
+            self.begins.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+        fn confirms(&self) -> Vec<u64> {
+            self.confirms.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+        fn retires(&self) -> Vec<String> {
+            self.retires.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+        fn own_addrs(&self) -> Vec<Option<std::net::Ipv6Addr>> {
+            self.own_addrs.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+    }
+
+    impl WgPeerApplier for V6Recorder {
+        fn apply_peers(&self, _: &[WgPeerEntry]) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self) {}
+        fn begin_v6_generation(&self, gen: u64) {
+            self.begins.lock().unwrap_or_else(PoisonError::into_inner).push(gen);
+        }
+        fn confirm_v6_generation(&self, gen: u64) -> bool {
+            self.confirms.lock().unwrap_or_else(PoisonError::into_inner).push(gen);
+            self.confirm_ok.load(Ordering::SeqCst)
+        }
+        fn retire_v6_generation(&self, reason: &str) {
+            self.retires
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reason.to_string());
+        }
+        fn set_v6_own_addr(&self, addr: Option<std::net::Ipv6Addr>) {
+            self.own_addrs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(addr);
+        }
+    }
+
+    fn v6_map(serial: u64, own_v6: Option<(&str, u8)>, mtu: Option<i32>) -> NetworkMap {
+        let mut map = shell_test_map();
+        map.serial = serial;
+        map.own_v6 = own_v6.map(|(addr, prefix_len)| {
+            (addr.parse::<std::net::Ipv6Addr>().expect("v6 literal"), prefix_len)
+        });
+        if let Some(peer) = map.peer.as_mut() {
+            peer.mtu = mtu;
+        }
+        map
+    }
+
+    fn apply_map(shared: &ConnectorShared, wg: &dyn WgPeerApplier, map: NetworkMap) {
+        shared.apply_update(
+            wg,
+            &NoopHost,
+            &SyncUpdate {
+                session_deadline_unix: None,
+                netbird_config: None,
+                network_map: Some(map),
+                certificate_challenge: None,
+            },
+        );
+    }
+
+    /// S3: a test connector with the IPv6 overlay switch explicitly ON
+    /// (`disable_ipv6=false`). The product default is OFF (T0 D2), so the
+    /// enabled-path fixtures must opt in.
+    fn v6_enabled_shared() -> ConnectorShared {
+        let shared = ConnectorShared::new(false, None);
+        shared.set_disable_ipv6(false);
+        shared
+    }
+
+    /// A v6 candidate allocates exactly ONE generation; a repeated application
+    /// of the same map (same serial or not) never re-begins; a candidate
+    /// CHANGE allocates a new, never-reused number.
+    #[test]
+    fn v6_candidate_begins_once_and_candidate_changes_allocate_new_generations() {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1], "one candidate ⇒ exactly one begin");
+        assert_eq!(shared.v6_generation(), Some(1));
+        assert!(wg.retires().is_empty());
+
+        // Same serial, same candidate: re-applied by the Sync stream, no begin.
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1], "a repeated map must not re-begin");
+
+        // New serial, SAME candidate: still no new generation (serial never
+        // drives the generation — only the desired configuration does).
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1]);
+
+        // Same prefix, different host address: a new generation.
+        apply_map(&shared, wg.as_ref(), v6_map(3, Some(("fd2a:85e7:f05b:9218::3", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1, 2]);
+        assert_eq!(shared.v6_generation(), Some(2));
+        assert!(wg.retires().is_empty(), "a candidate change is not a retire");
+    }
+
+    /// Withdrawing `own_v6` in a new full map retires the live generation.
+    #[test]
+    fn v6_candidate_withdrawal_retires_the_generation() {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1]);
+
+        apply_map(&shared, wg.as_ref(), v6_map(2, None, Some(1380)));
+        assert_eq!(wg.retires(), vec!["v6-withdrawn".to_string()]);
+        assert_eq!(shared.v6_generation(), None);
+
+        // Off state after the withdrawal: another v4-only map is silent.
+        apply_map(&shared, wg.as_ref(), v6_map(3, None, Some(1380)));
+        assert_eq!(wg.retires(), vec!["v6-withdrawn".to_string()]);
+        assert_eq!(wg.begins(), vec![1]);
+    }
+
+    /// The MTU floor gate: below 1280 no generation is begun (D8: keep the
+    /// MTU, run IPv4 only); a live generation is retired when the effective
+    /// MTU drops; exactly 1280 is allowed.
+    #[test]
+    fn v6_mtu_floor_gates_the_generation() {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+
+        // Announced 1200 < 1280: skip, no begin, no retire (nothing live).
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1200)));
+        assert!(wg.begins().is_empty());
+        assert!(wg.retires().is_empty());
+        assert_eq!(shared.v6_generation(), None);
+
+        // Exactly at the floor: allowed.
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1280)));
+        assert_eq!(wg.begins(), vec![1]);
+
+        // The MTU drops below the floor: the live generation retires.
+        apply_map(&shared, wg.as_ref(), v6_map(3, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1200)));
+        assert_eq!(wg.retires(), vec!["mtu-below-floor".to_string()]);
+        assert_eq!(shared.v6_generation(), None);
+
+        // No announcement + no local value: the 1280 default passes the gate.
+        apply_map(&shared, wg.as_ref(), v6_map(4, Some(("fd2a:85e7:f05b:9218::2", 64)), None));
+        assert_eq!(wg.begins(), vec![1, 2], "the default 1280 is above the floor");
+    }
+
+    /// The receipt hook: a matching OK confirms, a rejection retires and arms
+    /// H4's no-retry rule for the connection; a late/re-mapped candidate can
+    /// never re-begin afterwards.
+    #[test]
+    fn v6_platform_receipt_confirms_rejects_and_arms_no_retry() {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1]);
+
+        // OK receipt for the pending generation.
+        assert!(shared.platform_v6_receipt(wg.as_ref(), 1, true));
+        assert_eq!(wg.confirms(), vec![1]);
+        // A duplicate OK receipt is idempotent (still one generation).
+        assert!(shared.platform_v6_receipt(wg.as_ref(), 1, true));
+        assert_eq!(wg.confirms(), vec![1, 1]);
+        assert!(wg.retires().is_empty());
+
+        // Platform rejection: the live generation retires, no_retry latches.
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), 2, false));
+        assert_eq!(wg.retires(), vec!["platform-rejected".to_string()]);
+        assert!(shared.v6_no_retry_this_connection());
+        assert_eq!(shared.v6_generation(), None);
+
+        // A NEW candidate on the same connection must NOT re-begin (H4).
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::9", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1], "no automatic dual-stack retry this connection");
+        assert_eq!(shared.v6_generation(), None);
+    }
+
+    /// A connection-level retire (VPN destroy / recreate) invalidates the live
+    /// generation exactly once and does NOT arm the no-retry rule (a new
+    /// connection generation may legitimately try again).
+    #[test]
+    fn v6_connection_retire_is_idempotent_and_does_not_arm_no_retry() {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&shared, wg.as_ref(), v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1]);
+
+        shared.retire_v6_generation(wg.as_ref(), crate::v6_lifecycle::V6_RETIRE_VPN_DESTROY);
+        assert_eq!(wg.retires(), vec!["vpn-destroy".to_string()]);
+        shared.retire_v6_generation(wg.as_ref(), crate::v6_lifecycle::V6_RETIRE_VPN_DESTROY);
+        assert_eq!(wg.retires(), vec!["vpn-destroy".to_string()], "idempotent");
+        assert!(!shared.v6_no_retry_this_connection());
+        assert_eq!(shared.v6_generation(), None);
+
+        // The next map with the same candidate opens a FRESH generation.
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380)));
+        assert_eq!(wg.begins(), vec![1, 2]);
+    }
+
+    /// H3 off-state neutrality: a map with no `own_v6` (today's production
+    /// reality) performs NO v6 call at all — no begin, no confirm, no retire —
+    /// and leaves the tracker empty. The MTU/JSON surfaces are covered by the
+    /// existing byte-identical assertions.
+    #[test]
+    fn v6_off_state_map_touches_no_v6_seam() {
+        // Product default: the switch itself is OFF (`disable_ipv6=true`).
+        let shared = ConnectorShared::new(false, None);
+        let wg = V6Recorder::new(true);
+        for serial in [1, 2] {
+            apply_map(&shared, wg.as_ref(), v6_map(serial, None, Some(1380)));
+        }
+        assert!(wg.begins().is_empty());
+        assert!(wg.confirms().is_empty());
+        assert!(wg.retires().is_empty());
+        assert!(!shared.v6_no_retry_this_connection());
+        assert_eq!(shared.v6_generation(), None);
+    }
+
+    // -- S3: desired_cfg gate, shell v6 tail, recreate fingerprint ----------
+
+    fn v6_since(
+        template: &crate::network_map::ManagedRoute,
+        network: &str,
+        prefix_len: u8,
+        id: &str,
+        net_id: &str,
+    ) -> crate::network_map::ManagedRoute {
+        let octets = network.parse::<std::net::Ipv6Addr>().expect("v6 literal").octets();
+        crate::network_map::ManagedRoute {
+            id: id.into(),
+            network: config::Route::new_v6(octets, prefix_len).expect("valid v6 prefix"),
+            net_id: net_id.into(),
+            network_type: 2,
+            ..template.clone()
+        }
+    }
+
+    /// The S3 dual-stack fixture: `shell_test_map` + own `fd2a:…::2/64`, a
+    /// peer `<v6>/128` (`fd2a:…::7`), the paired `::/0` exit and one v6 subnet
+    /// route.
+    fn dual_stack_shell_map() -> NetworkMap {
+        let mut map = shell_test_map();
+        let own = Some(("fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6"), 64u8));
+        map.own_v6 = own;
+        if let Some(peer) = map.peer.as_mut() {
+            peer.address_v6 = own;
+        }
+        let peer_v6 = "fd2a:85e7:f05b:9218::7".parse::<std::net::Ipv6Addr>().expect("v6").octets();
+        map.peers[0].allowed_ips.push(
+            config::Route::new_v6(peer_v6, 128).expect("valid v6 /128"),
+        );
+        let template = map.routes[0].clone();
+        map.routes.push(v6_since(&template, "::", 0, "r-default-v6", "net-d-v6"));
+        map.routes.push(v6_since(&template, "fd00::", 8, "r-v6-lan", "v6-lan"));
+        map
+    }
+
+    /// S3 `desired_v6`: ALL FOUR conditions — `own_v6`, switch on, effective
+    /// MTU ≥ 1280, no H4 no-retry — are required; missing any one yields `None`.
+    #[test]
+    fn desired_v6_requires_all_four_conditions() {
+        use crate::v6_lifecycle::{desired_v6, V6Candidate, V6GenerationTracker, V6Policy};
+
+        let candidate = "fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6");
+        let on = V6Policy::from_flag(false);
+        let off = V6Policy::from_flag(true);
+        let tracker = V6GenerationTracker::default();
+
+        // All four hold.
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        assert_eq!(desired_v6(&map, &on, &tracker), Some((candidate, 64)));
+
+        // 1. `own_v6` missing.
+        let none_map = v6_map(2, None, Some(1380));
+        assert_eq!(desired_v6(&none_map, &on, &tracker), None);
+
+        // 2. product switch OFF (the omitted-config default).
+        assert_eq!(desired_v6(&map, &off, &tracker), None);
+
+        // 3. effective MTU below the IPv6 floor.
+        let low = v6_map(3, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1279));
+        assert_eq!(desired_v6(&low, &on, &tracker), None);
+        //    exactly at the floor is allowed.
+        let floor = v6_map(4, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1280));
+        assert_eq!(desired_v6(&floor, &on, &tracker), Some((candidate, 64)));
+
+        // 4. H4: the platform already rejected v6 on this connection.
+        let mut rejected = V6GenerationTracker::default();
+        rejected.on_map(V6Candidate::from_map(map.own_v6), (1380, "announced"));
+        assert_eq!(rejected.on_platform_rejected(), Some("platform-rejected"));
+        assert_eq!(desired_v6(&map, &on, &rejected), None);
+    }
+
+    /// The switch is the product gate for the whole pipeline: ON begins a
+    /// generation and the snapshot carries the v6 tail; OFF (the default)
+    /// begins nothing and the snapshot stays the byte-identical IPv4 projection.
+    #[test]
+    fn disable_ipv6_gates_the_lifecycle_and_the_shell_snapshot() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+
+        // OFF (product default): no v6 lifecycle call, no v6 JSON key.
+        let off = ConnectorShared::new(false, None);
+        let off_wg = V6Recorder::new(true);
+        apply_map(&off, off_wg.as_ref(), map.clone());
+        assert!(off_wg.begins().is_empty(), "switch off ⇒ no begin");
+        assert_eq!(off.v6_generation(), None);
+        let off_json = off.network_config_json();
+        assert!(!off_json.contains("address_v6"), "{off_json}");
+        assert!(!off_json.contains("v6_gen"), "{off_json}");
+        assert!(!off_json.contains("own_v6_cidr"), "{off_json}");
+
+        // ON: exactly one begin, generation 1 in the snapshot tail.
+        let on = v6_enabled_shared();
+        let on_wg = V6Recorder::new(true);
+        apply_map(&on, on_wg.as_ref(), map);
+        assert_eq!(on_wg.begins(), vec![1]);
+        assert_eq!(on.v6_generation(), Some(1));
+        let on_json = on.network_config_json();
+        assert!(
+            on_json.ends_with(
+                ",\"address_v6\":\"fd2a:85e7:f05b:9218::2\",\"address_v6_prefix_len\":64,\
+                 \"own_v6_cidr\":\"fd2a:85e7:f05b:9218::/64\",\"v6_gen\":1}"
+            ),
+            "{on_json}"
+        );
+    }
+
+    /// The EXACT dual-stack `connector_network_config_json()` document: key
+    /// order, the per-route `family` tail, the `/128` peer address and the four
+    /// v6 tail fields after `mtu`.
+    #[test]
+    fn dual_stack_shell_snapshot_emits_the_exact_json_contract() {
+        let map = dual_stack_shell_map();
+        let addr = "fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6");
+        let snap = ShellNetworkConfig::from_map_gated_with_v6(
+            &map,
+            false,
+            true,
+            Some((addr, 64)),
+            Some(7),
+        );
+        assert!(snap.default_route_allowed);
+        assert_eq!(snap.address_v6.as_deref(), Some("fd2a:85e7:f05b:9218::2"));
+        assert_eq!(snap.address_v6_prefix_len, Some(64));
+        assert_eq!(snap.own_v6_cidr.as_deref(), Some("fd2a:85e7:f05b:9218::/64"));
+        assert_eq!(snap.v6_gen, Some(7));
+        assert_eq!(snap.routes.len(), 4);
+        assert_eq!(
+            snap.routes.iter().map(|r| (r.network.as_str(), r.family)).collect::<Vec<_>>(),
+            vec![
+                ("0.0.0.0/0", Some(1)),
+                ("172.16.0.0/12", Some(1)),
+                ("::/0", Some(2)),
+                ("fd00::/8", Some(2)),
+            ]
+        );
+        assert_eq!(
+            snap.peers[0].vpn_addresses,
+            vec![
+                "10.30.30.1/32".to_string(),
+                "192.168.7.0/24".to_string(),
+                "fd2a:85e7:f05b:9218::7/128".to_string(),
+            ],
+            "the peer's /128 v6 overlay address joins vpn_addresses"
+        );
+        assert_eq!(snap.peers[0].allowed_ips, 3);
+
+        let expected = concat!(
+            "{\"available\":true,\"serial\":42,\"address\":\"10.64.0.7\",",
+            "\"address_prefix_len\":32,\"interface_dns\":\"100.100.0.1\",\"signal\":null,",
+            "\"routes\":[",
+            "{\"network\":\"0.0.0.0/0\",\"is_default\":true,\"family\":1},",
+            "{\"network\":\"172.16.0.0/12\",\"is_default\":false,\"family\":1},",
+            "{\"network\":\"::/0\",\"is_default\":true,\"family\":2},",
+            "{\"network\":\"fd00::/8\",\"is_default\":false,\"family\":2}],",
+            "\"dns\":{\"service_enable\":true,\"servers\":[",
+            "{\"ip\":\"1.1.1.1\",\"port\":53},{\"ip\":\"8.8.8.8\",\"port\":853}],",
+            "\"local_resolver_ip\":\"\",\"local_resolver_ready\":false,",
+            "\"search_domains\":[],\"custom_zone_count\":0,\"record_count\":0,",
+            "\"nameserver_group_count\":0},",
+            "\"peer_count\":3,\"peers\":[",
+            "{\"pub_key\":\"UEVFUjA=\",\"allowed_ips\":3,",
+            "\"vpn_addresses\":[\"10.30.30.1/32\",\"192.168.7.0/24\",\"fd2a:85e7:f05b:9218::7/128\"],",
+            "\"fqdn\":\"peer-a.netbird.cloud\",\"mgmt_online\":true},",
+            "{\"pub_key\":\"UEVFUjE=\",\"allowed_ips\":0,\"vpn_addresses\":[],",
+            "\"fqdn\":null,\"mgmt_online\":true},",
+            "{\"pub_key\":\"T0ZGTElORQ==\",\"allowed_ips\":1,",
+            "\"vpn_addresses\":[\"10.9.9.9/32\"],\"fqdn\":null,\"mgmt_online\":false}],",
+            "\"default_route\":{\"allowed\":true,",
+            "\"reason\":\"default-route-allowed:peers-registered-and-tunnel-ready\"},",
+            "\"stuns\":[],\"fqdn\":\"me.netbird.cloud\",\"mtu\":1380,",
+            "\"address_v6\":\"fd2a:85e7:f05b:9218::2\",",
+            "\"address_v6_prefix_len\":64,",
+            "\"own_v6_cidr\":\"fd2a:85e7:f05b:9218::/64\",\"v6_gen\":7}",
+        );
+        assert_eq!(snap.to_json(), expected);
+        // The strict crate reader accepts the document.
+        assert!(matches!(config::parse_document(&snap.to_json()), Ok(Json::Obj(_))));
+    }
+
+    /// The v6-enabled APPLY path: `route_count`, `net_routes_all`,
+    /// `routes_document` and the peer `vpn_addresses` all follow `desired_cfg`;
+    /// the same map in the off state keeps the IPv4 projection.
+    #[test]
+    fn v6_enabled_apply_includes_v6_in_the_counts_catalog_and_peer_addresses() {
+        let map = dual_stack_shell_map();
+
+        let on = v6_enabled_shared();
+        let on_wg = V6Recorder::new(true);
+        apply_map(&on, on_wg.as_ref(), map.clone());
+        {
+            let g = on.lock();
+            assert!(g.desired_v6.is_some());
+            assert_eq!(g.route_count, 4, "the v4 rows + ::/0 + the v6 subnet");
+            assert_eq!(
+                g.net_routes_all.iter().map(|r| (r.network.as_str(), r.family)).collect::<Vec<_>>(),
+                vec![
+                    ("0.0.0.0/0", Some(1)),
+                    ("::/0", Some(2)),
+                    ("172.16.0.0/12", Some(1)),
+                    ("fd00::/8", Some(2)),
+                ]
+            );
+        }
+        let catalog = on.routes_json();
+        assert!(catalog.contains("\"0.0.0.0/0\""), "{catalog}");
+        assert!(catalog.contains("\"::/0\""), "{catalog}");
+        assert!(catalog.contains("\"fd00::/8\""), "{catalog}");
+        let snapshot = on.lock().net_config.clone().expect("snapshot");
+        assert_eq!(snapshot.peers[0].allowed_ips, 3);
+        assert!(snapshot
+            .peers[0]
+            .vpn_addresses
+            .contains(&"fd2a:85e7:f05b:9218::7/128".to_string()));
+
+        // Off state (product default): the SAME map stays the IPv4 projection.
+        let off = ConnectorShared::new(false, None);
+        let off_wg = V6Recorder::new(true);
+        apply_map(&off, off_wg.as_ref(), map);
+        {
+            let g = off.lock();
+            assert!(g.desired_v6.is_none());
+            assert_eq!(g.route_count, 2);
+            assert!(g.net_routes_all.iter().all(|r| r.family.is_none()));
+        }
+        let catalog = off.routes_json();
+        assert!(!catalog.contains("fd00"), "{catalog}");
+        assert!(!catalog.contains("::/0"), "{catalog}");
+        let snapshot = off.lock().net_config.clone().expect("snapshot");
+        assert_eq!(snapshot.peers[0].allowed_ips, 2);
+        assert!(!snapshot.peers[0].vpn_addresses.iter().any(|a| a.contains(':')));
+    }
+
+    /// Off state with the SAME dual-family map: no `family`, no v6 tail, no v6
+    /// peer address — byte-identical IPv4 projection (H3).
+    #[test]
+    fn dual_family_map_off_state_omits_every_v6_key_and_family() {
+        let map = dual_stack_shell_map();
+        let json = ShellNetworkConfig::from_map_gated(&map, false, true).to_json();
+        assert!(!json.contains("\"family\""), "{json}");
+        assert!(!json.contains("address_v6"), "{json}");
+        assert!(!json.contains("own_v6_cidr"), "{json}");
+        assert!(!json.contains("v6_gen"), "{json}");
+        assert!(!json.contains("fd00"), "{json}");
+        assert!(json.ends_with(",\"mtu\":1380}"), "{json}");
+        // The v4 default route is still exported when the gate allows it.
+        assert!(json.contains("{\"network\":\"0.0.0.0/0\",\"is_default\":true}"), "{json}");
+    }
+
+    /// The NAPI v6 exports' documented reply shapes. The unit-test process
+    /// owns no connector slot (same premise as the route-set ACK test), so the
+    /// no-connector answers are deterministic; the with-connector shapes are
+    /// the thin [`format!`] wrappers over the already-tested handle methods.
+    #[test]
+    fn v6_napi_exports_answer_the_documented_shapes_without_a_connector() {
+        assert_eq!(
+            connector_v6_generation_json(),
+            "{\"gen\":null,\"no_retry\":false}"
+        );
+        assert_eq!(
+            connector_platform_v6_receipt_json(7, true),
+            "{\"accepted\":false}"
+        );
+        assert_eq!(
+            connector_platform_v6_receipt_json(0, false),
+            "{\"accepted\":false}"
+        );
+        // S4: the runtime switch + the capture self-check readout.
+        assert_eq!(connector_set_disable_ipv6_json(true), "{\"ok\":true}");
+        assert_eq!(connector_set_disable_ipv6_json(false), "{\"ok\":true}");
+        assert_eq!(
+            set_disable_ipv6_answer(true),
+            "{\"ok\":true,\"reconnect_required\":true}"
+        );
+        assert_eq!(set_disable_ipv6_answer(false), "{\"ok\":true}");
+        assert_eq!(
+            connector_v6_no_route_json(),
+            "{\"dst\":null,\"count\":0}"
+        );
+        // Off state (no v6 lifecycle anywhere near): the keys never appear.
+        let status = connector_status_json();
+        assert!(!status.contains("v6_no_route"), "{status}");
+    }
+
+    // -- S4-d: CORE-side v6 capture self-check ------------------------------
+
+    /// The `connectorV6NoRoute()` shape: no generation ⇒ the pre-S4-d document
+    /// byte-for-byte; a generation ⇒ the fixed-order S4-d document (and the
+    /// crate's own strict reader accepts it).
+    #[test]
+    fn s4d_no_route_readout_keeps_the_off_state_and_renders_the_generation_document() {
+        use crate::wg_device::{V6SelfCheckState, V6SelfCheckTarget};
+        assert_eq!(v6_self_check_readout_json(None), "{\"dst\":null,\"count\":0}");
+
+        let state = V6SelfCheckState {
+            dst: Some("2001:db8::1".parse().expect("v6")),
+            count: 2,
+            own_v6: Some("fd2a:85e7:f05b:9218::2".parse().expect("v6")),
+            addr_seen: Some("mld"),
+            targets: vec![
+                V6SelfCheckTarget {
+                    dst: "fd2a:85e7:f05b:9218::dead:beef".parse().expect("v6"),
+                    via: Some("no-route"),
+                },
+                V6SelfCheckTarget {
+                    dst: "fd2a:85e7:f05b:9218::dead:beee".parse().expect("v6"),
+                    via: None,
+                },
+            ],
+            probe_unavailable: Some("socket-eafnosupport".to_string()),
+        };
+        let json = v6_self_check_readout_json(Some(&state));
+        assert_eq!(
+            json,
+            concat!(
+                "{\"dst\":\"2001:db8::1\",\"count\":2,",
+                "\"own_v6\":\"fd2a:85e7:f05b:9218::2\",",
+                "\"addr_seen\":\"mld\",",
+                "\"targets\":[",
+                "{\"dst\":\"fd2a:85e7:f05b:9218::dead:beef\",\"captured\":true,\"via\":\"no-route\"},",
+                "{\"dst\":\"fd2a:85e7:f05b:9218::dead:beee\",\"captured\":false,\"via\":null}],",
+                "\"probe_unavailable\":\"socket-eafnosupport\"}",
+            )
+        );
+        assert!(matches!(config::parse_document(&json), Ok(Json::Obj(_))));
+
+        // A generation that never got an address (defensive) renders null and
+        // still keeps the fixed key order.
+        let bare = V6SelfCheckState {
+            dst: None,
+            count: 0,
+            own_v6: None,
+            addr_seen: None,
+            targets: Vec::new(),
+            probe_unavailable: None,
+        };
+        assert_eq!(
+            v6_self_check_readout_json(Some(&bare)),
+            concat!(
+                "{\"dst\":null,\"count\":0,\"own_v6\":null,\"addr_seen\":null,",
+                "\"targets\":[],\"probe_unavailable\":null}",
+            )
+        );
+    }
+
+    /// `connectorV6SelfCheck` validation: a target must be a legitimate IPv6
+    /// destination (not multicast / link-local / loopback / unspecified), not
+    /// our own address, and inside one of the `desired_cfg` v6 overlay routes.
+    #[test]
+    fn s4d_self_check_targets_are_validated_against_desired_cfg() {
+        let own = "fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6");
+        let ctx = V6SelfCheckContext {
+            own: Some(own),
+            routes: vec![
+                config::Route::new_v6([0u8; 16], 0).expect("::/0"),
+            ],
+        };
+        let (valid, failed) = v6_self_check_plan(
+            r#"["fd2a:85e7:f05b:9218::dead:beef","2001:db8::1"]"#,
+            &V6SelfCheckContext {
+                own: Some(own),
+                routes: vec![config::Route::new_v6(
+                    "fd2a:85e7:f05b:9218::".parse::<std::net::Ipv6Addr>().expect("v6").octets(),
+                    64,
+                )
+                .expect("/64")],
+            },
+        )
+        .expect("array of strings");
+        assert_eq!(
+            valid,
+            vec!["fd2a:85e7:f05b:9218::dead:beef".parse::<std::net::Ipv6Addr>().expect("v6")]
+        );
+        assert_eq!(
+            failed,
+            vec![("2001:db8::1".to_string(), "not-in-desired-v6-routes".to_string())]
+        );
+
+        // Every rejection token, in one pass (the /0 route accepts every
+        // syntactically valid, non-excluded address).
+        let (valid, failed) = v6_self_check_plan(
+            r#"["ff02::1:ff00:1","fe80::1","::1","::","fd2a:85e7:f05b:9218::2",
+                "nope","2001:db8::1"]"#,
+            &ctx,
+        )
+        .expect("array of strings");
+        assert_eq!(valid, vec!["2001:db8::1".parse::<std::net::Ipv6Addr>().expect("v6")]);
+        assert_eq!(
+            failed,
+            vec![
+                ("ff02::1:ff00:1".to_string(), "multicast".to_string()),
+                ("fe80::1".to_string(), "link-local".to_string()),
+                ("::1".to_string(), "loopback".to_string()),
+                ("::".to_string(), "unspecified".to_string()),
+                ("fd2a:85e7:f05b:9218::2".to_string(), "own-address".to_string()),
+                ("nope".to_string(), "invalid-ipv6".to_string()),
+            ]
+        );
+
+        // The input must be a JSON array of strings; anything else is refused
+        // as a whole (never half-parsed into a probe).
+        for bad in ["not json", "{}", "[\"fd2a::1\"] trailing", "42"] {
+            assert_eq!(
+                v6_self_check_plan(bad, &ctx),
+                Err("invalid-targets-json".to_string()),
+                "{bad}"
+            );
+        }
+        let (_, failed) =
+            v6_self_check_plan(r#"[1]"#, &ctx).expect("array with a non-string entry");
+        assert_eq!(failed, vec![("<non-string>".to_string(), "invalid-ipv6".to_string())]);
+    }
+
+    /// The `connectorV6SelfCheck` document: no connector ⇒ `no-connector`; an
+    /// all-invalid list ⇒ nothing is probed and `unavailable` stays null; a
+    /// valid list ⇒ the probe's own result is merged in.
+    #[test]
+    fn s4d_self_check_document_merges_validation_and_probe() {
+        use crate::wg_device::ProbeSendResult;
+        assert_eq!(
+            connector_v6_self_check_json(r#"["fd2a::1"]"#),
+            "{\"sent\":[],\"failed\":[],\"unavailable\":\"no-connector\"}"
+        );
+
+        // All invalid: the probe must NOT be called.
+        let ctx = V6SelfCheckContext::default();
+        let doc = v6_self_check_json_with(
+            r#"["2001:db8::1","nope"]"#,
+            &ctx,
+            &|_| panic!("an all-invalid list must never probe"),
+        );
+        assert_eq!(
+            doc,
+            concat!(
+                "{\"sent\":[],\"failed\":[",
+                "[\"2001:db8::1\",\"not-in-desired-v6-routes\"],",
+                "[\"nope\",\"invalid-ipv6\"]],\"unavailable\":null}",
+            )
+        );
+        assert!(matches!(config::parse_document(&doc), Ok(Json::Obj(_))));
+
+        // A valid list reaches the probe; its sent/failed/unavailable answer
+        // and the validation failures share the document.
+        let ctx = V6SelfCheckContext {
+            own: None,
+            routes: vec![config::Route::new_v6([0u8; 16], 0).expect("::/0")],
+        };
+        let doc = v6_self_check_json_with(
+            r#"["fd2a:85e7:f05b:9218::dead:beef","nope"]"#,
+            &ctx,
+            &|valid| {
+                assert_eq!(valid.len(), 1);
+                ProbeSendResult {
+                    sent: valid.to_vec(),
+                    failed: Vec::new(),
+                    unavailable: None,
+                }
+            },
+        );
+        assert_eq!(
+            doc,
+            concat!(
+                "{\"sent\":[\"fd2a:85e7:f05b:9218::dead:beef\"],",
+                "\"failed\":[[\"nope\",\"invalid-ipv6\"]],\"unavailable\":null}",
+            )
+        );
+
+        // A probe-level refusal is reported per target AND in `unavailable`.
+        let doc = v6_self_check_json_with(
+            r#"["fd2a:85e7:f05b:9218::dead:beef"]"#,
+            &ctx,
+            &|valid| ProbeSendResult::unavailable("socket-eafnosupport", valid),
+        );
+        assert_eq!(
+            doc,
+            concat!(
+                "{\"sent\":[],\"failed\":[[\"fd2a:85e7:f05b:9218::dead:beef\",",
+                "\"socket-eafnosupport\"]],\"unavailable\":\"socket-eafnosupport\"}",
+            )
+        );
+    }
+
+    /// The connector-side context/own-address wiring: beginning a generation
+    /// binds `desired_v6`'s HOST address on the seam (and the off state passes
+    /// `None` without logging), while the self-check context follows the
+    /// `desired_cfg` v6 route set.
+    #[test]
+    fn s4d_own_addr_is_bound_per_generation_and_the_context_follows_desired_cfg() {
+        let map = dual_stack_shell_map();
+        let on = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&on, wg.as_ref(), map.clone());
+        let expected = "fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6");
+        assert_eq!(wg.own_addrs(), vec![Some(expected)]);
+        let ctx = on.v6_self_check_context();
+        assert_eq!(ctx.own, Some(expected));
+        assert!(
+            ctx.routes.iter().any(|r| r.to_string() == "fd00::/8"),
+            "the v6 overlay route is part of the context: {:?}",
+            ctx.routes
+        );
+        assert!(
+            ctx.routes.iter().any(|r| r.to_string() == "fd2a:85e7:f05b:9218::/64"),
+            "the interface subnet from own_v6_cidr authorizes targets in it: {:?}",
+            ctx.routes
+        );
+        // The context is the EXPORTED (gated) `desired_cfg` route set: with a
+        // held default-route gate neither `0.0.0.0/0` nor `::/0` was handed to
+        // the shell, so neither can authorize a probe target.
+        assert!(
+            !ctx.routes.iter().any(|r| r.is_default() || r.family() == config::Family::V4),
+            "only the handed v6 overlay routes are part of the context: {:?}",
+            ctx.routes
+        );
+
+        // Off state: the seam is told `None` (silently) and the context is the
+        // empty off-state pair — the same IPv4 projection as today.
+        let off = ConnectorShared::new(false, None);
+        let off_wg = V6Recorder::new(true);
+        apply_map(&off, off_wg.as_ref(), map);
+        assert_eq!(off_wg.own_addrs(), vec![None]);
+        assert_eq!(off.v6_self_check_context(), V6SelfCheckContext::default());
+    }
+
+    /// D1: `::/0` and `0.0.0.0/0` share the default-route gate — a held gate
+    /// drops BOTH, an allowed gate exports BOTH with their families.
+    #[test]
+    fn v6_and_v4_default_routes_share_the_one_gate() {
+        let map = dual_stack_shell_map();
+        let addr = "fd2a:85e7:f05b:9218::2".parse::<std::net::Ipv6Addr>().expect("v6");
+
+        let held = ShellNetworkConfig::from_map_gated_with_v6(
+            &map, false, false, Some((addr, 64)), Some(1),
+        );
+        assert!(!held.default_route_allowed);
+        assert!(!held.routes.iter().any(|r| r.is_default), "{:?}", held.routes);
+        assert!(held.routes.iter().any(|r| r.network == "fd00::/8"), "the v6 subnet is NOT a default route");
+        let held_json = held.to_json();
+        assert!(!held_json.contains("\"network\":\"0.0.0.0/0\""), "{held_json}");
+        assert!(!held_json.contains("\"network\":\"::/0\""), "{held_json}");
+
+        let allowed = ShellNetworkConfig::from_map_gated_with_v6(
+            &map, false, true, Some((addr, 64)), Some(2),
+        );
+        let defaults: Vec<(&str, Option<u8>)> = allowed
+            .routes
+            .iter()
+            .filter(|r| r.is_default)
+            .map(|r| (r.network.as_str(), r.family))
+            .collect();
+        assert_eq!(defaults, vec![("0.0.0.0/0", Some(1)), ("::/0", Some(2))]);
+    }
+
+    // -- S3 recreate fingerprint (design §3.5 item 3) -----------------------
+
+    /// Apply one map, ACK the shell's exported route set as the initial
+    /// create, and return the resulting (desired==applied) shared state.
+    fn fingerprint_fixture(map: NetworkMap) -> (ConnectorShared, Arc<V6Recorder>) {
+        let shared = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&shared, wg.as_ref(), map);
+        let applied = shell_route_networks(&shared);
+        shared.ack_applied_route_set(applied, false, 1_000);
+        (shared, wg)
+    }
+
+    /// ① Same configuration with a NEW serial: no rebuild (serial never enters
+    /// the fingerprint).
+    #[test]
+    fn recreate_fingerprint_ignores_a_new_serial_for_the_same_config() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        assert!(!shared.lock().recreate.required);
+
+        let mut same = v6_map(2, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        same.peer.as_mut().expect("peer").address = Some("10.64.0.7".into());
+        apply_map(&shared, wg.as_ref(), same);
+        shared.refresh_net_gate_at(wg.as_ref(), 2_000);
+        let rec = shared.lock().recreate.clone();
+        assert!(!rec.required, "{rec:?}");
+        assert_eq!(rec.count, 0, "no rebuild, no budget");
+        assert_eq!(shared.v6_generation(), Some(1), "the same candidate keeps its generation");
+    }
+
+    /// ② Duplicate receipt of the same generation: idempotent, no rebuild.
+    #[test]
+    fn recreate_fingerprint_ignores_a_duplicate_receipt() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        let gen = shared.v6_generation().expect("generation");
+        let before = shared.lock().recreate.clone();
+        assert!(shared.platform_v6_receipt(wg.as_ref(), gen, true));
+        assert!(shared.platform_v6_receipt(wg.as_ref(), gen, true));
+        let after = shared.lock().recreate.clone();
+        assert_eq!(before, after, "receipts never move the recreate state");
+        shared.refresh_net_gate_at(wg.as_ref(), 2_000);
+        assert!(!shared.lock().recreate.required);
+    }
+
+    /// ③ Late receipt of an OLD generation after a new one was submitted: it
+    /// cannot activate the retired generation and never raises a rebuild.
+    #[test]
+    fn recreate_fingerprint_ignores_a_late_receipt() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        let old_gen = shared.v6_generation().expect("generation");
+
+        // New desired configuration (same prefix, new host address) ⇒ gen 2.
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::3", 64)), Some(1380)));
+        assert_eq!(shared.v6_generation(), Some(old_gen + 1));
+        let before = shared.lock().recreate.clone();
+        let _ = shared.platform_v6_receipt(wg.as_ref(), old_gen, true);
+        assert_eq!(
+            shared.lock().recreate,
+            before,
+            "a late receipt neither rebuilds nor changes the recreate state"
+        );
+        assert_eq!(
+            shared.v6_generation(),
+            Some(old_gen + 1),
+            "the retired generation is never brought back"
+        );
+    }
+
+    /// ④ Same network segment, different host address (`::2` → `::3`): rebuild.
+    #[test]
+    fn recreate_fingerprint_sees_a_same_prefix_v6_address_change() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        assert!(!shared.lock().recreate.required);
+
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::3", 64)), Some(1380)));
+        shared.refresh_net_gate_at(wg.as_ref(), 2_000);
+        let rec = shared.lock().recreate.clone();
+        assert!(rec.required, "{rec:?}");
+        assert_eq!(rec.reason, "route-set-changed");
+        assert_eq!(rec.count, 0, "requested, not yet completed");
+    }
+
+    /// ⑤ MTU change (same routes, same addresses): rebuild.
+    #[test]
+    fn recreate_fingerprint_sees_an_mtu_change() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        assert!(!shared.lock().recreate.required);
+
+        apply_map(&shared, wg.as_ref(), v6_map(2, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1400)));
+        shared.refresh_net_gate_at(wg.as_ref(), 2_000);
+        let rec = shared.lock().recreate.clone();
+        assert!(rec.required, "{rec:?}");
+        assert_eq!(rec.reason, "route-set-changed");
+    }
+
+    /// ⑥ Family-set change (`own_v6` withdrawn): rebuild.
+    #[test]
+    fn recreate_fingerprint_sees_a_family_set_change() {
+        let map = v6_map(1, Some(("fd2a:85e7:f05b:9218::2", 64)), Some(1380));
+        let (shared, wg) = fingerprint_fixture(map);
+        assert!(!shared.lock().recreate.required);
+
+        apply_map(&shared, wg.as_ref(), v6_map(2, None, Some(1380)));
+        assert_eq!(shared.v6_generation(), None);
+        shared.refresh_net_gate_at(wg.as_ref(), 2_000);
+        let rec = shared.lock().recreate.clone();
+        assert!(rec.required, "{rec:?}");
+        assert_eq!(rec.reason, "route-set-changed");
+    }
+
+    /// S0 independent acceptance fixture (design §4 S0/S1): a pure-IPv4 map
+    /// and a DUAL-FAMILY map with the SAME serial must produce byte-equal
+    /// PUBLIC output and the same IPv4 selection, while the dual graph's v6
+    /// entries (v4+v6 exit pair, v6 subnet, online AND offline peer
+    /// `<v6>/128`, `own_v6`) enter the WG v6 table without failing the apply.
+    #[test]
+    fn dual_family_map_keeps_the_ipv4_product_projection_byte_identical() {
+        use crate::network_map::ManagedRoute;
+
+        const SERIAL: u64 = 77;
+        // The REAL device validates 32-byte keys, so the whole fixture is built
+        // on valid keys (the shell_test_map placeholders are not 32-byte keys).
+        let key_a = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let key_b = base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]);
+        let key_offline = base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]);
+
+        fn v6_octets(text: &str) -> [u8; 16] {
+            text.parse::<std::net::Ipv6Addr>().expect("v6 literal").octets()
+        }
+
+        fn v6_since(template: &crate::network_map::ManagedRoute, network: &str, prefix_len: u8, id: &str, net_id: &str) -> ManagedRoute {
+            ManagedRoute {
+                id: id.into(),
+                network: config::Route::new_v6(v6_octets(network), prefix_len)
+                    .expect("valid v6 prefix"),
+                net_id: net_id.into(),
+                network_type: 2,
+                ..template.clone()
+            }
+        }
+
+        let v4_map = {
+            let mut map = shell_test_map();
+            map.serial = SERIAL;
+            map.peers[0].wg_pub_key = key_a.clone();
+            map.peers[1].wg_pub_key = key_b.clone();
+            map.offline_peers[0].wg_pub_key = key_offline.clone();
+            for r in &mut map.routes {
+                r.peer = key_a.clone();
+            }
+            map
+        };
+        let mut dual_map = v4_map.clone();
+        dual_map.own_v6 = Some(("fd2a:85e7:f05b:9218::2".parse().expect("v6"), 64));
+        dual_map.peers[0]
+            .allowed_ips
+            .push(config::Route::new_v6(v6_octets("fd00::1"), 128).expect("v6 /128"));
+        dual_map.offline_peers[0]
+            .allowed_ips
+            .push(config::Route::new_v6(v6_octets("fd00::2"), 128).expect("v6 /128"));
+        let template = dual_map.routes[0].clone();
+        // `::/0` is the `-v6` partner of `0.0.0.0/0` (`net-d`): S2 pairs and
+        // mirrors them, so the v6 default route follows the v4 exit's verdict.
+        dual_map.routes.push(v6_since(&template, "::", 0, "exit-v6", "net-d-v6"));
+        // one v6 subnet route.
+        dual_map.routes.push(v6_since(&template, "fd00::", 8, "v6-lan", "v6-lan"));
+
+        struct Run {
+            config_json: String,
+            routes_json: String,
+            route_count: usize,
+            wg_apply_failed: bool,
+            host_routes: Vec<String>,
+            peers: Vec<(String, Vec<([u8; 4], u8)>)>,
+            peers_v6: Vec<(String, Vec<([u8; 16], u8)>)>,
+            selections: Vec<(([u8; 4], u8), Option<String>)>,
+            v6_drops: u64,
+            reselected_config_json: String,
+            reselected_routes_json: String,
+            reselected_route_count: usize,
+            reselected_selector: RouteSelector,
+        }
+
+        fn run(map: &NetworkMap) -> Run {
+            let shared = ConnectorShared::new(false, None);
+            let host = RecordingHost::default();
+            let (applier, fds) = adopt_wg_device();
+            shared.apply_update(
+                &applier,
+                &host,
+                &SyncUpdate {
+                    session_deadline_unix: None,
+                    netbird_config: None,
+                    network_map: Some(map.clone()),
+                    certificate_challenge: None,
+                },
+            );
+            let config_json = shared.network_config_json();
+            let routes_json = shared.routes_json();
+            let (route_count, wg_apply_failed) = {
+                let g = shared.lock();
+                (g.route_count, g.wg_apply_failed)
+            };
+            let host_routes = host.routes();
+            let (peers, peers_v6, selections, v6_drops) = applier.with_device(|d| {
+                let (peers, peers_v6) = d
+                    .peers()
+                    .iter()
+                    .map(|p| ((p.pub_key_b64.clone(), p.allowed_ips.clone()), (p.pub_key_b64.clone(), p.allowed_ips_v6.clone())))
+                    .unzip();
+                (
+                    peers,
+                    peers_v6,
+                    d.managed_route_selections(),
+                    d.stats().v6_unroutable_drops,
+                )
+            });
+
+            // LIVE RESELECTION: the same request for both maps — the v4 exit
+            // `net-d` is deselected. The public document must stay identical.
+            let known = crate::route_selector::known_net_ids(&map.routes);
+            let mut selection = RouteSelector::new();
+            selection
+                .deselect_routes(&["net-d".to_string()], &known)
+                .expect("net-d is in the known set");
+            let outcome = shared.route_selection_set_at(selection, &applier);
+            assert!(!outcome.wg_apply_failed, "live reselection must not fail the WG apply");
+            let reselected_config_json = shared.network_config_json();
+            let reselected_routes_json = shared.routes_json();
+            let (reselected_route_count, reselected_selector) = {
+                let g = shared.lock();
+                (g.route_count, g.route_selection.clone())
+            };
+
+            for fd in fds {
+                unsafe { crate::sys::close(fd) };
+            }
+            Run {
+                config_json,
+                routes_json,
+                route_count,
+                wg_apply_failed,
+                host_routes,
+                peers,
+                peers_v6,
+                selections,
+                v6_drops,
+                reselected_config_json,
+                reselected_routes_json,
+                reselected_route_count,
+                reselected_selector,
+            }
+        }
+
+        let v4 = run(&v4_map);
+        let dual = run(&dual_map);
+
+        // ---- public output: byte-identical under the same serial ----------
+        assert_eq!(v4.config_json, dual.config_json, "shell snapshot must be identical");
+        assert_eq!(v4.routes_json, dual.routes_json, "public route catalog must be identical");
+        assert_eq!(v4.host_routes, dual.host_routes, "host projection must be IPv4-only");
+        assert_eq!(v4.route_count, dual.route_count, "route_count is an IPv4 count");
+        assert_eq!(
+            v4.reselected_config_json, dual.reselected_config_json,
+            "live reselection snapshot must be identical"
+        );
+        assert_eq!(
+            v4.reselected_routes_json, dual.reselected_routes_json,
+            "live reselection catalog must be identical"
+        );
+        assert_eq!(v4.reselected_route_count, dual.reselected_route_count);
+        // S2: the dual graph's INTERNAL selector additionally carries the
+        // synthesized `net-d-v6` partner state, mirrored from the v4 pick. The
+        // PUBLIC documents above are already asserted byte-identical; this
+        // compares the IPv4 projection of the selection (the pair state is not
+        // part of the IPv4 product selection).
+        let v4_net_ids: std::collections::BTreeSet<String> = v4_map
+            .routes
+            .iter()
+            .filter(|r| r.network.family() == config::Family::V4)
+            .map(|r| r.net_id.clone())
+            .collect();
+        let projection = |selector: &RouteSelector| {
+            let kept = |ids: &std::collections::BTreeSet<String>| -> Vec<String> {
+                ids.iter().filter(|id| v4_net_ids.contains(*id)).cloned().collect()
+            };
+            (
+                kept(selector.selected_routes()),
+                kept(selector.deselected_routes()),
+                selector.is_deselect_all(),
+            )
+        };
+        assert_eq!(
+            projection(&v4.reselected_selector),
+            projection(&dual.reselected_selector),
+            "IPv4 selection must match"
+        );
+        // No v6 key and no v4 `family` key in the public documents (H3).
+        assert!(!dual.config_json.contains("fd00"), "v6 leaked into the snapshot");
+        assert!(!dual.config_json.contains("\"family\""), "no `family` key before S3");
+        assert!(!dual.routes_json.contains("fd00"), "v6 leaked into the public catalog");
+
+        // ---- WG boundary: IPv4 projection kept, v6 in the v6 table ---------
+        assert!(!v4.wg_apply_failed);
+        assert!(!dual.wg_apply_failed, "v6 entries must never fail the apply");
+        assert_eq!(v4.v6_drops, 0, "no v6 input ⇒ no S0-only filter activity");
+        assert_eq!(
+            dual.v6_drops, 0,
+            "S1: v6 entries enter the device v6 table instead of being filtered"
+        );
+        assert_eq!(v4.peers.len(), 3);
+        assert_eq!(dual.peers.len(), 3, "the v4 peers still register");
+        assert_eq!(
+            v4.peers, dual.peers,
+            "the device's per-peer v4 allowed_ips must be identical"
+        );
+        assert!(
+            v4.peers_v6.iter().all(|(_, ips)| ips.is_empty()),
+            "the pure IPv4 graph has no v6 table entries"
+        );
+        let v6_of = |run: &Run, key: &str| {
+            run.peers_v6
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, ips)| ips.clone())
+                .unwrap_or_default()
+        };
+        let a_v6 = v6_of(&dual, &key_a);
+        assert!(
+            a_v6.contains(&(v6_octets("fd00::1"), 128)),
+            "the online peer's v6 /128 enters the v6 table: {a_v6:?}"
+        );
+        assert!(
+            a_v6.contains(&(v6_octets("::"), 0)),
+            "the v6 default managed route enters the v6 table: {a_v6:?}"
+        );
+        assert!(
+            a_v6.contains(&(v6_octets("fd00::"), 8)),
+            "the selected v6 subnet enters the v6 table: {a_v6:?}"
+        );
+        assert!(
+            v6_of(&dual, &key_offline).contains(&(v6_octets("fd00::2"), 128)),
+            "the offline peer's v6 /128 enters the v6 table"
+        );
+        assert!(v6_of(&dual, &key_b).is_empty(), "a peer with no v6 input stays empty");
+        assert!(
+            dual.peers.iter().all(|(_, ips)| ips.iter().all(|(_, plen)| *plen <= 32)),
+            "the v4 table still carries only v4 prefixes"
+        );
+        assert_eq!(v4.selections, dual.selections, "managed-route selection must be identical");
+        // The v4 managed routes still land on the routing peer's allowed_ips
+        // overlay (the device's route table in S0) in BOTH graphs.
+        let router_ips = |run: &Run| {
+            run.peers
+                .iter()
+                .find(|(key, _)| key == &key_a)
+                .map(|(_, ips)| ips.clone())
+                .unwrap_or_default()
+        };
+        let v4_routes_present = |run: &Run| {
+            let ips = router_ips(run);
+            ips.contains(&([0, 0, 0, 0], 0)) && ips.contains(&([172, 16, 0, 0], 12))
+        };
+        assert!(v4_routes_present(&v4), "the pure-v4 graph routes both managed nets");
+        assert!(v4_routes_present(&dual), "the dual graph still routes both v4 managed nets");
+    }
+
+    /// S2: in a paired map the `::/0` row follows the v4 exit's selection into
+    /// the WG v6 table (base selected ⇒ `::/0` installed on the exit peer; base
+    /// deselected ⇒ it leaves), while the public `network_config_json()` /
+    /// `routes_json()` stay the byte-identical IPv4 projection of the same map
+    /// without the pair.
+    #[test]
+    fn paired_v6_exit_follows_the_base_into_the_wg_v6_table_without_changing_public_json() {
+        use crate::network_map::ManagedRoute;
+
+        const SERIAL: u64 = 78;
+        let key_a = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let key_b = base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]);
+        let key_offline = base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]);
+
+        fn v6_octets(text: &str) -> [u8; 16] {
+            text.parse::<std::net::Ipv6Addr>().expect("v6 literal").octets()
+        }
+
+        fn v6_since(
+            template: &ManagedRoute,
+            network: &str,
+            prefix_len: u8,
+            id: &str,
+            net_id: &str,
+        ) -> ManagedRoute {
+            ManagedRoute {
+                id: id.into(),
+                network: config::Route::new_v6(v6_octets(network), prefix_len)
+                    .expect("valid v6 prefix"),
+                net_id: net_id.into(),
+                network_type: 2,
+                ..template.clone()
+            }
+        }
+
+        // `shell_test_map` already carries the v4 exit `net-d` (0.0.0.0/0).
+        let mut v4_map = shell_test_map();
+        v4_map.serial = SERIAL;
+        v4_map.peers[0].wg_pub_key = key_a.clone();
+        v4_map.peers[1].wg_pub_key = key_b.clone();
+        v4_map.offline_peers[0].wg_pub_key = key_offline;
+        for r in &mut v4_map.routes {
+            r.peer = key_a.clone();
+        }
+        let mut paired_map = v4_map.clone();
+        let template = paired_map.routes[0].clone();
+        // The synthesized v6 partner of `net-d` + one v6 subnet route.
+        paired_map.routes.push(v6_since(&template, "::", 0, "exit-v6", "net-d-v6"));
+        paired_map.routes.push(v6_since(&template, "fd00::", 8, "v6-lan", "v6-lan"));
+
+        struct Run {
+            config_json: String,
+            routes_json: String,
+            v6_ips: Vec<([u8; 16], u8)>,
+            selected: Vec<String>,
+            deselected: Vec<String>,
+        }
+
+        let run = |map: &NetworkMap, deselect_exit: bool| -> Run {
+            let shared = ConnectorShared::new(false, None);
+            let host = RecordingHost::default();
+            let (applier, fds) = adopt_wg_device();
+            shared.apply_update(
+                &applier,
+                &host,
+                &SyncUpdate {
+                    session_deadline_unix: None,
+                    netbird_config: None,
+                    network_map: Some(map.clone()),
+                    certificate_challenge: None,
+                },
+            );
+            if deselect_exit {
+                let known = crate::route_selector::known_net_ids(&map.routes);
+                let mut selection = RouteSelector::new();
+                selection
+                    .deselect_routes(&["net-d".to_string()], &known)
+                    .expect("net-d is known");
+                let outcome = shared.route_selection_set_at(selection, &applier);
+                assert!(!outcome.wg_apply_failed, "live reselection must not fail the WG apply");
+            }
+            let config_json = shared.network_config_json();
+            let routes_json = shared.routes_json();
+            let v6_ips = applier.with_device(|d| {
+                d.peers()
+                    .iter()
+                    .find(|p| p.pub_key_b64 == key_a.as_str())
+                    .map(|p| p.allowed_ips_v6.clone())
+                    .unwrap_or_default()
+            });
+            let (selected, deselected) = {
+                let g = shared.lock();
+                (
+                    g.route_selection.selected_routes().iter().cloned().collect(),
+                    g.route_selection.deselected_routes().iter().cloned().collect(),
+                )
+            };
+            for fd in fds {
+                unsafe { crate::sys::close(fd) };
+            }
+            Run { config_json, routes_json, v6_ips, selected, deselected }
+        };
+
+        // ---- selected base ⇒ the pair is on and ::/0 reaches the WG v6 table.
+        let v4 = run(&v4_map, false);
+        let paired = run(&paired_map, false);
+        assert_eq!(v4.config_json, paired.config_json, "shell snapshot stays the IPv4 projection");
+        assert_eq!(v4.routes_json, paired.routes_json, "public catalog stays the IPv4 projection");
+        assert!(
+            !paired.config_json.contains("fd00") && !paired.config_json.contains("::"),
+            "v6 must not leak into the public snapshot: {}",
+            paired.config_json
+        );
+        assert!(!paired.routes_json.contains("fd00"), "v6 must not leak into the catalog");
+        assert!(v4.v6_ips.is_empty(), "a pure v4 graph has no v6 table entries");
+        assert!(
+            paired.v6_ips.contains(&(v6_octets("::"), 0)),
+            "the selected base installs the ::/0 partner on the exit peer: {:?}",
+            paired.v6_ips
+        );
+        assert!(
+            paired.v6_ips.contains(&(v6_octets("fd00::"), 8)),
+            "a v6 subnet is independent of the exit: {:?}",
+            paired.v6_ips
+        );
+        assert!(paired.selected.contains(&"net-d".to_string()), "the base exit is active");
+        assert!(
+            !paired.deselected.contains(&"net-d-v6".to_string()),
+            "a fresh auto-selection needs no explicit partner write"
+        );
+
+        // ---- deselecting the base turns the WHOLE pair off: ::/0 leaves the
+        // v6 table, the v6 subnet stays, and the public documents still match
+        // the pure-v4 graph's documents byte for byte.
+        let v4_off = run(&v4_map, true);
+        let paired_off = run(&paired_map, true);
+        assert_eq!(
+            v4_off.routes_json, paired_off.routes_json,
+            "live reselection catalog stays the IPv4 projection"
+        );
+        assert_eq!(v4_off.config_json, paired_off.config_json);
+        assert!(
+            !paired_off.v6_ips.contains(&(v6_octets("::"), 0)),
+            "deselecting the base drops the ::/0 partner: {:?}",
+            paired_off.v6_ips
+        );
+        assert!(
+            paired_off.v6_ips.contains(&(v6_octets("fd00::"), 8)),
+            "v6 subnets are not governed by the exit selection"
+        );
+        assert!(
+            paired_off.deselected.contains(&"net-d".to_string())
+                && paired_off.deselected.contains(&"net-d-v6".to_string()),
+            "both members are explicitly deselected: {:?}",
+            paired_off.deselected
+        );
+    }
+
+    /// S2 ordering contract: the effective list keeps the v4 row first and its
+    /// `-v6` partner immediately after it (the other rows keep map order).
+    #[test]
+    fn paired_rows_keep_the_v4_row_first_and_the_partner_right_after_it() {
+        use crate::network_map::ManagedRoute;
+
+        let key_a = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let mut map = shell_test_map();
+        map.serial = 79;
+        map.peers[0].wg_pub_key = key_a.clone();
+        for r in &mut map.routes {
+            r.peer = key_a.clone();
+        }
+        let template = map.routes[0].clone();
+        let template_v6 = ManagedRoute {
+            id: "v6-lan".into(),
+            network: config::Route::new_v6(
+                "fd00::".parse::<std::net::Ipv6Addr>().expect("v6 literal").octets(),
+                8,
+            )
+            .expect("valid v6 prefix"),
+            net_id: "v6-lan".into(),
+            network_type: 2,
+            ..template.clone()
+        };
+        map.routes.push(ManagedRoute {
+            id: "exit-v6".into(),
+            network: config::Route::new_v6([0u8; 16], 0).expect("::/0"),
+            net_id: "net-d-v6".into(),
+            network_type: 2,
+            ..template.clone()
+        });
+        map.routes.push(template_v6);
+        // An orphan `::/0` (no `ghost` base) must never reach the WG seam...
+        map.routes.push(ManagedRoute {
+            id: "ghost-v6-default".into(),
+            network: config::Route::new_v6([0u8; 16], 0).expect("::/0"),
+            net_id: "ghost-v6".into(),
+            network_type: 2,
+            ..template.clone()
+        });
+        // ...while a normal IPv6 route whose NetID merely ends in `-v6` is a
+        // legitimate original NetID and stays.
+        map.routes.push(ManagedRoute {
+            id: "office-v6-route".into(),
+            network: config::Route::new_v6(
+                "fd00:1::".parse::<std::net::Ipv6Addr>().expect("v6 literal").octets(),
+                64,
+            )
+            .expect("valid v6 prefix"),
+            net_id: "office-v6".into(),
+            network_type: 2,
+            ..template.clone()
+        });
+
+        let shared = ConnectorShared::new(false, None);
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(&shared, registry.as_ref(), &host, map);
+        assert_eq!(
+            wg_route_net_ids(&registry),
+            vec!["net-d", "net-d-v6", "net-1", "v6-lan", "office-v6"],
+            "the pair is contiguous, the orphan is dropped and a plain -v6 NetID stays"
+        );
+        assert!(
+            registry.managed_routes().iter().all(|r| r.net_id != "ghost-v6"),
+            "the orphan ::/0 never reaches the WG seam"
+        );
+    }
+
+    /// S2 HA shape: management synthesizes one `-v6` row PER v4 exit candidate,
+    /// so the whole partner group must follow the v4 HA group (dropping a
+    /// partner would silently lose an HA candidate of the v6 default route).
+    #[test]
+    fn paired_ha_candidates_keep_every_v6_partner_after_the_v4_group() {
+        use crate::network_map::ManagedRoute;
+
+        let key_a = base64::engine::general_purpose::STANDARD.encode([0x44u8; 32]);
+        let key_b = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+        let template = {
+            let mut map = shell_test_map();
+            map.routes.clear();
+            map
+        };
+        let exit_row = |peer: &str, metric: i64| ManagedRoute {
+            id: format!("exit-{metric}"),
+            network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
+            domains: vec![],
+            net_id: "net-e".into(),
+            network_type: 1,
+            peer: peer.into(),
+            metric,
+            masquerade: true,
+            keep_route: true,
+            skip_auto_apply: false,
+        };
+        let partner_row = |peer: &str, metric: i64| ManagedRoute {
+            id: format!("exit-{metric}-v6-default"),
+            network: config::Route::new_v6([0u8; 16], 0).expect("::/0"),
+            domains: vec![],
+            net_id: "net-e-v6".into(),
+            network_type: 2,
+            peer: peer.into(),
+            metric,
+            masquerade: true,
+            keep_route: true,
+            skip_auto_apply: false,
+        };
+        let mut map = template;
+        map.serial = 80;
+        map.routes = vec![
+            exit_row(&key_a, 200),
+            ManagedRoute {
+                id: "net-x".into(),
+                network: config::Route::new_v4([10, 0, 0, 0], 8).expect("valid v4 test route"),
+                domains: vec![],
+                net_id: "net-x".into(),
+                network_type: 1,
+                peer: key_a.clone(),
+                metric: 10,
+                masquerade: false,
+                keep_route: true,
+                skip_auto_apply: false,
+            },
+            exit_row(&key_b, 100),
+            partner_row(&key_a, 200),
+            partner_row(&key_b, 100),
+        ];
+
+        let shared = ConnectorShared::new(false, None);
+        let registry = Arc::new(WgPeerRegistry::default());
+        let host = RecordingHost::default();
+        apply_selected_map(&shared, registry.as_ref(), &host, map);
+        assert_eq!(
+            wg_route_net_ids(&registry),
+            vec!["net-e", "net-x", "net-e", "net-e-v6", "net-e-v6"],
+            "the v4 HA group comes first, then the whole v6 partner group"
+        );
     }
 
     // decision B: startup route selection ------------------------------------
@@ -13248,7 +16143,7 @@ mod tests {
         map.routes = vec![
             ManagedRoute {
                 id: "ha-200".into(),
-                network: config::Route { addr: [192, 168, 50, 0], prefix_len: 24 },
+                network: config::Route::new_v4([192, 168, 50, 0], 24).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: "HostInternal".into(),
                 network_type: 1,
@@ -13260,7 +16155,7 @@ mod tests {
             },
             ManagedRoute {
                 id: "ha-100".into(),
-                network: config::Route { addr: [192, 168, 50, 0], prefix_len: 24 },
+                network: config::Route::new_v4([192, 168, 50, 0], 24).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: "HostInternal".into(),
                 network_type: 1,
@@ -13272,7 +16167,7 @@ mod tests {
             },
             ManagedRoute {
                 id: "corp".into(),
-                network: config::Route { addr: [172, 16, 0, 0], prefix_len: 12 },
+                network: config::Route::new_v4([172, 16, 0, 0], 12).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: "corp".into(),
                 network_type: 1,
@@ -13300,7 +16195,7 @@ mod tests {
             .enumerate()
             .map(|(index, (net_id, skip_auto_apply))| ManagedRoute {
                 id: format!("exit-{index}"),
-                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: (*net_id).to_string(),
                 network_type: 1,
@@ -13317,6 +16212,32 @@ mod tests {
     /// NetIDs behind the last `apply_managed_routes` payload (map order).
     fn wg_route_net_ids(wg: &WgPeerRegistry) -> Vec<String> {
         wg.managed_routes().iter().map(|r| r.net_id.clone()).collect()
+    }
+
+    /// Real fd pair + adopted WG device: tests that assert the actual v6
+    /// allowed-ips table (not the recording registry seam) use this. The
+    /// caller closes the three returned raw fds after the run.
+    fn adopt_wg_device() -> (crate::wg_device::WgDeviceApplier, [i32; 3]) {
+        extern "C" {
+            fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut [i32; 2]) -> i32;
+        }
+        let wg = unsafe { crate::sys::socket(crate::sys::AF_INET, crate::sys::SOCK_DGRAM, 0) };
+        assert!(wg >= 0, "socket errno={}", crate::sys::errno());
+        let sa = crate::sys::sockaddr_in::new([127, 0, 0, 1], 0);
+        assert_eq!(
+            unsafe {
+                crate::sys::bind(wg, &sa, core::mem::size_of::<crate::sys::sockaddr_in>() as u32)
+            },
+            0
+        );
+        let mut sv = [-1i32; 2];
+        assert_eq!(unsafe { socketpair(1, 2, 0, &mut sv) }, 0);
+        let tun = crate::tun::TunFd::dup_from_raw(sv[0]).expect("tun dup");
+        let cfg = crate::wg_device::WgDeviceConfig::new(
+            base64::engine::general_purpose::STANDARD.encode([0xA5u8; 32]),
+        );
+        let device = crate::wg_device::WgDevice::adopt(cfg, wg, tun).expect("device adopt");
+        (crate::wg_device::WgDeviceApplier::new(device), [wg, sv[0], sv[1]])
     }
 
     fn selector_from(json: &str) -> RouteSelector {
@@ -13444,7 +16365,7 @@ mod tests {
         let mut next = route_selection_test_map(8);
         next.routes.push(ManagedRoute {
             id: "new".into(),
-            network: config::Route { addr: [10, 20, 0, 0], prefix_len: 16 },
+            network: config::Route::new_v4([10, 20, 0, 0], 16).expect("valid v4 test route"),
             domains: vec![],
             net_id: "new-net".into(),
             network_type: 1,
@@ -13488,14 +16409,14 @@ mod tests {
         assert_eq!(
             peers[0].allowed_ips,
             vec![
-                config::Route { addr: [10, 30, 30, 1], prefix_len: 32 },
-                config::Route { addr: [192, 168, 7, 0], prefix_len: 24 },
+                config::Route::new_v4([10, 30, 30, 1], 32).expect("valid v4 test route"),
+                config::Route::new_v4([192, 168, 7, 0], 24).expect("valid v4 test route"),
             ]
         );
         assert_eq!(peers[1].allowed_ips, vec![]);
         assert_eq!(
             peers[2].allowed_ips,
-            vec![config::Route { addr: [10, 9, 9, 9], prefix_len: 32 }]
+            vec![config::Route::new_v4([10, 9, 9, 9], 32).expect("valid v4 test route")]
         );
         assert!(
             shell.contains("\"vpn_addresses\":[\"10.30.30.1/32\",\"192.168.7.0/24\"]"),
@@ -13650,7 +16571,7 @@ mod tests {
         for (id, skip_auto_apply) in [("exit-mixed-ha", true), ("exit-mixed-ha-2", false)] {
             map.routes.push(ManagedRoute {
                 id: id.into(),
-                network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: "exit-mixed".into(),
                 network_type: 1,
@@ -14145,7 +17066,7 @@ mod tests {
             1,
             ManagedRoute {
                 id: "ha-050".into(),
-                network: config::Route { addr: [192, 168, 50, 0], prefix_len: 24 },
+                network: config::Route::new_v4([192, 168, 50, 0], 24).expect("valid v4 test route"),
                 domains: vec![],
                 net_id: "HostInternal".into(),
                 network_type: 1,
@@ -14158,7 +17079,7 @@ mod tests {
         );
         next.routes.push(ManagedRoute {
             id: "new".into(),
-            network: config::Route { addr: [10, 20, 0, 0], prefix_len: 16 },
+            network: config::Route::new_v4([10, 20, 0, 0], 16).expect("valid v4 test route"),
             domains: vec![],
             net_id: "new-net".into(),
             network_type: 1,
@@ -14377,6 +17298,498 @@ mod tests {
         assert!(rec.exhausted, "the automatic budget still latches at RECREATE_MAX");
     }
 
+    /// S3-c (design §3.5 item 4): the MANDATED v4-only fallback ACK kind.
+    /// Accounting is `user`'s — the fallback is NOT routine churn, so neither
+    /// [`RECREATE_MAX`] nor the cooldown may ever refuse it — but the recorded
+    /// APPLIED configuration is the v4-only one the platform now holds.
+    #[test]
+    fn v6_fallback_ack_spends_no_automatic_budget_and_records_a_v4_only_applied_config() {
+        let _quiet = ring_quiet();
+
+        // The token parses; no other spelling sneaks in (no silent fallback
+        // onto the budget-spending kind).
+        assert_eq!(RouteAckKind::parse("v6-fallback"), Some(RouteAckKind::V6Fallback));
+        assert_eq!(RouteAckKind::parse("initial"), Some(RouteAckKind::Initial));
+        assert_eq!(RouteAckKind::parse("auto"), Some(RouteAckKind::Auto));
+        assert_eq!(RouteAckKind::parse("user"), Some(RouteAckKind::User));
+        for unknown in ["v6fallback", "v6-Fallback", "v6-fallback ", "", "auto,"] {
+            assert_eq!(RouteAckKind::parse(unknown), None, "{unknown:?} must stay unknown");
+        }
+
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        let gen = shared.v6_generation().expect("the dual-stack fixture begins a generation");
+        let dual = shell_route_networks(&shared);
+        let v4_routes: Vec<String> = dual.iter().filter(|r| !r.contains(':')).cloned().collect();
+        assert!(!v4_routes.is_empty() && v4_routes.len() < dual.len(), "{dual:?}");
+
+        // ONE completed auto recreate already spent a unit and armed the
+        // cooldown: the fallback must leave BOTH alone.
+        shared.ack_applied_route_set(dual.clone(), true, 2_000);
+        assert_eq!(shared.lock().recreate.count, 1);
+
+        // The platform refuses v6 (H4 no-retry latches), the shell rebuilds
+        // v4-only and reports that v4 route set with the fallback kind.
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), gen, false));
+        assert!(shared.v6_no_retry_this_connection());
+        shared.ack_applied_platform_set(v4_routes.clone(), None, RouteAckKind::V6Fallback, 2_100);
+
+        {
+            let g = shared.lock();
+            // Budget / cooldown / exhaustion untouched: a mandatory fallback is
+            // never budget-refused.
+            assert_eq!(g.recreate.count, 1, "the fallback is not automatic churn");
+            assert_eq!(g.last_recreate_ms, Some(2_000), "no new cooldown was armed");
+            assert!(!g.recreate.exhausted);
+            assert!(!g.recreate.required, "the ACK cleared the pending request");
+            // The applied record is the v4-ONLY configuration the platform holds.
+            let applied = g.applied_cfg.as_ref().expect("the applied config is recorded");
+            assert_eq!(applied.address_v6, None, "no v6 link address is claimed: {applied:?}");
+            assert_eq!(applied.address_v6_prefix_len, None);
+            assert_eq!(applied.own_v6_cidr, None, "no v6 network is claimed");
+            assert!(applied.address_v4.is_some());
+            assert_eq!(applied.families, vec![1], "no v6 family survives: {applied:?}");
+            assert_eq!(applied.routes.len(), v4_routes.len());
+            assert!(applied
+                .routes
+                .iter()
+                .all(|(network, family)| *family == 1 && !network.contains(':')));
+            assert_eq!(g.applied_route_set.as_ref(), Some(&v4_routes));
+        }
+
+        // The next map push resolves the v4-only DESIRED config (H4) and the
+        // recorded applied config matches it: the fallback neither demands
+        // another rebuild nor spends the automatic budget.
+        let mut pushed = dual_stack_shell_map();
+        pushed.serial += 1;
+        apply_map(&shared, wg.as_ref(), pushed);
+        shared.refresh_net_gate_at(wg.as_ref(), 3_000);
+        let (rec, applied, desired) = {
+            let g = shared.lock();
+            (g.recreate.clone(), g.applied_cfg.clone(), g.desired_cfg.clone())
+        };
+        assert!(!rec.required, "the fallback must not re-raise a rebuild: {rec:?}");
+        assert_eq!(rec.reason, "none");
+        assert_eq!(rec.count, 1, "still exactly the one completed auto recreate");
+        assert_eq!(applied, desired, "the v4-only applied config converges with H4's desired one");
+    }
+
+    /// The `v6-fallback` token is ACCEPTED by the kind-aware ACK entry (it
+    /// reaches the connector lookup), while every unknown token keeps the
+    /// pre-existing verbatim refusal (`kind-invalid`) — including the documented
+    /// check order (kind before document).
+    #[test]
+    fn v6_fallback_kind_is_accepted_by_the_ack_entry_and_unknown_kinds_stay_loud() {
+        // The unit-test process owns no connector, so an ACCEPTED kind answers
+        // `no-connector` — a refused one never gets that far.
+        assert_eq!(
+            connector_route_set_applied_kind_json("{\"routes\":[\"0.0.0.0/0\"]}", "v6-fallback"),
+            "{\"ok\":false,\"error\":\"no-connector\"}",
+            "the fallback kind must be accepted by the parser"
+        );
+        for unknown in ["v6fallback", "v6-Fallback", "v6-fallback ", "", "auto,"] {
+            assert_eq!(
+                connector_route_set_applied_kind_json("{\"routes\":[\"0.0.0.0/0\"]}", unknown),
+                "{\"ok\":false,\"error\":\"kind-invalid\"}",
+                "{unknown:?} must keep the documented refusal"
+            );
+        }
+        // kind before document: an unknown kind never reaches the route parser.
+        assert_eq!(
+            connector_route_set_applied_kind_json("{", "nope"),
+            "{\"ok\":false,\"error\":\"kind-invalid\"}"
+        );
+        // The frozen entry signatures are unchanged.
+        let _legacy: fn(&str, bool) -> String = connector_route_set_applied_json;
+        let _kind: fn(&str, &str) -> String = connector_route_set_applied_kind_json;
+    }
+
+    /// S3-c1b (design §3.5 item 4): a rejected platform receipt withdraws v6
+    /// from the DESIRED side of this connection IMMEDIATELY — without waiting
+    /// for the next map — so the shell's mandated v4-only fallback rebuild has a
+    /// desired configuration it can match.
+    #[test]
+    fn v6_platform_rejection_immediately_withdraws_the_desired_v6_half() {
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        let gen = shared.v6_generation().expect("generation");
+        let before = shell_route_networks(&shared);
+        let serial = shared.lock().net_config.as_ref().expect("snapshot").serial;
+        assert!(before.iter().any(|r| r.contains(':')), "{before:?}");
+        let applied_before = shared.lock().applied_cfg.clone().expect("the initial ACK recorded it");
+        assert!(applied_before.address_v6.is_some());
+
+        // The platform refuses v6: the receipt retires the generation AND
+        // re-derives the desired side v4-only (same snapshot path, no new map).
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), gen, false));
+
+        {
+            let g = shared.lock();
+            assert!(g.v6_suppressed, "the connection-level latch is armed");
+            assert!(g.desired_v6.is_none());
+            let desired = g.desired_cfg.as_ref().expect("desired config");
+            assert_eq!(desired.address_v6, None, "{desired:?}");
+            assert_eq!(desired.address_v6_prefix_len, None);
+            assert_eq!(desired.own_v6_cidr, None);
+            assert_eq!(desired.families, vec![1]);
+            assert!(desired.routes.iter().all(|(network, _)| !network.contains(':')));
+            // The un-gated record follows it: no v6 row, no `family` key.
+            assert!(g
+                .net_routes_all
+                .iter()
+                .all(|r| !r.network.contains(':') && r.family.is_none()));
+            // The APPLIED half stays untouched until the shell ACKs the rebuild.
+            assert!(g.applied_cfg.as_ref().expect("applied").address_v6.is_some());
+            // Exactly ONE rebuild request, and it spends no automatic budget.
+            assert!(g.recreate.required, "{:?}", g.recreate);
+            assert_eq!(g.recreate.reason, "route-set-changed");
+            assert_eq!(g.recreate.count, 0);
+            assert!(!g.recreate.exhausted);
+            assert_eq!(g.last_recreate_ms, None);
+            assert_eq!(
+                g.net_config.as_ref().expect("snapshot").serial,
+                serial,
+                "the serial is kept (the map did not change)"
+            );
+        }
+
+        // The document a watcher reads is the v4-only one: no v6 tail key, no
+        // per-route `family`, no v6 route, no peer v6 address.
+        let doc = shared.network_config_json();
+        for absent in [
+            "\"address_v6\"",
+            "\"address_v6_prefix_len\"",
+            "\"own_v6_cidr\"",
+            "\"v6_gen\"",
+            "\"family\"",
+            "fd00::/8",
+            "::/0",
+            "fd2a:85e7:f05b:9218::7",
+        ] {
+            assert!(!doc.contains(absent), "{absent} must be gone: {doc}");
+        }
+        assert!(doc.contains("\"available\":true"), "{doc}");
+        let after = shell_route_networks(&shared);
+        let v6_rows = before.iter().filter(|r| r.contains(':')).count();
+        assert_eq!(after.len(), before.len() - v6_rows, "{before:?} -> {after:?}");
+        // The public catalog is the IPv4 projection too.
+        let catalog = shared.routes_json();
+        assert!(
+            !catalog.contains("fd00::/8") && !catalog.contains("::/0"),
+            "{catalog}"
+        );
+    }
+
+    /// S3-c1b: the `v6-fallback` ACK converges with the withdrawn desired
+    /// configuration, and no later map of the connection brings v6 back.
+    #[test]
+    fn v6_fallback_ack_converges_and_the_connection_stays_v4_only() {
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        let gen = shared.v6_generation().expect("generation");
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), gen, false));
+        assert!(shared.lock().recreate.required, "the fallback rebuild is requested");
+
+        // The shell rebuilds v4-only and reports exactly that route set.
+        let v4_routes = shell_route_networks(&shared);
+        assert!(v4_routes.iter().all(|r| !r.contains(':')), "{v4_routes:?}");
+        shared.ack_applied_platform_set(v4_routes, None, RouteAckKind::V6Fallback, 2_000);
+        {
+            let g = shared.lock();
+            assert_eq!(
+                g.applied_cfg, g.desired_cfg,
+                "the v4-only applied config matches the withdrawn desired one"
+            );
+            assert!(!g.recreate.required);
+            assert_eq!(g.recreate.count, 0, "the fallback ACK spends no automatic budget");
+            assert!(!g.recreate.exhausted);
+            assert_eq!(g.last_recreate_ms, None);
+            assert!(g.applied_cfg.as_ref().expect("applied").address_v6.is_none());
+        }
+        shared.refresh_net_gate_at(wg.as_ref(), 2_001);
+        let rec = shared.lock().recreate.clone();
+        assert!(!rec.required, "{rec:?}");
+        assert_eq!(rec.reason, "none");
+
+        // A LATER map that carries a (new) `own_v6` resolves v4-only anyway:
+        // the connection never retries dual-stack on its own and nothing is
+        // asked of the shell.
+        let mut later = dual_stack_shell_map();
+        later.serial += 1;
+        later.own_v6 = Some(("fd2a:85e7:f05b:9218::9".parse().expect("v6"), 64));
+        apply_map(&shared, wg.as_ref(), later);
+        shared.refresh_net_gate_at(wg.as_ref(), 3_000);
+        let (desired, applied, rec) = {
+            let g = shared.lock();
+            (g.desired_cfg.clone(), g.applied_cfg.clone(), g.recreate.clone())
+        };
+        assert!(!rec.required, "a later v6-bearing map must not re-raise it: {rec:?}");
+        assert_eq!(rec.reason, "none");
+        assert_eq!(rec.count, 0);
+        assert!(!rec.exhausted);
+        assert_eq!(applied, desired, "the snapshot stays the v4-only configuration");
+        assert!(shared.lock().desired_v6.is_none());
+        assert_eq!(shared.v6_generation(), None, "no generation is begun for a suppressed map");
+        let doc = shared.network_config_json();
+        assert!(
+            !doc.contains("\"address_v6\"") && !doc.contains("\"family\"") && !doc.contains("fd00::/8"),
+            "{doc}"
+        );
+    }
+
+    /// S4 (design §3.6 / §3.6.1 step ①): the runtime switch turning IPv6 OFF
+    /// withdraws the capability FIRST (the NEXT Login / Sync first frame /
+    /// SyncMeta declares no `PeerCapabilityIPv6Overlay`), retires the live
+    /// generation as `user-disabled`, and re-derives the v4-only desired
+    /// configuration through the SAME one snapshot path (exactly ONE rebuild
+    /// request, no automatic budget). Turning it ON again does NOT auto-begin
+    /// dual-stack on the live connection — a new connection is required.
+    #[test]
+    fn s4_runtime_switch_withdraws_declaration_and_retires_the_live_generation() {
+        use crate::grpc::{build_peer_system_meta, PeerMeta};
+
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        // The worker's own meta carries the SAME shared switch (the production
+        // spawn installs `shared.v6_capability` into it).
+        let meta = PeerMeta {
+            disable_ipv6: shared.v6_capability.clone(),
+            ..Default::default()
+        };
+        let want = vec![crate::grpc::proto::PeerCapability::IPv6Overlay as i32];
+        assert_eq!(build_peer_system_meta(&meta).capabilities, want);
+        assert!(shared.v6_generation().is_some());
+        let before = shell_route_networks(&shared);
+        assert!(before.iter().any(|r| r.contains(':')), "{before:?}");
+
+        // false -> true: withdraw FIRST, retire, re-derive v4-only.
+        assert!(!shared.user_set_disable_ipv6(wg.as_ref(), true));
+        assert!(
+            build_peer_system_meta(&meta).capabilities.is_empty(),
+            "the NEXT Login / Sync first frame / SyncMeta carries no capability"
+        );
+        assert_eq!(wg.retires(), vec!["user-disabled".to_string()]);
+        {
+            let g = shared.lock();
+            assert!(g.v6_suppressed, "the connection-level latch is armed");
+            assert!(g.desired_v6.is_none());
+            let desired = g.desired_cfg.as_ref().expect("desired config");
+            assert_eq!(desired.address_v6, None, "{desired:?}");
+            assert_eq!(desired.address_v6_prefix_len, None);
+            assert_eq!(desired.own_v6_cidr, None);
+            assert_eq!(desired.families, vec![1]);
+            assert!(desired.routes.iter().all(|(network, _)| !network.contains(':')));
+            assert!(g
+                .net_routes_all
+                .iter()
+                .all(|r| !r.network.contains(':') && r.family.is_none()));
+            assert!(g.recreate.required, "the mandated v4-only rebuild is visible");
+            assert_eq!(g.recreate.reason, "route-set-changed");
+            assert_eq!(g.recreate.count, 0, "the withdrawal spends no automatic budget");
+            assert!(!g.recreate.exhausted);
+            assert_eq!(g.last_recreate_ms, None, "no cooldown is armed");
+        }
+        assert_eq!(shared.v6_generation(), None);
+
+        // A repeat while already OFF is idempotent: ONE retire, ONE request.
+        assert!(!shared.user_set_disable_ipv6(wg.as_ref(), true));
+        assert_eq!(wg.retires(), vec!["user-disabled".to_string()]);
+        assert!(shared.lock().recreate.required);
+        assert_eq!(shared.lock().recreate.count, 0);
+
+        // The shell rebuilds v4-only and ACKs with the mandated fallback kind.
+        let v4_routes: Vec<String> = before.iter().filter(|r| !r.contains(':')).cloned().collect();
+        shared.ack_applied_platform_set(v4_routes, None, RouteAckKind::V6Fallback, 2_000);
+        assert!(!shared.lock().recreate.required, "the ONE request converges");
+        let doc = shared.network_config_json();
+        for absent in [
+            "\"address_v6\"",
+            "\"address_v6_prefix_len\"",
+            "\"own_v6_cidr\"",
+            "\"family\"",
+            "fd00::/8",
+            "::/0",
+        ] {
+            assert!(!doc.contains(absent), "{absent} must be gone: {doc}");
+        }
+
+        // true -> false: only a NEW connection may turn dual-stack back on.
+        assert!(shared.user_set_disable_ipv6(wg.as_ref(), false), "reconnect required");
+        assert!(
+            build_peer_system_meta(&meta).capabilities.is_empty(),
+            "the LIVE connection never advertises again on its own"
+        );
+        let begins = wg.begins().len();
+        let mut later = dual_stack_shell_map();
+        later.serial += 1;
+        apply_map(&shared, wg.as_ref(), later);
+        shared.refresh_net_gate_at(wg.as_ref(), 3_000);
+        assert_eq!(
+            wg.begins().len(),
+            begins,
+            "no automatic dual-stack begin on the live connection"
+        );
+        assert!(shared.lock().desired_v6.is_none());
+        assert!(!shared.lock().recreate.required, "the later map is verification only");
+    }
+
+    /// S4/DNS (design §3.6): `address_v6` is an INDEPENDENT field and the local
+    /// resolver is still derived from `peer.address` (the v4 string). A map
+    /// carrying `own_v6` must produce the SAME `local_dns` / ready state as the
+    /// pure-v4 map (the v6 string never reaches `runtime_ip_from_cidr`).
+    #[test]
+    fn own_v6_does_not_change_the_local_dns_derivation() {
+        let shared = ConnectorShared::new(false, None);
+        let _ = shared
+            .dns_supply
+            .set(Arc::new(crate::socket_supply::SocketSupply::new()));
+        let mut map = native_dns_map();
+        native_dns_apply(&shared, map.clone());
+        let v4 = shared
+            .lock()
+            .net_config
+            .as_ref()
+            .expect("snapshot")
+            .local_dns
+            .clone();
+        assert!(v4.local_resolver_ready);
+        assert_eq!(v4.local_resolver_ip, "100.100.255.254");
+
+        // The SAME map plus `own_v6`: the DNS half must not move.
+        map.serial += 1;
+        map.own_v6 = Some((
+            "fd2a:85e7:f05b:9218::2".parse().expect("v6 literal"),
+            64,
+        ));
+        native_dns_apply(&shared, map);
+        let with_v6 = shared
+            .lock()
+            .net_config
+            .as_ref()
+            .expect("snapshot")
+            .local_dns
+            .clone();
+        assert_eq!(
+            with_v6, v4,
+            "own_v6 must not change local_resolver_ready / the DNS config"
+        );
+        assert_eq!(with_v6.local_resolver_ip, "100.100.255.254");
+        shared.stop_dns();
+    }
+
+    /// S3-c1b: between the rejection and the shell's fallback ACK, later maps
+    /// keep the ONE request visible — no flapping, no automatic budget, no
+    /// cooldown (the fallback is not routine churn).
+    #[test]
+    fn a_pending_v6_fallback_never_flaps_or_spends_the_automatic_budget() {
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        let gen = shared.v6_generation().expect("generation");
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), gen, false));
+        let base = shared.lock().net_config.as_ref().expect("snapshot").serial;
+        for round in 1..=3u64 {
+            let mut map = dual_stack_shell_map();
+            map.serial = base + round;
+            apply_map(&shared, wg.as_ref(), map);
+            shared.refresh_net_gate_at(wg.as_ref(), 1_000 + round);
+            let (rec, config, armed) = {
+                let g = shared.lock();
+                (g.recreate.clone(), g.net_config.clone().expect("snapshot"), g.last_recreate_ms)
+            };
+            assert!(rec.required, "round {round}: the one request stays visible: {rec:?}");
+            assert_eq!(rec.reason, "route-set-changed", "round {round}");
+            assert!(!rec.cooling_down, "round {round}");
+            assert_eq!(rec.count, 0, "round {round}: nothing was ACKed, nothing is spent");
+            assert!(!rec.exhausted, "round {round}");
+            assert_eq!(armed, None, "round {round}: no cooldown is armed");
+            assert_eq!(config.serial, base + round, "round {round}");
+            assert!(config.address_v6.is_none(), "round {round}: the snapshot stays v4-only");
+        }
+    }
+
+    /// S3-c1b (design §3.5 item 4): a pending v4-only fallback is EXEMPT from
+    /// the automatic budget and its cooldown — a spent budget (`exhausted`) or
+    /// an armed cooldown may never refuse/park the rebuild the platform's
+    /// refusal made mandatory. Only the shell's `v6-fallback` ACK clears it, and
+    /// that ACK spends nothing.
+    #[test]
+    fn a_pending_v6_fallback_is_exempt_from_the_automatic_budget_and_cooldown() {
+        let (shared, wg) = fingerprint_fixture(dual_stack_shell_map());
+        let gen = shared.v6_generation().expect("generation");
+        // Spend the WHOLE automatic budget first, one cooldown window apart, so
+        // the last ACK leaves `exhausted` latched AND the cooldown armed.
+        for cycle in 0..RECREATE_MAX {
+            let now = 1_000 + cycle * (RECREATE_COOLDOWN_MS + 1);
+            let applied = shell_route_networks(&shared);
+            shared.ack_applied_route_set(applied, true, now);
+        }
+        let spent = shared.lock().recreate.clone();
+        assert_eq!(spent.count, RECREATE_MAX, "{spent:?}");
+        assert!(spent.exhausted, "{spent:?}");
+        assert!(!spent.required, "{spent:?}");
+
+        // The platform refuses v6: the mandated fallback becomes the pending
+        // request even though the routine budget is spent and cooling down.
+        assert!(!shared.platform_v6_receipt(wg.as_ref(), gen, false));
+        shared.refresh_net_gate_at(wg.as_ref(), RECREATE_MAX * (RECREATE_COOLDOWN_MS + 1) + 1_000);
+        let rec = shared.lock().recreate.clone();
+        assert!(rec.required, "the fallback must not be refused by the budget: {rec:?}");
+        assert_eq!(rec.reason, "route-set-changed");
+        assert!(!rec.cooling_down, "the routine cooldown must not park it: {rec:?}");
+        assert_eq!(rec.count, RECREATE_MAX, "no automatic unit is spent by the fallback");
+        assert!(rec.exhausted, "the spent budget stays spent");
+
+        // The shell's v4-only rebuild ACK clears it — and still spends nothing.
+        let v4_routes = shell_route_networks(&shared);
+        shared.ack_applied_platform_set(v4_routes, None, RouteAckKind::V6Fallback, 200_000);
+        shared.refresh_net_gate_at(wg.as_ref(), 200_001);
+        let (rec, applied, desired) = {
+            let g = shared.lock();
+            (g.recreate.clone(), g.applied_cfg.clone(), g.desired_cfg.clone())
+        };
+        assert!(!rec.required, "{rec:?}");
+        assert_eq!(rec.reason, "none");
+        assert_eq!(rec.count, RECREATE_MAX, "the fallback ACK does not spend or refund budget");
+        assert_eq!(applied, desired);
+    }
+
+    /// S3-c1b: the suppression is a CONNECTION-level latch — a new connection
+    /// (a fresh connector state, what `connector_start` builds) derives v6
+    /// again from the very same dual-stack map.
+    #[test]
+    fn v6_suppression_is_per_connection_and_a_new_one_derives_v6_again() {
+        let refused = v6_enabled_shared();
+        let wg = V6Recorder::new(true);
+        apply_map(&refused, wg.as_ref(), dual_stack_shell_map());
+        let gen = refused.v6_generation().expect("generation");
+        assert!(!refused.platform_v6_receipt(wg.as_ref(), gen, false));
+        assert!(refused.lock().v6_suppressed);
+        let mut next = dual_stack_shell_map();
+        next.serial += 1;
+        apply_map(&refused, wg.as_ref(), next);
+        assert!(refused.lock().desired_v6.is_none(), "the same connection never re-derives v6");
+        assert_eq!(refused.v6_generation(), None);
+        assert!(refused
+            .lock()
+            .net_config
+            .as_ref()
+            .expect("snapshot")
+            .address_v6
+            .is_none());
+
+        // A NEW connection: same map, v6 is desired again (latch + tracker are
+        // per connection, exactly like `no_retry`).
+        let fresh = v6_enabled_shared();
+        let fresh_wg = V6Recorder::new(true);
+        assert!(!fresh.lock().v6_suppressed, "a new connection starts unsuppressed");
+        apply_map(&fresh, fresh_wg.as_ref(), dual_stack_shell_map());
+        assert!(fresh.lock().desired_v6.is_some(), "a new connection derives v6 again");
+        assert!(fresh
+            .lock()
+            .net_config
+            .as_ref()
+            .expect("snapshot")
+            .address_v6
+            .is_some());
+        assert_eq!(fresh.v6_generation(), Some(1));
+        assert_eq!(fresh_wg.begins(), vec![1], "the new connection begins its own generation");
+    }
+
     /// An EXPLICITLY empty applied set is legal (T0 e15ac) and it is what makes a
     /// later, default-ENABLED network raise the recreate signal — without it the
     /// comparison stays silent because `applied` is unknown.
@@ -14471,7 +17884,7 @@ mod tests {
         let mut map = route_selection_test_map(7);
         map.routes.push(ManagedRoute {
             id: "exit".into(),
-            network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+            network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-d".into(),
             network_type: 1,
@@ -15724,13 +19137,14 @@ mod tests {
                 mtu: Some(1380),
                 routing_peer_dns_resolution_enabled: true,
                 lazy_connection_enabled: false,
+                address_v6: None,
             }),
             peers: vec![
                 PeerInfo {
                     wg_pub_key: "UEVFUjA=".into(),
                     allowed_ips: vec![
-                        config::Route { addr: [10, 30, 30, 1], prefix_len: 32 },
-                        config::Route { addr: [192, 168, 7, 0], prefix_len: 24 },
+                        config::Route::new_v4([10, 30, 30, 1], 32).expect("valid v4 test route"),
+                        config::Route::new_v4([192, 168, 7, 0], 24).expect("valid v4 test route"),
                     ],
                     fqdn: Some("peer-a.netbird.cloud".into()),
                 },
@@ -15743,13 +19157,13 @@ mod tests {
             peers_is_empty: false,
             offline_peers: vec![PeerInfo {
                 wg_pub_key: "T0ZGTElORQ==".into(),
-                allowed_ips: vec![config::Route { addr: [10, 9, 9, 9], prefix_len: 32 }],
+                allowed_ips: vec![config::Route::new_v4([10, 9, 9, 9], 32).expect("valid v4 test route")],
                 fqdn: None,
             }],
             routes: vec![
                 ManagedRoute {
                     id: "r-default".into(),
-                    network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+                    network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
                     domains: vec![],
                     net_id: "net-d".into(),
                     network_type: 1,
@@ -15761,7 +19175,7 @@ mod tests {
                 },
                 ManagedRoute {
                     id: "r-1".into(),
-                    network: config::Route { addr: [172, 16, 0, 0], prefix_len: 12 },
+                    network: config::Route::new_v4([172, 16, 0, 0], 12).expect("valid v4 test route"),
                     domains: vec![],
                     net_id: "net-1".into(),
                     network_type: 1,
@@ -15795,6 +19209,7 @@ mod tests {
                     },
                 ],
             }),
+            own_v6: None,
         }
     }
 
@@ -15889,7 +19304,11 @@ mod tests {
         assert_eq!(
             snap.routes,
             vec![
-                ShellRouteEntry { network: "172.16.0.0/12".into(), is_default: false },
+                ShellRouteEntry {
+                    network: "172.16.0.0/12".into(),
+                    is_default: false,
+                    family: None,
+                },
             ]
         );
         // resolvers deduplicated across groups, management order kept
@@ -16014,6 +19433,7 @@ mod tests {
         assert!(snap.routes.contains(&ShellRouteEntry {
             network: "0.0.0.0/0".into(),
             is_default: true,
+            family: None,
         }));
         let json = snap.to_json();
         assert!(
@@ -16031,6 +19451,7 @@ mod tests {
         assert!(forced.routes.contains(&ShellRouteEntry {
             network: "0.0.0.0/0".into(),
             is_default: true,
+            family: None,
         }));
         assert_eq!(
             forced.default_route_reason,

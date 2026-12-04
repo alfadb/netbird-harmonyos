@@ -291,7 +291,8 @@ fn native_emit_is_routed_while_n2_ring_stays_unarmed() {
         1,
         &netbird_core::network_map::ManagedRoute {
             id: "route-a".into(),
-            network: netbird_core::config::Route { addr: [192, 168, 50, 0], prefix_len: 24 },
+            network: netbird_core::config::Route::new_v4([192, 168, 50, 0], 24)
+                .expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-lan".into(),
             network_type: 1,

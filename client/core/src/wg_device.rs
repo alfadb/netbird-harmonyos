@@ -214,13 +214,14 @@
 //!   拆除/`connector_stop()` 都不会触碰那个号码。
 
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 
+use crate::config::{self, Family};
 use crate::connector::{WgPeerApplier, WgPeerEntry};
 use crate::dns_runtime::{DnsHandle, DnsOutput};
 use crate::hilog::{emit, emit_evidence};
@@ -340,18 +341,198 @@ impl WgDeviceConfig {
 }
 
 /// One peer to register: public key (base64 std), IPv4 allowed_ips
-/// (address + prefix length; host bits are masked off on registration) and
+/// (address + prefix length; host bits are masked off on registration), the
+/// separate IPv6 allowed_ips table (S1; same masking rule, prefix ≤128) and
 /// an optional preshared key (base64 std).
 #[derive(Debug, Clone)]
 pub struct WgPeerSpec {
     pub pub_key_b64: String,
     pub allowed_ips: Vec<([u8; 4], u8)>,
     pub preshared_key_b64: Option<String>,
+    /// S1 IPv6 allowed-ips table (tail field). Kept separate from
+    /// `allowed_ips` so the pre-v6 IPv4 contract (and every byte of its
+    /// output) stays untouched.
+    pub allowed_ips_v6: Vec<([u8; 16], u8)>,
 }
 
 impl WgPeerSpec {
     pub fn new(pub_key_b64: impl Into<String>, allowed_ips: Vec<([u8; 4], u8)>) -> Self {
-        WgPeerSpec { pub_key_b64: pub_key_b64.into(), allowed_ips, preshared_key_b64: None }
+        WgPeerSpec {
+            pub_key_b64: pub_key_b64.into(),
+            allowed_ips,
+            preshared_key_b64: None,
+            allowed_ips_v6: Vec::new(),
+        }
+    }
+}
+
+/// S1 IPv6 forwarding lifecycle — the three-state generation machine of
+/// design §3.3 item 0 / §3.6.1 item 3 / §4 S1 (S1-b replaces the S1-a bare
+/// state with the real receipt discipline).
+///
+/// `NeverEnabled` → `Pending{gen, ever_active}` → `Active{gen}` → `Retired`
+/// → (a further `begin_v6_generation`) `Pending{…}` → …
+///
+/// The states are distinct on purpose:
+/// - [`V6Lifecycle::NeverEnabled`] is the pre-v6 default and keeps TODAY'S
+///   behaviour byte-for-byte — outbound v6 frames still count as
+///   `short_frame_drops`, inbound v6 plaintext is still written to the TUN;
+/// - [`V6Lifecycle::Pending`] is a generation whose platform submission is
+///   IN FLIGHT: it is not applied yet, so it never forwards (outbound keeps
+///   the `short_frame_drops` rule); inbound v6 is still written ONLY while no
+///   generation was ever active (`ever_active == false`, i.e. the same
+///   never-enabled behaviour). After a previously active generation retired,
+///   a pending successor REFUSES inbound v6 plaintext
+///   (`v6_stale_generation_drops`) — the old generation's traffic must never
+///   be handed to the TUN of a new, unconfirmed configuration;
+/// - [`V6Lifecycle::Active`] enables the v6 forwarding path for that
+///   generation;
+/// - [`V6Lifecycle::Retired`] is a generation that WAS begun and is now
+///   invalid: inbound v6 plaintext is refused (`v6_stale_generation_drops`)
+///   instead of being written, and outbound still falls back to the
+///   pre-v6 `short_frame_drops` rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum V6Lifecycle {
+    /// Never enabled on this device (the pre-v6 and S0/S1-off default).
+    #[default]
+    NeverEnabled,
+    /// A generation submitted to the platform, not confirmed yet.
+    /// `ever_active` = some generation on THIS device was Active before.
+    Pending { gen: u64, ever_active: bool },
+    /// A confirmed, currently applied IPv6 generation.
+    Active { gen: u64 },
+    /// A generation that was begun and has been invalidated (or a successor
+    /// generation was begun after one). Inbound v6 is refused.
+    Retired,
+}
+
+impl V6Lifecycle {
+    /// Stable log token for `from=` / `state=` fields.
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            V6Lifecycle::NeverEnabled => "never-enabled",
+            V6Lifecycle::Pending { .. } => "pending",
+            V6Lifecycle::Active { .. } => "active",
+            V6Lifecycle::Retired => "retired",
+        }
+    }
+
+    /// The generation this state is about, when it still identifies one.
+    pub(crate) fn gen(self) -> Option<u64> {
+        match self {
+            V6Lifecycle::Pending { gen, .. } | V6Lifecycle::Active { gen } => Some(gen),
+            V6Lifecycle::NeverEnabled | V6Lifecycle::Retired => None,
+        }
+    }
+
+    /// The next state for [`WgDevice::retire_v6_generation`]: `None` = the
+    /// state does not change (`NeverEnabled` has nothing to retire; a second
+    /// retire of an already-`Retired` generation must not invent a generation
+    /// number to log).
+    pub(crate) fn retire(self) -> Option<V6Lifecycle> {
+        match self {
+            V6Lifecycle::NeverEnabled | V6Lifecycle::Retired => None,
+            V6Lifecycle::Pending { .. } | V6Lifecycle::Active { .. } => Some(V6Lifecycle::Retired),
+        }
+    }
+
+    /// Inbound v6 plaintext refusal rule (design §3.3 item 0): a retired
+    /// generation, or a PENDING generation that follows a previously active
+    /// one. `NeverEnabled`, `Active`, and a pending generation that was never
+    /// followed by an active one keep today's write-through behaviour.
+    fn refuses_inbound_v6(self) -> bool {
+        match self {
+            V6Lifecycle::Retired => true,
+            V6Lifecycle::Pending { ever_active, .. } => ever_active,
+            V6Lifecycle::NeverEnabled | V6Lifecycle::Active { .. } => false,
+        }
+    }
+}
+
+/// `N6_WG_DEVICE|v6-gen|begin|gen=<n>|from=<prev>` — a new generation was
+/// submitted to the platform (the generation number is allocated by the
+/// connector at submission time and never reused).
+fn v6_gen_begin_line(gen: u64, from: &str) -> String {
+    format!("N6_WG_DEVICE|v6-gen|begin|gen={gen}|from={from}")
+}
+
+/// `N6_WG_DEVICE|v6-gen|applied|gen=<n>` — the MATCHING platform receipt
+/// confirmed this generation; v6 forwarding is now on.
+fn v6_gen_applied_line(gen: u64) -> String {
+    format!("N6_WG_DEVICE|v6-gen|applied|gen={gen}")
+}
+
+/// `N6_WG_DEVICE|v6-gen|receipt-stale|gen=<n>|state=<state>` — a receipt for
+/// a generation the device is not pending on (late / mismatched / already
+/// retired). Nothing changes.
+fn v6_gen_receipt_stale_line(gen: u64, state: &str) -> String {
+    format!("N6_WG_DEVICE|v6-gen|receipt-stale|gen={gen}|state={state}")
+}
+
+/// `N6_WG_DEVICE|v6-gen|retire|gen=<n>|reason=<token>` — the live generation
+/// was invalidated; its number is never reused.
+fn v6_gen_retire_line(gen: u64, reason: &str) -> String {
+    format!("N6_WG_DEVICE|v6-gen|retire|gen={gen}|reason={reason}")
+}
+
+// ---------------------------------------------------------------------------
+// S4-d: CORE-side v6 capture self-check (design §3.7.1, S4-d increment)
+// ---------------------------------------------------------------------------
+
+/// One probe target of the current v6 generation. `via` is the CAPTURE proof
+/// this generation observed for the target (`None` = not captured):
+/// - `"no-route"`: a frame whose destination IS the target reached
+///   [`WgDevice::send_v6_from_tun`] and found no route — the kernel routed the
+///   target's traffic into THIS TUN;
+/// - `"ndp"`: the kernel emitted a Neighbor Solicitation for the target, i.e.
+///   `ff02::1:ff<low 24 bits of the target>` arrived on the TUN — the target is
+///   on-link behind this interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V6SelfCheckTarget {
+    pub dst: Ipv6Addr,
+    pub via: Option<&'static str>,
+}
+
+/// The per-generation v6 self-check state exported to the connector
+/// (`connectorV6NoRoute()`), plus the two CORE-side signals:
+/// - `addr_seen`: the kernel's OWN address evidence parsed off TUN frames
+///   (`"dad-ns"` = a Duplicate Address Detection NS whose destination is OUR
+///   solicited-node multicast; `"mld"` = an MLDv2 report subscribing to that
+///   same solicited-node group);
+/// - `targets`: the native probe targets of this generation with their capture
+///   proof;
+/// - `probe_unavailable`: why the native probe could not be sent (socket /
+///   sendto failure), `None` when every probe send succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V6SelfCheckState {
+    pub dst: Option<Ipv6Addr>,
+    pub count: u64,
+    pub own_v6: Option<Ipv6Addr>,
+    pub addr_seen: Option<&'static str>,
+    pub targets: Vec<V6SelfCheckTarget>,
+    pub probe_unavailable: Option<String>,
+}
+
+/// Outcome of [`WgDevice::v6_probe_send`]: the targets actually sent, the
+/// per-target failures (with a diagnostic reason token) and the one
+/// socket-level reason when the probe socket itself could not be used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeSendResult {
+    pub sent: Vec<Ipv6Addr>,
+    pub failed: Vec<(Ipv6Addr, String)>,
+    pub unavailable: Option<String>,
+}
+
+impl ProbeSendResult {
+    /// The honest "no v6 data plane to record against" answer: every target
+    /// failed for the same reason and nothing was sent.
+    pub fn unavailable(reason: impl Into<String>, targets: &[Ipv6Addr]) -> Self {
+        let reason = reason.into();
+        ProbeSendResult {
+            sent: Vec::new(),
+            failed: targets.iter().map(|t| (*t, reason.clone())).collect(),
+            unavailable: Some(reason),
+        }
     }
 }
 
@@ -418,6 +599,34 @@ pub struct WgDeviceStats {
     /// Outbound episodes that returned to the ICE-selected UDP path after a
     /// carrier episode (the relay→direct restore on ICE nomination).
     pub direct_restores: u64,
+    /// S0-only boundary-filter count. KEPT as a field (the S0 tests and the
+    /// amendment proposal register its existence) but **constant 0 from S1
+    /// on**: the v6 entries now enter the `allowed_ips_v6` table instead of
+    /// being discarded, and the typed spec cannot express a v6 entry that is
+    /// unenterable (prefix ≤128 is the only family rule). Never serialized
+    /// into any JSON / status output and never rendered in an existing log
+    /// line (H3).
+    pub v6_unroutable_drops: u64,
+    /// S1 outbound v6 frames dropped by the product destination policy:
+    /// link-local `fe80::/10`, multicast `ff00::/8`, `::/128`, `::1/128`,
+    /// deprecated site-local `fec0::/10` and IPv4-mapped `::ffff:0:0/96`.
+    /// Diagnostic only: never serialized into any existing JSON/log line.
+    pub ipv6_link_local_drops: u64,
+    /// S1 inbound IPv6 plaintext dropped because the applied TUN generation
+    /// is RETIRED (design §3.3 item 0 / §4 S1). `NeverEnabled` keeps the
+    /// pre-v6 write-through behaviour, so this counter only moves on a
+    /// generation that was active and has been invalidated. Diagnostic only:
+    /// never serialized into any existing JSON/log line.
+    pub v6_stale_generation_drops: u64,
+    /// S4 (v6 capture self-check): destination of the LAST outbound IPv6 frame
+    /// dropped because no `allowed_ips_v6` prefix matched it, and how many such
+    /// drops happened in the CURRENT generation lifetime. Both are cleared by
+    /// [`WgDevice::begin_v6_generation`] (a new generation starts a fresh
+    /// capture window). Exported ONLY through the two dedicated status keys
+    /// (`v6_no_route_last_dst` / `v6_no_route_count`) while the lifecycle is
+    /// `Active`; never rendered in an existing log/JSON line.
+    pub v6_no_route_last_dst: Option<Ipv6Addr>,
+    pub v6_no_route_count: u64,
 }
 
 /// Read-only per-peer snapshot (public key is PUBLIC material).
@@ -426,6 +635,10 @@ pub struct WgPeerStatus {
     pub pub_key_b64: String,
     pub endpoint: Option<([u8; 4], u16)>,
     pub allowed_ips: Vec<([u8; 4], u8)>,
+    /// S1 effective IPv6 allowed_ips (base + the selected managed v6 nets).
+    /// Rendered as `"allowed_ips_v6"` in the peer JSON ONLY when non-empty,
+    /// so every pre-v6 peer document stays byte-identical.
+    pub allowed_ips_v6: Vec<([u8; 16], u8)>,
     pub session_established: bool,
     pub expired: bool,
     /// boringtun `time_since_last_handshake` seconds (-1 = no session yet).
@@ -1140,26 +1353,24 @@ fn handshake_after_expiry(hs: i64, now_ms: u64, established_ms: u64, session_max
 /// HA 切换 / 释放各一行；`peer=none` = 该网段当前无可用候选，出向按
 /// `no-route` 丢弃）。每次管理路由批次另发当前态 `route-selection` 摘要。
 pub fn route_peer_line(
-    net: ([u8; 4], u8),
+    net: crate::config::Route,
     pub_key_b64: Option<&str>,
     metric: Option<i64>,
     live: bool,
     reason: &str,
 ) -> String {
-    let (addr, plen) = net;
     let peer = match pub_key_b64 {
         Some(k) if !k.is_empty() => k.to_string(),
         _ => "none".to_string(),
     };
     format!(
-        "N6_WG_DEVICE|route-peer|net={}.{}.{}.{}/{}|peer={peer}|metric={}|live={live}|reason={reason}",
-        addr[0], addr[1], addr[2], addr[3], plen,
+        "N6_WG_DEVICE|route-peer|net={net}|peer={peer}|metric={}|live={live}|reason={reason}",
         metric.map_or_else(|| "none".to_string(), |value| value.to_string()),
     )
 }
 
 fn route_selection_line(
-    net: ([u8; 4], u8),
+    net: crate::config::Route,
     pub_key_b64: Option<&str>,
     metric: Option<i64>,
     live: bool,
@@ -1256,6 +1467,12 @@ struct WgPeer {
     /// or session-state change can re-derive the overlay without the next
     /// `set_peers` re-adding stale nets.
     base_allowed_ips: Vec<([u8; 4], u8)>,
+    /// S1 IPv6 twin of `allowed_ips`: stored MASKED, effective = base +
+    /// selected managed v6 nets (pass 3 of [`WgDevice::rebuild_route_overlay`]).
+    allowed_ips_v6: Vec<([u8; 16], u8)>,
+    /// S1 IPv6 twin of `base_allowed_ips`: the `set_peers` input WITHOUT the
+    /// managed-route overlay.
+    base_allowed_ips_v6: Vec<([u8; 16], u8)>,
     tunnel: Tunnel,
     endpoint: Option<([u8; 4], u16)>,
     /// N11: OUR dup of the peer's ICE-selected local socket (egress). The
@@ -1365,6 +1582,7 @@ impl WgPeer {
             pub_key_b64: self.key_b64.clone(),
             endpoint: self.endpoint,
             allowed_ips: self.allowed_ips.clone(),
+            allowed_ips_v6: self.allowed_ips_v6.clone(),
             session_established: self.session_established,
             expired: self.expired,
             last_handshake_s: hs,
@@ -1392,8 +1610,8 @@ impl WgPeer {
 /// `None` when no candidate is currently registered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedRouteEntry {
-    /// Masked network + prefix length (the allowed-ips shape).
-    net: ([u8; 4], u8),
+    /// Masked network + prefix length (the allowed-ips shape), dual-family.
+    net: config::Route,
     /// (peer public key base64, best metric for that peer) in arrival order.
     candidates: Vec<(String, i64)>,
     selected: Option<String>,
@@ -1582,6 +1800,30 @@ pub struct WgDevice {
     /// (and the peers' effective `allowed_ips`) whenever the route set, the
     /// peer set or a session state changes.
     managed_routes: Vec<ManagedRouteEntry>,
+    /// S1 IPv6 data-plane lifecycle. Default [`V6Lifecycle::NeverEnabled`]
+    /// keeps every pre-v6 output and drop rule byte-identical; the generation
+    /// receipt discipline is S1-b (see [`V6Lifecycle`]).
+    v6_lifecycle: V6Lifecycle,
+    /// `true` once a generation on this device has been confirmed Active.
+    /// A later `Pending` generation inherits it (design §3.3 item 0: the
+    /// pending successor of an active generation refuses inbound v6, the
+    /// never-active one keeps the never-enabled write-through behaviour).
+    v6_ever_active: bool,
+    /// S4-d: OUR v6 overlay interface address of the current generation
+    /// (`desired_cfg`'s host address). `None` = no generation's address is
+    /// known, so no kernel evidence can be attributed. Set by the connector
+    /// right after `begin_v6_generation`; cleared on retire / withdrawal.
+    v6_own_addr: Option<Ipv6Addr>,
+    /// S4-d: the kernel's OWN address evidence observed so far in this
+    /// generation (`"dad-ns"` / `"mld"`, first one wins; cleared per
+    /// generation).
+    v6_addr_seen: Option<&'static str>,
+    /// S4-d: probe targets of the current generation awaiting a capture proof
+    /// (one entry per distinct target; the first proof wins).
+    v6_probe_targets: Vec<V6SelfCheckTarget>,
+    /// S4-d: why the native probe socket could not be used in this generation
+    /// (`None` = no failure observed).
+    v6_probe_unavailable: Option<String>,
     /// HA overlay is stale: a bearer fact changed in a call that carries no
     /// device clock (`recycle_endpoint`, carrier attach/detach). The pump
     /// `tick` re-runs the overlay on the next injected-clock tick; selection
@@ -1651,6 +1893,12 @@ impl WgDevice {
             dns_tx_retries: 0,
             peers: Vec::new(),
             managed_routes: Vec::new(),
+            v6_lifecycle: V6Lifecycle::NeverEnabled,
+            v6_ever_active: false,
+            v6_own_addr: None,
+            v6_addr_seen: None,
+            v6_probe_targets: Vec::new(),
+            v6_probe_unavailable: None,
             overlay_dirty: false,
             next_index: INDEX_BASE,
             stats: WgDeviceStats::default(),
@@ -1881,6 +2129,259 @@ impl WgDevice {
         self.stats
     }
 
+    /// S1-b: submit generation `gen` to the platform — enter
+    /// [`V6Lifecycle::Pending`] from ANY state (design §3.3 item 0: the number
+    /// is allocated by the connector at submission time, monotonic and never
+    /// reused). Beginning the generation already pending is a no-op (no
+    /// second log line), so a repeated map application cannot spam the log.
+    ///
+    /// `from=<prev>` records the state the generation replaces.
+    pub fn begin_v6_generation(&mut self, gen: u64) {
+        if matches!(self.v6_lifecycle, V6Lifecycle::Pending { gen: g, .. } if g == gen) {
+            return;
+        }
+        // S4 self-check: a new generation opens a fresh no-route capture window.
+        self.stats.v6_no_route_last_dst = None;
+        self.stats.v6_no_route_count = 0;
+        // S4-d: ...and a fresh CORE-side self-check window (the kernel evidence
+        // and the probe targets belong to the retired generation).
+        self.v6_addr_seen = None;
+        self.v6_probe_targets.clear();
+        self.v6_probe_unavailable = None;
+        let from = self.v6_lifecycle.token();
+        self.v6_lifecycle = V6Lifecycle::Pending {
+            gen,
+            ever_active: self.v6_ever_active,
+        };
+        emit(&v6_gen_begin_line(gen, from));
+    }
+
+    /// S1-b: apply the platform receipt for `gen`.
+    ///
+    /// Only a receipt matching the CURRENT [`V6Lifecycle::Pending`] generation
+    /// activates it (`applied` line, `true`). Anything else — late, unknown or
+    /// already-retired generation, or a duplicate confirmation of an already
+    /// Active generation — changes nothing; non-matching receipts are logged
+    /// as `receipt-stale`, and a duplicate confirmation of the SAME active
+    /// generation is idempotent (`true`, no new line) so a retried receipt can
+    /// never be mistaken for a state change.
+    pub fn confirm_v6_generation(&mut self, gen: u64) -> bool {
+        match self.v6_lifecycle {
+            V6Lifecycle::Pending { gen: g, .. } if g == gen => {
+                self.v6_lifecycle = V6Lifecycle::Active { gen };
+                self.v6_ever_active = true;
+                emit(&v6_gen_applied_line(gen));
+                true
+            }
+            V6Lifecycle::Active { gen: g } if g == gen => true,
+            state => {
+                emit(&v6_gen_receipt_stale_line(gen, state.token()));
+                false
+            }
+        }
+    }
+
+    /// S1-b: retire the current generation (design §3.3 item 0 / H4).
+    ///
+    /// `NeverEnabled` is a no-op (there is nothing to retire and no
+    /// generation number to name), as is a repeat on an already `Retired`
+    /// device. Otherwise the state becomes [`V6Lifecycle::Retired`] and the
+    /// `gen=`/`reason=` line records the number that was invalidated (it is
+    /// never reused).
+    pub fn retire_v6_generation(&mut self, reason: &str) {
+        let Some(next) = self.v6_lifecycle.retire() else {
+            return;
+        };
+        if let Some(gen) = self.v6_lifecycle.gen() {
+            emit(&v6_gen_retire_line(gen, reason));
+        }
+        self.v6_lifecycle = next;
+        // S4-d: a retired generation has no address and no capture window.
+        self.v6_own_addr = None;
+        self.v6_addr_seen = None;
+        self.v6_probe_targets.clear();
+        self.v6_probe_unavailable = None;
+    }
+
+    /// S4-d: bind OUR v6 overlay interface address to the current generation
+    /// (the connector passes `desired_cfg`'s host address right after
+    /// [`Self::begin_v6_generation`]; `None` withdraws it). Silent by design:
+    /// the off state (and a repeated same-address call) must not add a log line.
+    pub fn set_v6_own_addr(&mut self, addr: Option<Ipv6Addr>) {
+        if addr == self.v6_own_addr {
+            return;
+        }
+        // Evidence about the previous address can never prove this one.
+        self.v6_addr_seen = None;
+        self.v6_own_addr = addr;
+        if addr.is_none() {
+            self.v6_probe_targets.clear();
+            self.v6_probe_unavailable = None;
+        }
+    }
+
+    /// S1-a TEST-ONLY lifecycle setter (the production path walks
+    /// [`Self::begin_v6_generation`] / [`Self::confirm_v6_generation`] /
+    /// [`Self::retire_v6_generation`] only). Kept so the S1 fixture tests can
+    /// place the device in a state directly.
+    #[cfg(test)]
+    pub fn set_v6_lifecycle(&mut self, state: V6Lifecycle) {
+        self.v6_ever_active = match state {
+            V6Lifecycle::Active { .. } => true,
+            V6Lifecycle::Pending { ever_active, .. } => ever_active,
+            V6Lifecycle::NeverEnabled | V6Lifecycle::Retired => self.v6_ever_active,
+        };
+        self.v6_lifecycle = state;
+    }
+
+    /// Restore a lifecycle snapshot carried across a device rebuild (the shell
+    /// feeds a fresh fd pair while the connector keeps the generation state).
+    /// No log line: the state was announced when it was decided, and
+    /// re-announcing it would invent an event that did not happen. Used only
+    /// by [`WgDeviceFeed`]'s adoption replay.
+    pub(crate) fn restore_v6_lifecycle(&mut self, state: V6Lifecycle, ever_active: bool) {
+        self.v6_lifecycle = state;
+        self.v6_ever_active = ever_active;
+    }
+
+    /// Current S1 IPv6 data-plane lifecycle (observability/tests).
+    pub fn v6_lifecycle(&self) -> V6Lifecycle {
+        self.v6_lifecycle
+    }
+
+    /// Is v6 forwarding enabled for an APPLIED generation? Only
+    /// [`V6Lifecycle::Active`] is true; "never enabled" and the in-flight
+    /// `Pending` generation must keep today's behaviour (design §3.3 item 0 /
+    /// §4 S1).
+    pub fn v6_forwarding_active(&self) -> bool {
+        matches!(self.v6_lifecycle, V6Lifecycle::Active { .. })
+    }
+
+    /// S4-d: the per-generation v6 self-check readout, or `None` when this
+    /// device holds no v6 generation (`NeverEnabled` / `Retired`). The
+    /// connector renders `None` as the pre-S4-d `{"dst":null,"count":0}`
+    /// document, so the off-state JSON stays byte-identical.
+    pub fn v6_self_check_state(&self) -> Option<V6SelfCheckState> {
+        self.v6_lifecycle.gen()?;
+        Some(V6SelfCheckState {
+            dst: self.stats.v6_no_route_last_dst,
+            count: self.stats.v6_no_route_count,
+            own_v6: self.v6_own_addr,
+            addr_seen: self.v6_addr_seen,
+            targets: self.v6_probe_targets.clone(),
+            probe_unavailable: self.v6_probe_unavailable.clone(),
+        })
+    }
+
+    /// S4-d: CORE-native v6 probe — ONE `AF_INET6`/`SOCK_DGRAM` socket for the
+    /// whole batch, **never bound and never protected**, so the kernel applies
+    /// its own source selection and policy routing: if the platform really
+    /// installed the generation's v6 address/routes, the datagram is captured
+    /// by this very TUN and comes back through [`Self::send_v6_from_tun`].
+    ///
+    /// The fixed payload `nbv6probe` goes to UDP port 9 for every target; each
+    /// send logs `N6_WG_DEVICE|v6-probe|sent|dst=<addr>|rc=<n>`; a socket-level
+    /// refusal logs `N6_WG_DEVICE|v6-probe|unavailable|reason=<…>` and answers
+    /// `unavailable` with every target in `failed`. Successfully sent targets
+    /// join the current generation's capture window; repeat calls MERGE (a
+    /// target already captured keeps its proof), so a shell retry can never
+    /// grow the list without bound.
+    pub fn v6_probe_send(&mut self, targets: &[Ipv6Addr]) -> ProbeSendResult {
+        const PROBE: &[u8] = b"nbv6probe";
+        const PROBE_PORT: u16 = 9;
+        let mut out = ProbeSendResult::default();
+        let fd = unsafe { sys::socket(sys::AF_INET6, sys::SOCK_DGRAM, sys::IPPROTO_UDP) };
+        if fd < 0 {
+            let reason = v6_probe_errno("socket", sys::errno());
+            emit(&format!(
+                "N6_WG_DEVICE|v6-probe|unavailable|reason={reason}"
+            ));
+            self.v6_probe_unavailable = Some(reason.clone());
+            out.failed = targets.iter().map(|t| (*t, reason.clone())).collect();
+            out.unavailable = Some(reason);
+            return out;
+        }
+        let mut sent: Vec<Ipv6Addr> = Vec::new();
+        for &target in targets {
+            let sa = sys::sockaddr_in6::new(target.octets(), PROBE_PORT);
+            let rc = unsafe {
+                sys::sendto_raw(
+                    fd,
+                    PROBE.as_ptr().cast(),
+                    PROBE.len(),
+                    0,
+                    (&sa as *const sys::sockaddr_in6).cast(),
+                    core::mem::size_of::<sys::sockaddr_in6>() as u32,
+                )
+            };
+            emit(&format!(
+                "N6_WG_DEVICE|v6-probe|sent|dst={target}|rc={rc}"
+            ));
+            if rc < 0 {
+                out.failed
+                    .push((target, v6_probe_errno("sendto", sys::errno())));
+            } else {
+                sent.push(target);
+            }
+        }
+        unsafe { sys::close(fd) };
+        // The capture window exists only for datagrams the kernel accepted.
+        self.v6_probe_register(&sent);
+        out.sent = sent;
+        self.v6_probe_unavailable = None;
+        out
+    }
+
+    /// S4-d: open the current generation's capture window on `targets`
+    /// (deduplicated; an already-captured target keeps its proof). Split out of
+    /// [`Self::v6_probe_send`] so the capture judgement can be exercised
+    /// without depending on the host's v6 routing table.
+    fn v6_probe_register(&mut self, targets: &[Ipv6Addr]) {
+        for &target in targets {
+            if !self.v6_probe_targets.iter().any(|t| t.dst == target) {
+                self.v6_probe_targets.push(V6SelfCheckTarget {
+                    dst: target,
+                    via: None,
+                });
+            }
+        }
+    }
+
+    /// S4-d capture proof, no-route branch: a frame whose destination IS one of
+    /// the probe targets reached the TUN and found no route — the kernel sent
+    /// the target's traffic here.
+    fn note_v6_no_route_capture(&mut self, dst: [u8; 16]) {
+        let dst = Ipv6Addr::from(dst);
+        let Some(slot) = self.v6_probe_targets.iter_mut().find(|t| t.dst == dst) else {
+            return;
+        };
+        if slot.via.is_none() {
+            slot.via = Some("no-route");
+            emit(&format!(
+                "N6_WG_DEVICE|v6-probe|captured|dst={dst}|via=no-route"
+            ));
+        }
+    }
+
+    /// S4-d capture proof, dest-policy branch: an NDP Neighbor Solicitation for
+    /// one of the probe targets (the kernel asks who has the target on this
+    /// link, destination `ff02::1:ff<low 24 bits>`) — the target is on-link
+    /// behind this TUN.
+    fn note_v6_ndp_capture(&mut self, dst: &[u8; 16]) {
+        let Some(idx) = self
+            .v6_probe_targets
+            .iter()
+            .position(|t| t.via.is_none() && v6_solicited_node(&t.dst.octets()) == *dst)
+        else {
+            return;
+        };
+        self.v6_probe_targets[idx].via = Some("ndp");
+        emit(&format!(
+            "N6_WG_DEVICE|v6-probe|captured|dst={}|via=ndp",
+            self.v6_probe_targets[idx].dst
+        ));
+    }
+
     /// I2 — attach the collector's TUN frame tee (arm: the observation window
     /// opens). Idempotent upsert: a re-attach replaces the previous tee and
     /// returns whether one was already attached. Frames seen before this call
@@ -1921,6 +2422,13 @@ impl WgDevice {
                     return Err(format!("wg-device-allowed-ip-prefix-invalid (/{plen})"));
                 }
             }
+            // S1: family-relative bound for the v6 table (v4 keeps its /32
+            // rule above); an out-of-range v6 prefix is still a hard Err.
+            for &(_, plen) in &s.allowed_ips_v6 {
+                if plen > 128 {
+                    return Err(format!("wg-device-allowed-ip-prefix-invalid-v6 (/{plen})"));
+                }
+            }
             if let Some(psk) = s.preshared_key_b64.as_ref() {
                 decode_key32(psk)?;
             }
@@ -1929,10 +2437,17 @@ impl WgDevice {
         for s in specs {
             let masked: Vec<([u8; 4], u8)> =
                 s.allowed_ips.iter().map(|&(a, pl)| (mask(a, pl), pl)).collect();
+            let masked_v6: Vec<([u8; 16], u8)> = s
+                .allowed_ips_v6
+                .iter()
+                .map(|&(a, pl)| (mask_v6(a, pl), pl))
+                .collect();
             match self.peers.iter_mut().find(|p| p.key_b64 == s.pub_key_b64) {
                 Some(p) => {
                     p.base_allowed_ips = masked.clone();
                     p.allowed_ips = masked;
+                    p.base_allowed_ips_v6 = masked_v6.clone();
+                    p.allowed_ips_v6 = masked_v6;
                 }
                 None => {
                     let index = self.alloc_index()?;
@@ -1949,6 +2464,8 @@ impl WgDevice {
                         key_b64: s.pub_key_b64.clone(),
                         allowed_ips: masked.clone(),
                         base_allowed_ips: masked,
+                        allowed_ips_v6: masked_v6.clone(),
+                        base_allowed_ips_v6: masked_v6,
                         tunnel,
                         endpoint: None,
                         egress_fd: None,
@@ -2003,13 +2520,34 @@ impl WgDevice {
     ) -> Result<(), String> {
         let mut grouped: Vec<ManagedRouteEntry> = Vec::new();
         for r in routes {
-            if r.network.prefix_len > 32 {
-                return Err(format!(
-                    "wg-device-managed-route-prefix-invalid (/{})",
-                    r.network.prefix_len
-                ));
-            }
-            let net = (mask(r.network.addr, r.network.prefix_len), r.network.prefix_len);
+            // S1: both families enter the same grouped table, keyed by the
+            // masked `config::Route` (family included in its Eq/Ord). The
+            // family-relative bound is checked before masking; `::/0` is a
+            // legal v6 net and can become an exit node (pairing is S2).
+            let net = match r.network.family() {
+                Family::V4 => {
+                    if r.network.prefix_len() > 32 {
+                        return Err(format!(
+                            "wg-device-managed-route-prefix-invalid (/{})",
+                            r.network.prefix_len()
+                        ));
+                    }
+                    let addr = r.network.addr_v4().expect("V4 family carries an IPv4 address");
+                    config::Route::new_v4(mask(addr, r.network.prefix_len()), r.network.prefix_len())
+                        .expect("masked v4 managed route is a valid prefix")
+                }
+                Family::V6 => {
+                    if r.network.prefix_len() > 128 {
+                        return Err(format!(
+                            "wg-device-managed-route-prefix-invalid-v6 (/{})",
+                            r.network.prefix_len()
+                        ));
+                    }
+                    let addr = r.network.addr_v6().expect("V6 family carries an IPv6 address");
+                    config::Route::new_v6(mask_v6(addr, r.network.prefix_len()), r.network.prefix_len())
+                        .expect("masked v6 managed route is a valid prefix")
+                }
+            };
             let entry = match grouped.iter_mut().find(|e| e.net == net) {
                 Some(e) => e,
                 None => {
@@ -2077,10 +2615,19 @@ impl WgDevice {
 
     /// Current overlay assignments (net → selected routing peer), snapshot
     /// for status/tests. Order follows the managed route set.
+    ///
+    /// S1 keeps this accessor an IPv4 PROJECTION: the shell/public surface is
+    /// still v4-only until S3, and the dual-family grouping key stays internal
+    /// (`ManagedRouteEntry.net`). The v6 overlay is observable per peer through
+    /// [`WgPeerStatus::allowed_ips_v6`], which is what S1's route tests assert.
     pub fn managed_route_selections(&self) -> Vec<(([u8; 4], u8), Option<String>)> {
         self.managed_routes
             .iter()
-            .map(|e| (e.net, e.selected.clone()))
+            .filter_map(|e| {
+                e.net
+                    .addr_v4()
+                    .map(|addr| ((addr, e.net.prefix_len()), e.selected.clone()))
+            })
             .collect()
     }
 
@@ -2350,15 +2897,28 @@ impl WgDevice {
             }
         }
         self.overlay_dirty = false;
-        // pass 3: rebuild effective allowed_ips from the base set
+        // pass 3: rebuild effective allowed_ips from the base set (both
+        // families; a selected managed v6 net lands in the v6 table exactly
+        // like a v4 net lands in the v4 table).
         for peer in self.peers.iter_mut() {
             let mut ips = peer.base_allowed_ips.clone();
+            let mut ips_v6 = peer.base_allowed_ips_v6.clone();
             for entry in &self.managed_routes {
                 if entry.selected.as_deref() == Some(peer.key_b64.as_str()) {
-                    ips.push(entry.net);
+                    match entry.net.family() {
+                        Family::V4 => ips.push((
+                            entry.net.addr_v4().expect("V4 family carries an IPv4 address"),
+                            entry.net.prefix_len(),
+                        )),
+                        Family::V6 => ips_v6.push((
+                            entry.net.addr_v6().expect("V6 family carries an IPv6 address"),
+                            entry.net.prefix_len(),
+                        )),
+                    }
                 }
             }
             peer.allowed_ips = ips;
+            peer.allowed_ips_v6 = ips_v6;
         }
     }
 
@@ -2655,6 +3215,12 @@ impl WgDevice {
     /// Route + encapsulate + send one device-originated frame. Returns true
     /// iff a datagram went out. All drop paths count, none panics.
     pub fn send_from_tun(&mut self, frame: &[u8], now_ms: u64) -> bool {
+        // S1: family dispatch by the version nibble. The IPv4 path below is
+        // unchanged (`ipv4_dst` still rejects everything else); only a frame
+        // whose nibble is exactly 6 enters the new branch.
+        if frame.first().map(|b| b >> 4) == Some(6) {
+            return self.send_v6_from_tun(frame, now_ms);
+        }
         let Some(dst) = ipv4_dst(frame) else {
             self.stats.short_frame_drops += 1;
             return false;
@@ -2685,6 +3251,90 @@ impl WgDevice {
                     dst[1],
                     dst[2],
                     dst[3],
+                    self.peers.len(),
+                    table
+                ));
+            }
+            return false;
+        };
+        self.encap_and_send(idx, frame, now_ms)
+    }
+
+    /// S1 IPv6 outbound branch (design §3.3 item 2). Order of checks is the
+    /// contract:
+    /// 1. lifecycle — only `Active` forwards; `NeverEnabled` keeps TODAY'S
+    ///    exact drop (`short_frame_drops`) and `Retired` does the same;
+    /// 2. safe destination read — a version-6 frame shorter than 40 B still
+    ///    counts as a short frame even in the Active generation;
+    /// 3. product destination policy (never forwarded: link-local, multicast,
+    ///    `::`, `::1`, deprecated site-local `fec0::/10`, IPv4-mapped);
+    /// 4. longest-prefix match over the v6 table, then the SAME
+    ///    `encap_and_send` as IPv4.
+    fn send_v6_from_tun(&mut self, frame: &[u8], now_ms: u64) -> bool {
+        // S4-d signal 1 (design §3.7.1): the kernel's OWN address evidence is
+        // parsed FIRST and REGARDLESS of the lifecycle — while a generation has
+        // an `own_v6`, the MLDv2 reports that prove the address was installed
+        // arrive even before the platform receipt makes it Active, and those
+        // frames are dropped by the destination policy below, never forwarded.
+        if let Some(own) = self.v6_own_addr {
+            if self.v6_addr_seen.is_none() {
+                if let Some(seen) = v6_kernel_addr_seen(frame, own.octets()) {
+                    self.v6_addr_seen = Some(seen);
+                    emit(&format!(
+                        "N6_WG_DEVICE|v6-addr-seen|src={seen}|own={own}"
+                    ));
+                }
+            }
+        }
+        if !self.v6_forwarding_active() {
+            self.stats.short_frame_drops += 1;
+            return false;
+        }
+        let Some(dst) = ipv6_dst(frame) else {
+            self.stats.short_frame_drops += 1;
+            return false;
+        };
+        if v6_dst_excluded(&dst) {
+            // S4-d signal 2 (NDP half): an NS for a probe target proves the
+            // kernel considers the target on-link behind this TUN. The frame
+            // must really be an ICMPv6 Neighbor Solicitation (type 135) whose
+            // destination is the target's solicited-node group — a multicast
+            // frame that merely shares the group is no evidence.
+            if !self.v6_probe_targets.is_empty()
+                && v6_icmpv6_offset(frame).map(|off| frame[off]) == Some(135)
+            {
+                self.note_v6_ndp_capture(&dst);
+            }
+            self.stats.ipv6_link_local_drops += 1;
+            emit(&format!(
+                "N6_WG_DEVICE|v6-drop|reason=dest-policy|dst={}",
+                Ipv6Addr::from(dst)
+            ));
+            return false;
+        }
+        let Some(idx) = self.route_v6(dst) else {
+            // S4-d signal 2 (no-route half): the probe datagram itself came
+            // back through the TUN — the kernel captured it.
+            self.note_v6_no_route_capture(dst);
+            self.stats.no_route_drops += 1;
+            // S4: record the v6 capture self-check fact (exported only while
+            // the lifecycle is Active; a new generation clears it).
+            self.stats.v6_no_route_last_dst = Some(Ipv6Addr::from(dst));
+            self.stats.v6_no_route_count += 1;
+            if self.stats.no_route_drops <= 3 || self.stats.no_route_drops % 60 == 0 {
+                let table: String = self
+                    .peers
+                    .iter()
+                    .flat_map(|p| {
+                        p.allowed_ips_v6
+                            .iter()
+                            .map(move |(net, plen)| format!("{}/{}", Ipv6Addr::from(*net), plen))
+                    })
+                    .collect::<Vec<String>>()
+                    .join(",");
+                emit(&format!(
+                    "N6_WG_DEVICE|no-route|dst={}|peers={}|routes=[{}]",
+                    Ipv6Addr::from(dst),
                     self.peers.len(),
                     table
                 ));
@@ -3237,6 +3887,22 @@ impl WgDevice {
         let len = plain.len();
         match op {
             OP_TUN_V4 | OP_TUN_V6 => {
+                // S1-b: the inbound generation gate. `NeverEnabled` keeps
+                // today's write-through behaviour verbatim (T0 v3: the "off"
+                // statement covers never-enabled only); `Active` writes as
+                // today; a `Retired` generation — and the `Pending` successor
+                // of a generation that was once Active — REFUSES v6 plaintext
+                // (`v6_stale_generation_drops`), because that traffic belongs
+                // to a configuration the platform no longer carries.
+                // OP_TUN_V4 is untouched in every state.
+                if op == OP_TUN_V6 && self.v6_lifecycle.refuses_inbound_v6() {
+                    self.stats.v6_stale_generation_drops += 1;
+                    emit(&format!(
+                        "N6_WG_DEVICE|v6-drop|reason=stale-generation|peer={}",
+                        crate::peer_conn::peer_short(&self.peers[idx].key_b64)
+                    ));
+                    return;
+                }
                 let frame = plain;
                 match self.tun.write_frame_budget(frame, TUN_WRITE_BUDGET_MS) {
                     Ok(_) => {
@@ -3344,6 +4010,22 @@ impl WgDevice {
         for (i, p) in self.peers.iter().enumerate() {
             for &(net, plen) in &p.allowed_ips {
                 if prefix_match(dst, net, plen)
+                    && best.map_or(true, |(_, bp)| plen > bp)
+                {
+                    best = Some((i, plen));
+                }
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// S1 IPv6 twin of [`Self::route`]: longest prefix wins, an equal-length
+    /// tie keeps the earlier-registered peer (strict `>`, never `>=`).
+    fn route_v6(&self, dst: [u8; 16]) -> Option<usize> {
+        let mut best: Option<(usize, u8)> = None;
+        for (i, p) in self.peers.iter().enumerate() {
+            for &(net, plen) in &p.allowed_ips_v6 {
+                if prefix_match_v6(dst, net, plen)
                     && best.map_or(true, |(_, bp)| plen > bp)
                 {
                     best = Some((i, plen));
@@ -3675,6 +4357,160 @@ fn prefix_match(dst: [u8; 4], net_masked: [u8; 4], prefix_len: u8) -> bool {
     (d & prefix_mask(prefix_len)) == n
 }
 
+/// S1 128-bit twin of [`mask`]: host bits zeroed, `/0` and `/128` included.
+fn mask_v6(addr: [u8; 16], prefix_len: u8) -> [u8; 16] {
+    let v = u128::from_be_bytes(addr);
+    (v & prefix_mask_v6(prefix_len)).to_be_bytes()
+}
+
+fn prefix_mask_v6(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len as u32)
+    }
+}
+
+/// S1 128-bit twin of [`prefix_match`]: compares masked address against the
+/// STORED masked network, so `/0` matches everything and `/128` is exact.
+fn prefix_match_v6(dst: [u8; 16], net_masked: [u8; 16], prefix_len: u8) -> bool {
+    let (d, n) = (u128::from_be_bytes(dst), u128::from_be_bytes(net_masked));
+    (d & prefix_mask_v6(prefix_len)) == n
+}
+
+/// The S1 product destination policy: `true` = NEVER forward (design §3.3
+/// item 2). The `fec0::/10` refusal is a deliberate product-scope decision
+/// (deprecated site-local), not a protocol judgement; the frozen N2 control
+/// classifier (`n2h::is_control_class`, which only knows `ff02::/16`) is
+/// independent of this set and untouched (H2).
+fn v6_dst_excluded(dst: &[u8; 16]) -> bool {
+    // Pre-masked network constants: fe80::/10, ff00::/8, ::/128, ::1/128,
+    // fec0::/10, ::ffff:0:0/96 (IPv4-mapped).
+    const EXCLUDED: [([u8; 16], u8); 6] = [
+        ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+        ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 128),
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128),
+        ([0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0], 96),
+    ];
+    EXCLUDED.iter().any(|&(net, plen)| prefix_match_v6(*dst, net, plen))
+}
+
+/// S4-d: the solicited-node multicast of an IPv6 address
+/// (`ff02::1:ff<low 24 bits>`, RFC 4291 §2.7.1) — the destination of an
+/// address's DAD Neighbor Solicitation and the group its MLDv2 report joins.
+fn v6_solicited_node(addr: &[u8; 16]) -> [u8; 16] {
+    [
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0xff, addr[13], addr[14], addr[15],
+    ]
+}
+
+/// S4-d diagnostic reason for a failed v6-probe syscall: `EAFNOSUPPORT` is
+/// named (the "this kernel/VM has no IPv6" case the caller must be able to
+/// tell apart from a plain routing refusal), every other value stays a
+/// numeric errno (always diagnosable, never invented).
+fn v6_probe_errno(stage: &str, errno: sys::c_int) -> String {
+    if errno == sys::EAFNOSUPPORT {
+        format!("{stage}-eafnosupport")
+    } else {
+        format!("{stage}-errno-{errno}")
+    }
+}
+
+/// S4-d: offset of the ICMPv6 header of `frame`, walking the IPv6
+/// extension-header chain through hop-by-hop (0), routing (43) and
+/// destination-options (60) headers (each carries its own length:
+/// `(len + 1) * 8` bytes). Fragment (44) and AH (51) are NOT followed — a
+/// fragmented/authenticated control message is out of scope, the function
+/// answers `None` and never guesses. `None` for a non-IPv6 / truncated frame,
+/// an unsupported extension header, or a next header other than ICMPv6 (58).
+fn v6_icmpv6_offset(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 40 || frame[0] >> 4 != 6 {
+        return None;
+    }
+    let mut next = frame[6];
+    let mut off: usize = 40;
+    // Each extension header consumes at least 8 bytes, so 8 hops bound the
+    // chain well beyond any honest packet without risking a spin.
+    for _ in 0..8 {
+        match next {
+            0 | 43 | 60 => {
+                if frame.len() < off + 2 {
+                    return None;
+                }
+                next = frame[off];
+                let step = (frame[off + 1] as usize + 1) * 8;
+                if frame.len() < off + step {
+                    return None;
+                }
+                off += step;
+            }
+            44 | 51 => return None, // Fragment / AH: unsupported, give up
+            _ => break,
+        }
+    }
+    if next != 58 || frame.len() < off + 4 {
+        return None;
+    }
+    Some(off)
+}
+
+/// S4-d signal 1 (design §3.7.1): the KERNEL's OWN address evidence parsed off
+/// one TUN frame. Deliberately independent of the frozen N2 parser
+/// (`n2h::parse_ipv4_frame` / `parse_ipv6_frame` / `is_control_class` are
+/// untouched, H2).
+///
+/// At the ICMPv6 header ([`v6_icmpv6_offset`]):
+/// - type 135 (Neighbor Solicitation): `"dad-ns"` when the IPv6 DESTINATION
+///   is our own solicited-node multicast (the DAD shape the kernel emits for a
+///   tentative address; an NS to any other group is not evidence about our
+///   address);
+/// - type 143 (MLDv2 report): `"mld"` when ANY multicast-address record names
+///   our solicited-node group. Record layout after the 4-byte ICMPv6 header:
+///   reserved(2) + nr_of_mcast_addrs(2), then per record
+///   `type(1) aux_len(1) n_srcs(2) mcast(16) srcs(16*n_srcs) aux(4*aux_len)`.
+///
+/// Everything else — including every truncated frame — is `None`.
+fn v6_kernel_addr_seen(frame: &[u8], own: [u8; 16]) -> Option<&'static str> {
+    let off = v6_icmpv6_offset(frame)?;
+    if frame.len() < off + 8 {
+        return None;
+    }
+    let solicited = v6_solicited_node(&own);
+    match frame[off] {
+        135 => {
+            if frame[24..40] == solicited[..] {
+                Some("dad-ns")
+            } else {
+                None
+            }
+        }
+        143 => {
+            let nr = u16::from_be_bytes([frame[off + 6], frame[off + 7]]) as usize;
+            let mut p = off + 8;
+            for _ in 0..nr {
+                // type(1) aux_len(1) n_srcs(2) mcast(16)
+                if frame.len() < p + 20 {
+                    return None;
+                }
+                let aux_len = frame[p + 1] as usize;
+                let n_srcs = u16::from_be_bytes([frame[p + 2], frame[p + 3]]) as usize;
+                if frame[p + 4..p + 20] == solicited[..] {
+                    return Some("mld");
+                }
+                let step = 20 + 16 * n_srcs + 4 * aux_len;
+                if frame.len() < p + step {
+                    return None;
+                }
+                p += step;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Destination IPv4 of a frame (bytes 16..20; IHL-independent). `None` when
 /// the frame is too short or not IPv4.
 fn ipv4_dst(frame: &[u8]) -> Option<[u8; 4]> {
@@ -3682,6 +4518,20 @@ fn ipv4_dst(frame: &[u8]) -> Option<[u8; 4]> {
         return None;
     }
     Some([frame[16], frame[17], frame[18], frame[19]])
+}
+
+/// Destination IPv6 of a frame (bytes 24..40 of the fixed 40-byte header).
+/// Safe read: the version nibble is taken from `frame.first()` (an EMPTY
+/// frame is `None`, never `frame[0]`), then the length is checked before the
+/// destination slice. `None` therefore means "not a parseable IPv6 frame"
+/// (short / other version), which the caller counts as `short_frame_drops`.
+fn ipv6_dst(frame: &[u8]) -> Option<[u8; 16]> {
+    if frame.first().map(|b| b >> 4) != Some(6) || frame.len() < 40 {
+        return None;
+    }
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&frame[24..40]);
+    Some(dst)
 }
 
 /// N13-D4: is this WireGuard datagram a transport DATA message (type 4)? The
@@ -3772,6 +4622,15 @@ pub struct WgDataplaneStatus {
     /// per-peer plaintext transfer counters (N13-D4, trailing JSON fields).
     /// Empty while no device is up (nothing to attribute).
     pub wg_peers: Vec<WgPeerStatus>,
+    // -- S4 v6 capture self-check (appended to the JSON AFTER `wg_peers`;
+    //    both keys appear ONLY while the v6 lifecycle is Active AND at least
+    //    one v6 no-route drop happened, so the off-state document stays
+    //    byte-identical) --
+    /// Destination of the last v6 frame dropped with no route (the capture
+    /// self-check's exact readout). `None` = no Active-generation drop.
+    pub v6_no_route_last_dst: Option<Ipv6Addr>,
+    /// Number of v6 no-route drops in the CURRENT generation (0 = none).
+    pub v6_no_route_count: u64,
 }
 
 impl WgDataplaneStatus {
@@ -3804,6 +4663,21 @@ impl WgDataplaneStatus {
             crate::util::jinum("direct_restores", self.direct_restores as i64),
             self.wg_peers.iter().map(wg_peer_json).collect::<Vec<String>>().join(","),
         )
+        + &self.v6_no_route_json_suffix()
+    }
+
+    /// S4: the two v6 capture self-check keys, TAIL-appended after `wg_peers`
+    /// ONLY when the lifecycle was Active and a v6 no-route drop was observed
+    /// (`v6_no_route_count > 0`). Any other state appends NOTHING, keeping the
+    /// off-state JSON byte-identical (H3).
+    fn v6_no_route_json_suffix(&self) -> String {
+        match (self.v6_no_route_count, self.v6_no_route_last_dst) {
+            (count, Some(dst)) if count > 0 => format!(
+                ",\"v6_no_route_last_dst\":\"{}\",\"v6_no_route_count\":{count}",
+                dst
+            ),
+            _ => String::new(),
+        }
     }
 }
 
@@ -3850,8 +4724,21 @@ fn wg_peer_json(p: &WgPeerStatus) -> String {
         })
         .collect::<Vec<String>>()
         .join(",");
+    // S1: tail-appended ONLY when the peer really has v6 prefixes, so every
+    // pre-v6 peer document (and every existing assertion) stays byte-identical.
+    let allowed_ips_v6 = if p.allowed_ips_v6.is_empty() {
+        String::new()
+    } else {
+        let list = p
+            .allowed_ips_v6
+            .iter()
+            .map(|&(ip, prefix_len)| format!("\"{}/{prefix_len}\"", Ipv6Addr::from(ip)))
+            .collect::<Vec<String>>()
+            .join(",");
+        format!(",\"allowed_ips_v6\":[{list}]")
+    };
     format!(
-        "{{{},{},\"allowed_ips\":[{}],{},{},{},{},{},{},{},{}}}",
+        "{{{},{},\"allowed_ips\":[{}],{},{},{},{},{},{},{},{}{}}}",
         crate::util::jstr("pub_key_b64", &p.pub_key_b64),
         opt_endpoint_json("endpoint", p.endpoint),
         allowed_ips,
@@ -3863,6 +4750,7 @@ fn wg_peer_json(p: &WgPeerStatus) -> String {
         crate::util::jbool("on_carrier", p.on_carrier),
         crate::util::jinum("tx_bytes", p.tx_bytes as i64),
         crate::util::jinum("rx_bytes", p.rx_bytes as i64),
+        allowed_ips_v6,
     )
 }
 
@@ -3908,17 +4796,37 @@ impl WgDeviceApplier {
     }
 }
 
-impl WgPeerApplier for WgDeviceApplier {    fn apply_peers(&self, peers: &[WgPeerEntry]) -> Result<(), String> {
+impl WgPeerApplier for WgDeviceApplier {
+    fn apply_peers(&self, peers: &[WgPeerEntry]) -> Result<(), String> {
+        // S1: `WgPeerEntry.allowed_ips` is the dual-family network-map shape.
+        // Split it by family into the spec's two tables — v4 entries keep the
+        // pre-v6 semantics, v6 entries now ENTER the device instead of being
+        // dropped at this boundary. `set_peers` keeps its family-relative
+        // prefix bound (v4 ≤32, v6 ≤128), so a mixed peer can never fail the
+        // all-or-nothing batch.
         let specs: Vec<WgPeerSpec> = peers
             .iter()
-            .map(|e| WgPeerSpec {
-                pub_key_b64: e.pub_key_b64.clone(),
-                allowed_ips: e
-                    .allowed_ips
-                    .iter()
-                    .map(|r| (r.addr, r.prefix_len))
-                    .collect(),
-                preshared_key_b64: None,
+            .map(|e| {
+                let mut allowed_ips: Vec<([u8; 4], u8)> = Vec::new();
+                let mut allowed_ips_v6: Vec<([u8; 16], u8)> = Vec::new();
+                for r in &e.allowed_ips {
+                    match r.family() {
+                        Family::V4 => allowed_ips.push((
+                            r.addr_v4().expect("V4 family carries an IPv4 address"),
+                            r.prefix_len(),
+                        )),
+                        Family::V6 => allowed_ips_v6.push((
+                            r.addr_v6().expect("V6 family carries an IPv6 address"),
+                            r.prefix_len(),
+                        )),
+                    }
+                }
+                WgPeerSpec {
+                    pub_key_b64: e.pub_key_b64.clone(),
+                    allowed_ips,
+                    allowed_ips_v6,
+                    preshared_key_b64: None,
+                }
             })
             .collect();
         // production clock enters at the seam (same rule as `apply_endpoint`);
@@ -3939,6 +4847,41 @@ impl WgPeerApplier for WgDeviceApplier {    fn apply_peers(&self, peers: &[WgPee
 
     fn clear(&self) {
         self.device.lock_poison().clear();
+    }
+
+    /// S1-b: submit a new v6 generation to the device (see
+    /// [`WgDevice::begin_v6_generation`]).
+    fn begin_v6_generation(&self, gen: u64) {
+        self.device.lock_poison().begin_v6_generation(gen);
+    }
+
+    /// S1-b: apply a platform receipt to the device (same-generation only; see
+    /// [`WgDevice::confirm_v6_generation`]).
+    fn confirm_v6_generation(&self, gen: u64) -> bool {
+        self.device.lock_poison().confirm_v6_generation(gen)
+    }
+
+    /// S1-b: retire the device's live v6 generation (see
+    /// [`WgDevice::retire_v6_generation`]).
+    fn retire_v6_generation(&self, reason: &str) {
+        self.device.lock_poison().retire_v6_generation(reason);
+    }
+
+    /// S4-d: bind OUR v6 overlay address to the live generation (see
+    /// [`WgDevice::set_v6_own_addr`]).
+    fn set_v6_own_addr(&self, addr: Option<std::net::Ipv6Addr>) {
+        self.device.lock_poison().set_v6_own_addr(addr);
+    }
+
+    /// S4-d: the per-generation v6 self-check readout (see
+    /// [`WgDevice::v6_self_check_state`]).
+    fn v6_self_check_snapshot(&self) -> Option<V6SelfCheckState> {
+        self.device.lock_poison().v6_self_check_state()
+    }
+
+    /// S4-d: the CORE-native v6 probe (see [`WgDevice::v6_probe_send`]).
+    fn v6_probe_send(&self, targets: &[std::net::Ipv6Addr]) -> ProbeSendResult {
+        self.device.lock_poison().v6_probe_send(targets)
     }
 
     /// Real data-plane readiness (module docs): an established, non-expired
@@ -4184,6 +5127,18 @@ struct FeedInner {
     /// N6: buffered managed-route set (as received; replayed AFTER the peer
     /// set at adoption — HA selection needs the peers registered).
     managed_routes: Vec<crate::network_map::ManagedRoute>,
+    /// S1-b: buffered v6 generation lifecycle (the network map usually arrives
+    /// BEFORE the fds are fed, so the generation the connector began must
+    /// survive until the device exists; replayed at adoption WITHOUT a log
+    /// line — the state was announced when it was decided).
+    v6_lifecycle: V6Lifecycle,
+    /// S1-b: buffered "a generation was Active before" marker (carried with
+    /// [`Self::v6_lifecycle`] so a Pending successor keeps refusing inbound).
+    v6_ever_active: bool,
+    /// S4-d: buffered own v6 interface address of the buffered generation
+    /// (survives the window in which the map is applied before the fds are
+    /// fed; replayed at adoption).
+    v6_own_addr: Option<Ipv6Addr>,
     /// Latest endpoint per peer (upsert; replay order deterministic).
     endpoints: Vec<(String, [u8; 4], u16)>,
     /// N11: buffered egress attach per peer (key → BORROWED raw fd of the
@@ -4585,6 +5540,17 @@ impl WgDeviceFeed {
         if let Err(e) = app.apply_managed_routes(&g.managed_routes) {
             return Self::build_failed(g, &format!("replay-managed-routes-{e}"));
         }
+        // S1-b: the v6 generation state the connector decided BEFORE this
+        // device existed. Restored silently (the begin/applied/retire line was
+        // emitted when the state was decided — the device rebuild is not a new
+        // lifecycle event).
+        let (v6_state, v6_ever_active) = (g.v6_lifecycle, g.v6_ever_active);
+        app.with_device(|d| d.restore_v6_lifecycle(v6_state, v6_ever_active));
+        // S4-d: the buffered own v6 address rides with the buffered generation
+        // (same silent-replay rule: the address was announced by the connector,
+        // not by this device build).
+        let v6_own_addr = g.v6_own_addr;
+        app.with_device(|d| d.set_v6_own_addr(v6_own_addr));
         // N11: egress FIRST (the selected transport), then the N13-D2 relay
         // carriers, then endpoints — a replayed endpoint fires its handshake,
         // which must leave via the path `dispatch` selects. A stale buffered
@@ -4688,6 +5654,96 @@ impl WgPeerApplier for WgDeviceFeed {
         }
     }
 
+    /// S1-b: buffer/forward the generation submission (the map normally
+    /// arrives before the fds, so a device-less feed must retain it for the
+    /// adoption replay).
+    fn begin_v6_generation(&self, gen: u64) {
+        let mut g = self.inner.lock_poison();
+        let ever_active = g.v6_ever_active;
+        g.v6_lifecycle = V6Lifecycle::Pending { gen, ever_active };
+        if let Some(d) = g.device.as_ref() {
+            d.begin_v6_generation(gen);
+        }
+    }
+
+    /// S1-b: apply the platform receipt against the device when one exists,
+    /// otherwise mirror the device's same-generation rule on the buffer (a
+    /// receipt cannot activate a generation no device was told about). The
+    /// buffered state follows a SUCCESSFUL confirmation so the adoption replay
+    /// restores an Active generation.
+    fn confirm_v6_generation(&self, gen: u64) -> bool {
+        let mut g = self.inner.lock_poison();
+        let confirmed = match g.device.as_ref() {
+            Some(d) => d.confirm_v6_generation(gen),
+            None => match g.v6_lifecycle {
+                V6Lifecycle::Pending { gen: pending, .. } if pending == gen => true,
+                V6Lifecycle::Active { gen: active } if active == gen => true,
+                _ => false,
+            },
+        };
+        if confirmed {
+            g.v6_lifecycle = V6Lifecycle::Active { gen };
+            g.v6_ever_active = true;
+        }
+        confirmed
+    }
+
+    /// S1-b: retire the generation (device first — it owns the log line —
+    /// then the buffer; an already-retired / never-enabled buffer is a no-op,
+    /// exactly like the device).
+    fn retire_v6_generation(&self, reason: &str) {
+        let mut g = self.inner.lock_poison();
+        let next = g.v6_lifecycle.retire();
+        if let Some(d) = g.device.as_ref() {
+            d.retire_v6_generation(reason);
+        }
+        if next.is_some() {
+            g.v6_lifecycle = V6Lifecycle::Retired;
+        }
+        // S4-d: a retired generation has no address / capture window to replay
+        // into a device built later.
+        g.v6_own_addr = None;
+    }
+
+    /// S4-d: buffer/forward OUR v6 overlay address (the map normally arrives
+    /// before the fds, so the adopted device must still learn it).
+    fn set_v6_own_addr(&self, addr: Option<Ipv6Addr>) {
+        let mut g = self.inner.lock_poison();
+        g.v6_own_addr = addr;
+        if let Some(d) = g.device.as_ref() {
+            d.set_v6_own_addr(addr);
+        }
+    }
+
+    /// S4-d: the live device's self-check state; before adoption the buffered
+    /// generation still answers (its address and an empty window), so a shell
+    /// poll between the receipt and the fd feed never sees the off-state shape.
+    fn v6_self_check_snapshot(&self) -> Option<V6SelfCheckState> {
+        let g = self.inner.lock_poison();
+        if let Some(d) = g.device.as_ref() {
+            return d.v6_self_check_snapshot();
+        }
+        g.v6_lifecycle.gen()?;
+        Some(V6SelfCheckState {
+            dst: None,
+            count: 0,
+            own_v6: g.v6_own_addr,
+            addr_seen: None,
+            targets: Vec::new(),
+            probe_unavailable: None,
+        })
+    }
+
+    /// S4-d: the probe needs the device that records the capture window — no
+    /// device means "no v6 data plane", never a silently dropped probe.
+    fn v6_probe_send(&self, targets: &[Ipv6Addr]) -> ProbeSendResult {
+        let g = self.inner.lock_poison();
+        match g.device.as_ref() {
+            Some(d) => d.v6_probe_send(targets),
+            None => ProbeSendResult::unavailable("no-v6-dataplane", targets),
+        }
+    }
+
     fn clear(&self) {
         let mut g = self.inner.lock_poison();
         // full stop semantics: buffers, endpoints, egress, carriers, fed fds
@@ -4700,6 +5756,12 @@ impl WgPeerApplier for WgDeviceFeed {
         g.egress.clear();
         g.carriers.clear();
         g.managed_routes.clear();
+        // S1-b: a stopped connection is a fresh generation universe — the next
+        // device starts NeverEnabled (the stop path already retired the live
+        // generation on the old device before clearing it).
+        g.v6_lifecycle = V6Lifecycle::NeverEnabled;
+        g.v6_ever_active = false;
+        g.v6_own_addr = None;
         // STAGE 3: the device (and its socket) goes; the mux that read it is gone
         // too, so a device rebuilt by a later feed pair reads for itself again
         // until the shell arms a fresh mux over it.
@@ -4933,7 +5995,7 @@ impl WgPeerApplier for WgDeviceFeed {
             ..WgDataplaneStatus::default()
         };
         if let Some(d) = g.device.as_ref() {
-            let (ready, sessions, peers, stats) = d.with_device(|dev| {
+            let (ready, sessions, peers, stats, v6_active) = d.with_device(|dev| {
                 // N13-D1: ONE peer snapshot — the aggregate count and the
                 // per-peer attribution are read from the same view, so they
                 // can never disagree in one document.
@@ -4942,7 +6004,16 @@ impl WgPeerApplier for WgDeviceFeed {
                     .iter()
                     .filter(|p| p.session_established && !p.expired)
                     .count();
-                (dev.tunnel_ready(), sessions, peers, dev.stats())
+                // S4: the v6 capture self-check readout is only exposed while
+                // the applied generation is Active (never for NeverEnabled or
+                // Retired, even though the raw counters keep their last value).
+                (
+                    dev.tunnel_ready(),
+                    sessions,
+                    peers,
+                    dev.stats(),
+                    dev.v6_forwarding_active(),
+                )
             });
             st.ready = ready;
             st.peers_with_session = sessions;
@@ -4960,6 +6031,10 @@ impl WgPeerApplier for WgDeviceFeed {
             st.carrier_rejects = stats.carrier_rejects;
             st.carrier_takeovers = stats.carrier_takeovers;
             st.direct_restores = stats.direct_restores;
+            if v6_active {
+                st.v6_no_route_last_dst = stats.v6_no_route_last_dst;
+                st.v6_no_route_count = stats.v6_no_route_count;
+            }
         }
         Some(st)
     }
@@ -4985,7 +6060,7 @@ mod feed_tests {
     fn peer_entry(key: &str, addr: [u8; 4]) -> crate::connector::WgPeerEntry {
         crate::connector::WgPeerEntry {
             pub_key_b64: key.to_string(),
-            allowed_ips: vec![config::Route { addr, prefix_len: 32 }],
+            allowed_ips: vec![config::Route::new_v4(addr, 32).expect("valid v4 test route")],
         }
     }
 
@@ -5869,19 +6944,45 @@ mod route_overlay_tests {
     fn peer_entry(key: &str, addr: [u8; 4]) -> crate::connector::WgPeerEntry {
         crate::connector::WgPeerEntry {
             pub_key_b64: key.to_string(),
-            allowed_ips: vec![config::Route { addr, prefix_len: 32 }],
+            allowed_ips: vec![config::Route::new_v4(addr, 32).expect("valid v4 test route")],
         }
     }
 
     fn lan_route(peer: &str, metric: i64) -> ManagedRoute {
         ManagedRoute {
             id: format!("r-lan-{peer}"),
-            network: config::Route { addr: LAN_NET.0, prefix_len: LAN_NET.1 },
+            network: config::Route::new_v4(LAN_NET.0, LAN_NET.1).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-lan".into(),
             network_type: 1,
             peer: peer.into(),
             metric,
+            masquerade: true,
+            keep_route: false,
+            skip_auto_apply: false,
+        }
+    }
+
+    fn v6_octets(text: &str) -> [u8; 16] {
+        text.parse::<std::net::Ipv6Addr>().expect("valid v6 literal").octets()
+    }
+
+    fn v6_managed_route(
+        id: &str,
+        net_id: &str,
+        network: &str,
+        prefix_len: u8,
+        peer: &str,
+    ) -> ManagedRoute {
+        ManagedRoute {
+            id: id.into(),
+            network: config::Route::new_v6(v6_octets(network), prefix_len)
+                .expect("valid v6 test prefix"),
+            domains: vec![],
+            net_id: net_id.into(),
+            network_type: 2,
+            peer: peer.into(),
+            metric: 10,
             masquerade: true,
             keep_route: false,
             skip_auto_apply: false,
@@ -5952,6 +7053,93 @@ mod route_overlay_tests {
             // the map /32s survive the overlay removal untouched
             let a = d.peers.iter().position(|p| p.key_b64 == key_a).expect("peer a");
             assert_eq!(d.peers[a].allowed_ips, vec![([100, 108, 1, 1], 32)]);
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// S1 migration of the S0 boundary test (design §4 S1): v6 allowed-ips and
+    /// v6 managed routes now ENTER the dedicated v6 tables — never an Err, the
+    /// same batch's v4 entries still apply, and the S0-only
+    /// `v6_unroutable_drops` filter counter stays at 0.
+    #[test]
+    fn v6_entries_enter_the_v6_table_and_keep_the_v4_entries() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key = key32(0x33);
+        // ONE peer carrying a v4 /32 AND a v6 /128: the batch must succeed,
+        // the v4 entry lands in the v4 table, the v6 entry in the v6 table.
+        slot.apply_peers(&[
+            crate::connector::WgPeerEntry {
+                pub_key_b64: key.clone(),
+                allowed_ips: vec![
+                    config::Route::new_v4([100, 108, 1, 1], 32).expect("v4 host"),
+                    config::Route::new_v6(v6_octets("fd00::1"), 128).expect("v6 /128"),
+                ],
+            },
+            peer_entry(&key32(0x44), [100, 108, 2, 2]),
+        ])
+        .expect("a v6 allowed-ip must never fail the peer batch");
+        slot.with_device(|d| {
+            let peers = d.peers();
+            assert_eq!(peers.len(), 2, "both peers are registered");
+            let peer = peers.iter().find(|p| p.pub_key_b64 == key).expect("the mixed peer");
+            assert_eq!(peer.allowed_ips, vec![([100, 108, 1, 1], 32)], "the v4 entry survives");
+            assert_eq!(
+                peer.allowed_ips_v6,
+                vec![(v6_octets("fd00::1"), 128)],
+                "the v6 entry enters the v6 table"
+            );
+            assert!(
+                peers.iter().all(|p| p.allowed_ips.iter().all(|(_, plen)| *plen <= 32)),
+                "the v4 table still carries only v4 prefixes"
+            );
+            assert_eq!(
+                d.stats().v6_unroutable_drops,
+                0,
+                "S1: nothing is filtered at the WG boundary any more (S0-only counter)"
+            );
+        })
+        .expect("device");
+
+        // Managed routes: both v6 rows enter the dual-family table and are
+        // selected onto the peer's v6 overlay; the v4 LAN route still applies.
+        slot.apply_managed_routes(&[
+            v6_managed_route("r-v6-lan", "net-v6", "fd00::", 8, &key),
+            v6_managed_route("r-v6-default", "net-v6-d", "::", 0, &key),
+            lan_route(&key, 10),
+        ])
+        .expect("v6 managed routes must never fail the route batch");
+        slot.with_device(|d| {
+            // The public/status accessor stays an IPv4 projection in S1.
+            assert_eq!(d.managed_route_selections(), vec![(LAN_NET, Some(key.clone()))]);
+            assert!(d.route([192, 168, 50, 1]).is_some(), "the v4 managed route still applies");
+            let peer = d
+                .peers()
+                .into_iter()
+                .find(|p| p.pub_key_b64 == key)
+                .expect("the routing peer");
+            assert!(
+                peer.allowed_ips_v6.contains(&(v6_octets("fd00::"), 8)),
+                "the selected v6 subnet lands in the v6 overlay: {:?}",
+                peer.allowed_ips_v6
+            );
+            assert!(
+                peer.allowed_ips_v6.contains(&(v6_octets("::"), 0)),
+                "::/0 is a legal v6 managed net (pairing is S2): {:?}",
+                peer.allowed_ips_v6
+            );
+            // LPM is family-separated: the /128 host wins over ::/0.
+            let host = d.route_v6(v6_octets("fd00::1")).expect("v6 host route");
+            assert_eq!(d.peers[host].key_b64, key);
+            let other = d.route_v6(v6_octets("2001:db8::1")).expect("v6 default route");
+            assert_eq!(d.peers[other].key_b64, key);
+            assert_eq!(
+                d.stats().v6_unroutable_drops,
+                0,
+                "S1: the managed-route boundary no longer filters v6 rows"
+            );
         })
         .expect("device");
         for fd in [wg_raw, tun_raw, tun_end] {
@@ -6593,17 +7781,1016 @@ mod route_overlay_tests {
     /// an empty candidate renders `peer=none` (never a bare `peer=`).
     #[test]
     fn route_peer_line_names_net_peer_and_reason() {
+        let lan = config::Route::new_v4(LAN_NET.0, LAN_NET.1).expect("valid v4 net");
         assert_eq!(
-            route_peer_line(LAN_NET, Some("FyLw4PSBg1hjr+9/x0="), Some(10), true, "session-expired"),
+            route_peer_line(lan, Some("FyLw4PSBg1hjr+9/x0="), Some(10), true, "session-expired"),
             "N6_WG_DEVICE|route-peer|net=192.168.50.0/24|peer=FyLw4PSBg1hjr+9/x0=|metric=10|live=true|reason=session-expired"
         );
         assert_eq!(
-            route_peer_line(LAN_NET, None, None, false, "routes-updated"),
+            route_peer_line(lan, None, None, false, "routes-updated"),
             "N6_WG_DEVICE|route-peer|net=192.168.50.0/24|peer=none|metric=none|live=false|reason=routes-updated"
         );
         assert_eq!(
-            route_selection_line(LAN_NET, Some("FyLw4PSBg1hjr+9/x0="), Some(10), false, "routes-updated"),
+            route_selection_line(lan, Some("FyLw4PSBg1hjr+9/x0="), Some(10), false, "routes-updated"),
             "N6_WG_DEVICE|route-selection|net=192.168.50.0/24|peer=FyLw4PSBg1hjr+9/x0=|metric=10|live=false|reason=routes-updated"
+        );
+        // S1 v6 rendering: the same line, per-family Display (v4 above is
+        // byte-identical to HEAD).
+        let v6 = config::Route::new_v6(v6_octets("fd2a:85e7:f05b:9218::"), 64)
+            .expect("valid v6 net");
+        assert_eq!(
+            route_peer_line(v6, None, None, false, "routes-updated"),
+            "N6_WG_DEVICE|route-peer|net=fd2a:85e7:f05b:9218::/64|peer=none|metric=none|live=false|reason=routes-updated"
+        );
+    }
+
+    // ---- S1 data plane: v6 helpers, LPM, outbound dispatch, inbound gate ----
+
+    /// One IPv6/UDP frame (40-byte fixed header + UDP + payload).
+    fn ipv6_udp_frame(dst: [u8; 16]) -> Vec<u8> {
+        let payload = b"v6-probe";
+        let src = v6_octets("fd00::99");
+        let mut f = Vec::with_capacity(48 + payload.len());
+        // Version 6 / traffic class / flow label (4 bytes).
+        f.extend_from_slice(&[0x60, 0, 0, 0]);
+        f.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f.push(17); // next header: UDP
+        f.push(64); // hop limit
+        f.extend_from_slice(&src);
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&40000u16.to_be_bytes());
+        f.extend_from_slice(&8080u16.to_be_bytes());
+        f.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(payload);
+        f
+    }
+
+    fn v6_peer(key: &str, nets: &[([u8; 16], u8)]) -> crate::connector::WgPeerEntry {
+        crate::connector::WgPeerEntry {
+            pub_key_b64: key.to_string(),
+            allowed_ips: nets
+                .iter()
+                .map(|&(a, plen)| config::Route::new_v6(a, plen).expect("valid v6 test prefix"))
+                .collect(),
+        }
+    }
+
+    /// One IPv6 frame carrying an ICMPv6 message of `icmp_type` to `dst`
+    /// (next header 58; the body follows the 4-byte ICMPv6 header).
+    fn icmp6_frame(icmp_type: u8, dst: [u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(44 + body.len());
+        f.extend_from_slice(&[0x60, 0, 0, 0]);
+        f.extend_from_slice(&((4 + body.len()) as u16).to_be_bytes());
+        f.push(58); // ICMPv6
+        f.push(64);
+        f.extend_from_slice(&v6_octets("fd2a:85e7:f05b:9218::1"));
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&[icmp_type, 0, 0, 0]); // type / code / checksum
+        f.extend_from_slice(body);
+        f
+    }
+
+    /// The same frame behind ONE 8-byte hop-by-hop options header (next
+    /// header 0 at the IPv6 header, ICMPv6 at the hop-by-hop next-header).
+    fn icmp6_frame_with_hbh(icmp_type: u8, dst: [u8; 16], body: &[u8]) -> Vec<u8> {
+        let inner = icmp6_frame(icmp_type, dst, body);
+        let mut f = Vec::with_capacity(inner.len() + 8);
+        let mut hdr = inner[..40].to_vec();
+        hdr[6] = 0; // hop-by-hop
+        hdr[4..6].copy_from_slice(&((8 + inner.len() - 40) as u16).to_be_bytes());
+        f.extend_from_slice(&hdr);
+        f.extend_from_slice(&[58, 0, 0, 0, 0, 0, 0, 0]); // next=ICMPv6, len=0
+        f.extend_from_slice(&inner[40..]);
+        f
+    }
+
+    /// One MLDv2 multicast-address record (RFC 3810 §5.2.1 layout).
+    fn mld_record(
+        record_type: u8,
+        aux_len_units: u8,
+        sources: &[[u8; 16]],
+        mcast: [u8; 16],
+        aux: &[u8],
+    ) -> Vec<u8> {
+        let mut r = Vec::with_capacity(20 + 16 * sources.len() + aux.len());
+        r.push(record_type);
+        r.push(aux_len_units);
+        r.extend_from_slice(&(sources.len() as u16).to_be_bytes());
+        r.extend_from_slice(&mcast);
+        for source in sources {
+            r.extend_from_slice(source);
+        }
+        r.extend_from_slice(aux);
+        r
+    }
+
+    /// Test carrier that records every encapsulated datagram handed to it.
+    struct RecordingCarrier {
+        seen: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl RecordingCarrier {
+        fn new() -> Arc<RecordingCarrier> {
+            Arc::new(RecordingCarrier { seen: Mutex::new(Vec::new()) })
+        }
+
+        fn count(&self) -> usize {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    impl WgEgressCarrier for RecordingCarrier {
+        fn send_datagram(&self, datagram: &[u8]) -> Result<(), String> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(datagram.to_vec());
+            Ok(())
+        }
+
+        fn kind(&self) -> &'static str {
+            "recording-carrier"
+        }
+    }
+
+    fn tun_read(fd: i32) -> Option<Vec<u8>> {
+        let (ret, _e, rev) = sys::poll1(fd, sys::POLLIN, 0);
+        if ret <= 0 || (rev & sys::POLLIN) == 0 {
+            return None;
+        }
+        let mut buf = [0u8; 2048];
+        let (n, e) = sys::read_fd(fd, &mut buf);
+        assert!(n > 0, "TUN-side test read errno={e}");
+        Some(buf[..n as usize].to_vec())
+    }
+
+    #[test]
+    fn mask_v6_and_prefix_match_cover_the_family_boundaries() {
+        let a = v6_octets("fd2a:85e7:f05b:9218:1:2:3:4");
+        assert_eq!(mask_v6(a, 0), [0u8; 16], "/0 masks everything");
+        assert_eq!(mask_v6(a, 128), a, "/128 masks nothing");
+        assert_eq!(mask_v6(a, 64), v6_octets("fd2a:85e7:f05b:9218::"));
+        // /57 = seven whole bytes + the top bit of byte 7 (non-byte-aligned).
+        let m57 = mask_v6(a, 57);
+        assert_eq!(&m57[..7], &a[..7]);
+        assert_eq!(m57[7], a[7] & 0x80);
+        assert!(m57[8..].iter().all(|&b| b == 0));
+        assert!(prefix_match_v6(a, m57, 57));
+        assert!(!prefix_match_v6(v6_octets("fd2a:85e7:f05b:9300::"), m57, 57));
+        // /0 matches any destination; /128 is exact.
+        assert!(prefix_match_v6(a, [0u8; 16], 0));
+        assert!(prefix_match_v6(a, a, 128));
+        assert!(!prefix_match_v6(a, v6_octets("fd2a:85e7:f05b:9218:1:2:3:5"), 128));
+    }
+
+    #[test]
+    fn route_v6_is_longest_prefix_with_registration_order_ties() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_default = key32(0x01);
+        let key_slash64 = key32(0x02);
+        let key_slash128 = key32(0x03);
+        let key_tie_first = key32(0x04);
+        let key_tie_second = key32(0x05);
+        slot.apply_peers(&[
+            v6_peer(&key_default, &[(v6_octets("::"), 0)]),
+            v6_peer(&key_slash64, &[(v6_octets("fd00:1::"), 64)]),
+            v6_peer(&key_slash128, &[(v6_octets("fd00:1::7"), 128)]),
+            v6_peer(&key_tie_first, &[(v6_octets("fd00:2::"), 64)]),
+            v6_peer(&key_tie_second, &[(v6_octets("fd00:2::"), 64)]),
+        ])
+        .expect("v6 peers register");
+        slot.with_device(|d| {
+            let at = |dst: &str| {
+                let idx = d.route_v6(v6_octets(dst)).expect("v6 destination must route");
+                d.peers[idx].key_b64.clone()
+            };
+            assert_eq!(at("2001:db8::1"), key_default, "only ::/0 matches");
+            assert_eq!(at("fd00:1::7"), key_slash128, "/128 beats /64 and /0");
+            assert_eq!(at("fd00:1::8"), key_slash64, "/64 beats /0");
+            assert_eq!(
+                at("fd00:2::1"),
+                key_tie_first,
+                "same-length tie keeps the earlier-registered peer"
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn ipv6_dst_reads_the_header_safely() {
+        assert_eq!(ipv6_dst(&[]), None, "empty frame: no index, no panic");
+        assert_eq!(ipv6_dst(&[0x60; 39]), None, "short v6 header");
+        assert_eq!(ipv6_dst(&[0x70; 40]), None, "version 7 is not IPv6");
+        let dst = v6_octets("fd00::1");
+        let mut frame = [0u8; 40];
+        frame[0] = 0x60;
+        frame[24..40].copy_from_slice(&dst);
+        assert_eq!(ipv6_dst(&frame), Some(dst));
+    }
+
+    #[test]
+    fn ipv6_outbound_lifecycle_policy_and_dispatch() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key_a = key32(0x11);
+        let key_b = key32(0x22);
+        slot.apply_peers(&[
+            v6_peer(&key_a, &[(v6_octets("fd00:1::"), 64)]),
+            v6_peer(&key_b, &[(v6_octets("fd00:2::"), 64)]),
+        ])
+        .expect("v6 peers register");
+        let carrier_a = RecordingCarrier::new();
+        let carrier_b = RecordingCarrier::new();
+        slot.with_device(|d| {
+            d.set_carrier(&key_a, carrier_a.clone()).expect("carrier a");
+            d.set_carrier(&key_b, carrier_b.clone()).expect("carrier b");
+            // NeverEnabled: today's rule, short-frame drop, nothing sent.
+            let short0 = d.stats().short_frame_drops;
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("fd00:1::5")), 1_000));
+            assert_eq!(d.stats().short_frame_drops, short0 + 1);
+            assert_eq!(d.stats().no_route_drops, 0);
+            assert_eq!(d.stats().ipv6_link_local_drops, 0);
+            assert_eq!(carrier_a.count() + carrier_b.count(), 0);
+
+            // Active: the frame routes to the peer whose /64 contains it.
+            d.set_v6_lifecycle(V6Lifecycle::Active { gen: 1 });
+            assert!(d.send_from_tun(&ipv6_udp_frame(v6_octets("fd00:1::5")), 1_000));
+            assert_eq!(carrier_a.count(), 1, "the frame leaves via peer A");
+            assert_eq!(carrier_b.count(), 0, "peer B must not receive it");
+            assert_eq!(d.stats().short_frame_drops, short0 + 1, "no extra short drop");
+
+            // 20-byte v6 frames stay short in EVERY state (T0 Q8).
+            for state in [
+                V6Lifecycle::NeverEnabled,
+                V6Lifecycle::Active { gen: 2 },
+                V6Lifecycle::Retired,
+            ] {
+                d.set_v6_lifecycle(state);
+                let before = d.stats().short_frame_drops;
+                assert!(!d.send_from_tun(&[0x60; 20], 1_000));
+                assert_eq!(d.stats().short_frame_drops, before + 1, "{state:?}");
+            }
+
+            // Active no-route: an unmatchable v6 destination.
+            d.set_v6_lifecycle(V6Lifecycle::Active { gen: 3 });
+            let no_route0 = d.stats().no_route_drops;
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("2001:db8::1")), 1_000));
+            assert_eq!(d.stats().no_route_drops, no_route0 + 1);
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn ipv6_outbound_destination_policy_drops_link_local_multicast_and_reserved() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key = key32(0x33);
+        // A /0 would match every destination, so only the policy can drop it.
+        slot.apply_peers(&[v6_peer(&key, &[(v6_octets("::"), 0)])])
+            .expect("v6 peer registers");
+        let carrier = RecordingCarrier::new();
+        slot.with_device(|d| {
+            d.set_carrier(&key, carrier.clone()).expect("carrier");
+            d.set_v6_lifecycle(V6Lifecycle::Active { gen: 1 });
+            let dsts = [
+                "fe80::1",
+                "ff02::1",
+                "::",
+                "::1",
+                "fec0::1",
+                "::ffff:10.0.0.1",
+            ];
+            for text in dsts {
+                let before = d.stats().ipv6_link_local_drops;
+                assert!(
+                    !d.send_from_tun(&ipv6_udp_frame(v6_octets(text)), 1_000),
+                    "{text} must be refused"
+                );
+                assert_eq!(
+                    d.stats().ipv6_link_local_drops,
+                    before + 1,
+                    "{text} must count as a destination-policy drop"
+                );
+                assert_eq!(carrier.count(), 0, "nothing may be encapsulated for {text}");
+            }
+            assert_eq!(d.stats().no_route_drops, 0, "policy drops are not no-route drops");
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// S4 (v6 capture self-check): a v6 frame dropped with no route records its
+    /// destination + a per-generation count; the two status keys appear ONLY
+    /// while the lifecycle is Active and at least one drop happened, and a new
+    /// generation starts a fresh capture window. NeverEnabled / Retired never
+    /// expose the keys (off-state JSON stays byte-identical).
+    #[test]
+    fn v6_no_route_capture_is_per_generation_and_only_visible_while_active() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key = key32(0x55);
+        slot.apply_peers(&[v6_peer(&key, &[(v6_octets("fd00:1::"), 64)])])
+            .expect("v6 peer registers");
+        let dst = v6_octets("2001:db8::1");
+        let off_json = slot.dataplane_status().expect("status").to_json();
+        assert!(!off_json.contains("v6_no_route"), "{off_json}");
+
+        // NeverEnabled: a v6 frame is TODAY'S short-frame drop, no capture.
+        slot.with_device(|d| {
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("2001:db8::9")), 1_000));
+            assert_eq!(d.stats().v6_no_route_count, 0);
+            assert!(d.stats().v6_no_route_last_dst.is_none());
+        })
+        .expect("device");
+        let json = slot.dataplane_status().expect("status").to_json();
+        assert!(!json.contains("v6_no_route"), "NeverEnabled hides the keys: {json}");
+
+        // Active generation 1: the no-route drop is recorded and exported.
+        slot.with_device(|d| {
+            d.begin_v6_generation(1);
+            assert!(d.confirm_v6_generation(1));
+            assert!(!d.send_from_tun(&ipv6_udp_frame(dst), 1_000));
+            assert_eq!(d.stats().v6_no_route_last_dst, Some(Ipv6Addr::from(dst)));
+            assert_eq!(d.stats().v6_no_route_count, 1);
+        })
+        .expect("device");
+        let json = slot.dataplane_status().expect("status").to_json();
+        assert!(
+            json.contains(
+                "\"v6_no_route_last_dst\":\"2001:db8::1\",\"v6_no_route_count\":1"
+            ),
+            "{json}"
+        );
+
+        // A new generation resets the window; Active with no drop exports
+        // NEITHER key (the "not happened" state has no destination to name).
+        slot.with_device(|d| {
+            d.begin_v6_generation(2);
+            assert!(d.confirm_v6_generation(2));
+            assert_eq!(d.stats().v6_no_route_count, 0);
+            assert!(d.stats().v6_no_route_last_dst.is_none());
+        })
+        .expect("device");
+        let json = slot.dataplane_status().expect("status").to_json();
+        assert!(!json.contains("v6_no_route"), "Active without a drop: {json}");
+
+        // A fresh drop in generation 2 is captured again.
+        slot.with_device(|d| {
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("2001:db8::2")), 1_001));
+            assert_eq!(d.stats().v6_no_route_count, 1);
+        })
+        .expect("device");
+        let json = slot.dataplane_status().expect("status").to_json();
+        assert!(json.contains("\"v6_no_route_last_dst\":\"2001:db8::2\""), "{json}");
+
+        // Retired: the raw counters stay, the status keys do NOT.
+        slot.with_device(|d| d.retire_v6_generation("test-retire")).expect("device");
+        let json = slot.dataplane_status().expect("status").to_json();
+        assert!(!json.contains("v6_no_route"), "Retired hides the keys: {json}");
+
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    // -- S4-d: CORE-side v6 capture self-check ------------------------------
+
+    /// Signal 1: DAD Neighbor Solicitation / MLDv2 report parsing. The
+    /// solicited-node match is what makes the evidence about OUR address; an
+    /// NS to any other group, an NA, a UDP frame or a truncated frame is not.
+    #[test]
+    fn kernel_address_evidence_requires_our_solicited_node_destination() {
+        use std::net::Ipv6Addr;
+        // Low 24 bits 0xbc/0xde/0xf0 span all three trailing octets.
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218:1234:5678:9abc:def0"
+            .parse()
+            .expect("v6");
+        let own_octets = own.octets();
+        let solicited = v6_solicited_node(&own_octets);
+        assert_eq!(
+            Ipv6Addr::from(solicited),
+            "ff02::1:ffbc:def0".parse::<Ipv6Addr>().expect("v6"),
+            "ff02::1:ff + the low 24 bits"
+        );
+
+        let ns_body = [0u8; 20]; // reserved(4) + target(16)
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(135, solicited, &ns_body), own_octets),
+            Some("dad-ns")
+        );
+        // ...behind a hop-by-hop options header as well.
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame_with_hbh(135, solicited, &ns_body), own_octets),
+            Some("dad-ns")
+        );
+        // An NS for a DIFFERENT address's solicited-node is not our evidence.
+        let other = v6_solicited_node(&v6_octets("fd2a:85e7:f05b:9218::77"));
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(135, other, &ns_body), own_octets),
+            None
+        );
+        // Neighbor Advertisement / echo request are not address evidence.
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(136, solicited, &ns_body), own_octets),
+            None
+        );
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(128, solicited, &ns_body), own_octets),
+            None
+        );
+        // A UDP frame (next header 17) never enters the ICMPv6 branch.
+        assert_eq!(
+            v6_kernel_addr_seen(&ipv6_udp_frame(solicited), own_octets),
+            None
+        );
+        // Non-IPv6 / truncated frames answer None, never a guess.
+        assert_eq!(v6_kernel_addr_seen(&[], own_octets), None);
+        assert_eq!(v6_kernel_addr_seen(&[0x60; 39], own_octets), None);
+        let ns = icmp6_frame(135, solicited, &ns_body);
+        // Cut INSIDE the ICMPv6 header (the IPv6 header alone is not a frame).
+        assert_eq!(v6_kernel_addr_seen(&ns[..42], own_octets), None);
+        let mut v4 = ns.clone();
+        v4[0] = 0x40;
+        assert_eq!(v6_kernel_addr_seen(&v4, own_octets), None);
+        // Fragment (44) and AH (51) are not followed.
+        let mut frag = ns.clone();
+        frag[6] = 44;
+        assert_eq!(v6_kernel_addr_seen(&frag, own_octets), None);
+        let mut ah = ns;
+        ah[6] = 51;
+        assert_eq!(v6_kernel_addr_seen(&ah, own_octets), None);
+    }
+
+    /// Signal 1: the MLDv2 report parser walks EVERY record (single record,
+    /// multiple records, `n_srcs > 0`, `aux_len > 0`) and matches only OUR
+    /// solicited-node group; the report's own destination (`ff02::16`) is not
+    /// what is matched.
+    #[test]
+    fn kernel_address_evidence_parses_mldv2_records() {
+        use std::net::Ipv6Addr;
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218:1234:5678:9abc:def0"
+            .parse()
+            .expect("v6");
+        let own_octets = own.octets();
+        let solicited = v6_solicited_node(&own_octets);
+        let mld_dst = v6_octets("ff02::16");
+        let other_group = v6_octets("ff02::1:ff00:1");
+        let some_source = v6_octets("fd2a:85e7:f05b:9218::9");
+
+        // One record, ours.
+        let mut body = vec![0, 0, 0, 1];
+        body.extend_from_slice(&mld_record(1, 0, &[], solicited, &[]));
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(143, mld_dst, &body), own_octets),
+            Some("mld")
+        );
+
+        // Multiple records: a foreign group (with a source list) first, ours
+        // last with auxiliary data — both skip lengths must be honoured.
+        let mut body = vec![0, 0, 0, 2];
+        body.extend_from_slice(&mld_record(1, 0, &[some_source], other_group, &[]));
+        body.extend_from_slice(&mld_record(2, 2, &[], solicited, &[0u8; 8]));
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(143, mld_dst, &body), own_octets),
+            Some("mld")
+        );
+
+        // A report about OTHER groups only is no evidence about our address.
+        let mut body = vec![0, 0, 0, 2];
+        body.extend_from_slice(&mld_record(1, 0, &[], other_group, &[]));
+        body.extend_from_slice(&mld_record(2, 2, &[some_source], other_group, &[0u8; 8]));
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(143, mld_dst, &body), own_octets),
+            None
+        );
+
+        // A truncated record (the record count promises more than the frame
+        // carries) is refused, and the record's own body must not be read past
+        // the end.
+        let mut body = vec![0, 0, 0, 2];
+        body.extend_from_slice(&mld_record(1, 0, &[], other_group, &[]));
+        body.extend_from_slice(&mld_record(1, 0, &[], solicited, &[])[..10]);
+        assert_eq!(
+            v6_kernel_addr_seen(&icmp6_frame(143, mld_dst, &body), own_octets),
+            None
+        );
+    }
+
+    /// Signal 2 + status: a probe target captured through the no-route branch
+    /// (`via="no-route"`), one through the NDP branch (`via="ndp"`), and one
+    /// that is never captured because no frame for it ever reached the TUN.
+    #[test]
+    fn v6_probe_targets_are_captured_by_no_route_and_ndp_only() {
+        use std::net::Ipv6Addr;
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218::2".parse().expect("v6");
+        let no_route = v6_octets("fd2a:85e7:f05b:9218::dead:beef");
+        let ndp = v6_octets("fd2a:85e7:f05b:9218::dead:beee");
+        let uncaptured = v6_octets("fd2a:85e7:f05b:9218::dead:bedd");
+        let stranger = v6_octets("fd2a:85e7:f05b:9218::dead:becf");
+        slot.with_device(|d| {
+            d.set_v6_lifecycle(V6Lifecycle::Active { gen: 1 });
+            d.set_v6_own_addr(Some(own));
+            d.v6_probe_register(&[
+                Ipv6Addr::from(no_route),
+                Ipv6Addr::from(ndp),
+                Ipv6Addr::from(uncaptured),
+            ]);
+
+            // The no-route branch: the target itself arrived from the kernel
+            // and has no route in THIS generation.
+            assert!(!d.send_from_tun(&ipv6_udp_frame(no_route), 1_000));
+            // The NDP branch: an NS for the target, destination = its
+            // solicited-node group.
+            let ns = icmp6_frame(135, v6_solicited_node(&ndp), &[0u8; 20]);
+            assert!(!d.send_from_tun(&ns, 1_001));
+            // A DIFFERENT solicited-node group must capture nothing.
+            let stranger_ns = icmp6_frame(135, v6_solicited_node(&stranger), &[0u8; 20]);
+            assert!(!d.send_from_tun(&stranger_ns, 1_002));
+            // A plain multicast frame to a captured target's group that is NOT
+            // an NS must not fabricate the NDP proof either.
+            let udp = ipv6_udp_frame(v6_solicited_node(&uncaptured));
+            assert!(!d.send_from_tun(&udp, 1_003));
+
+            let state = d.v6_self_check_state().expect("active generation");
+            let via = |octets: [u8; 16]| {
+                state
+                    .targets
+                    .iter()
+                    .find(|t| t.dst == Ipv6Addr::from(octets))
+                    .expect("target is in the window")
+                    .via
+            };
+            assert_eq!(via(no_route), Some("no-route"));
+            assert_eq!(via(ndp), Some("ndp"));
+            assert_eq!(via(uncaptured), None, "no frame proved this target");
+            assert_eq!(state.count, 1, "only the no-route branch counts a drop");
+            assert_eq!(state.dst, Some(Ipv6Addr::from(no_route)));
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// The window is PER GENERATION: `begin` clears the evidence and the
+    /// targets, `retire` clears the address too and hides the generation from
+    /// the readout.
+    #[test]
+    fn v6_self_check_window_is_per_generation_and_cleared_on_retire() {
+        use std::net::Ipv6Addr;
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218::2".parse().expect("v6");
+        let target = Ipv6Addr::from(v6_octets("fd2a:85e7:f05b:9218::dead:beef"));
+        slot.with_device(|d| {
+            // No generation yet: the off-state readout is None.
+            assert!(d.v6_self_check_state().is_none());
+
+            // Pending already carries the address and parses evidence (the
+            // MLDv2 reports arrive BEFORE the platform receipt).
+            d.begin_v6_generation(1);
+            d.set_v6_own_addr(Some(own));
+            let ns = icmp6_frame(135, v6_solicited_node(&own.octets()), &[0u8; 20]);
+            assert!(!d.send_from_tun(&ns, 1_000));
+            d.v6_probe_register(&[target]);
+            let state = d.v6_self_check_state().expect("pending generation");
+            assert_eq!(state.addr_seen, Some("dad-ns"));
+            assert_eq!(state.own_v6, Some(own));
+            assert_eq!(state.targets.len(), 1);
+
+            // A new generation starts a fresh window.
+            d.begin_v6_generation(2);
+            let state = d.v6_self_check_state().expect("pending generation 2");
+            assert_eq!(state.addr_seen, None);
+            assert!(state.targets.is_empty());
+            assert_eq!(state.own_v6, Some(own), "the address is per desired_cfg");
+
+            // Retire: the address goes, the generation disappears from the
+            // readout (the connector answers the pre-S4-d document again).
+            d.retire_v6_generation("test-retire");
+            assert!(d.v6_self_check_state().is_none());
+            assert!(!d.v6_forwarding_active());
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// The native probe never panics: on this host it may succeed (`::1` is a
+    /// valid UDP destination) or honestly report `unavailable`, and a repeat
+    /// call can never grow the capture window beyond the distinct targets.
+    #[test]
+    fn v6_probe_send_reports_sent_or_unavailable_without_panicking() {
+        use std::net::Ipv6Addr;
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218::2".parse().expect("v6");
+        let targets = [
+            Ipv6Addr::LOCALHOST,
+            "2001:db8::1".parse::<Ipv6Addr>().expect("v6"),
+        ];
+        slot.with_device(|d| {
+            d.begin_v6_generation(1);
+            d.set_v6_own_addr(Some(own));
+            let first = d.v6_probe_send(&targets);
+            assert_eq!(
+                first.sent.len() + first.failed.len(),
+                targets.len(),
+                "every target is accounted for"
+            );
+            match &first.unavailable {
+                Some(reason) => {
+                    assert!(!reason.is_empty(), "the reason must be diagnosable");
+                    assert!(first.sent.is_empty(), "nothing was sent");
+                    assert_eq!(first.failed.len(), targets.len());
+                    assert!(d
+                        .v6_self_check_state()
+                        .expect("generation")
+                        .probe_unavailable
+                        .is_some());
+                }
+                None => {
+                    assert!(!first.sent.is_empty(), "a usable socket sent something");
+                }
+            }
+            // A repeat call merges into the window (no duplicate entries).
+            let _ = d.v6_probe_send(&targets);
+            let state = d.v6_self_check_state().expect("generation");
+            assert!(
+                state.targets.len() <= targets.len(),
+                "the window never grows beyond the distinct targets: {:?}",
+                state.targets
+            );
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// The FEED seam bridges the S4-d calls to the live device (and answers the
+    /// buffered generation before adoption), so the connector never sees the
+    /// off-state shape while a generation exists.
+    #[test]
+    fn feed_bridges_the_self_check_state_and_probe_to_the_device() {
+        use std::net::Ipv6Addr;
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let own: Ipv6Addr = "fd2a:85e7:f05b:9218::2".parse().expect("v6");
+        let target = Ipv6Addr::from(v6_octets("fd2a:85e7:f05b:9218::dead:beef"));
+        assert!(slot.v6_self_check_snapshot().is_none(), "no generation, no readout");
+        slot.begin_v6_generation(1);
+        slot.set_v6_own_addr(Some(own));
+        let state = slot.v6_self_check_snapshot().expect("generation bridged to the device");
+        assert_eq!(state.own_v6, Some(own));
+        assert!(state.targets.is_empty());
+        let result = slot.v6_probe_send(&[target]);
+        assert_eq!(result.sent.len() + result.failed.len(), 1);
+        if result.unavailable.is_none() && result.sent.contains(&target) {
+            let state = slot.v6_self_check_snapshot().expect("generation");
+            assert!(state.targets.iter().any(|t| t.dst == target));
+        }
+
+        // A generation begun BEFORE the fds arrive still answers (buffered
+        // seam shape), so a shell poll between receipt and feed is not the
+        // off-state document.
+        let buffered = WgDeviceFeed::new(WgDeviceConfig::new(
+            base64::engine::general_purpose::STANDARD.encode([0xA6u8; 32]),
+        ));
+        buffered.begin_v6_generation(7);
+        buffered.set_v6_own_addr(Some(own));
+        let state = buffered.v6_self_check_snapshot().expect("buffered generation");
+        assert_eq!(state.own_v6, Some(own));
+        assert_eq!(state.count, 0);
+        assert!(state.targets.is_empty());
+
+        slot.retire_v6_generation("test-retire");
+        assert!(slot.v6_self_check_snapshot().is_none());
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn inbound_v6_is_written_when_never_enabled_or_active_and_refused_when_retired() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.apply_peers(&[peer_entry(&key32(0x44), [100, 108, 1, 1])])
+            .expect("peer registers");
+        let frame = ipv6_udp_frame(v6_octets("fd00::1"));
+        for state in [V6Lifecycle::NeverEnabled, V6Lifecycle::Active { gen: 1 }] {
+            slot.with_device(|d| {
+                d.set_v6_lifecycle(state);
+                let mut out = WgInbound::default();
+                d.process_outcome(
+                    0,
+                    OP_TUN_V6,
+                    &frame,
+                    InboundPath::Udp(([127, 0, 0, 1], 40000)),
+                    &mut out,
+                );
+                assert_eq!(out.wrote_tun, frame.len(), "{state:?} writes the v6 frame");
+            })
+            .expect("device");
+            assert_eq!(tun_read(tun_end).as_deref(), Some(frame.as_slice()), "{state:?}");
+        }
+        slot.with_device(|d| {
+            d.set_v6_lifecycle(V6Lifecycle::Retired);
+            let stale0 = d.stats().v6_stale_generation_drops;
+            let mut out = WgInbound::default();
+            d.process_outcome(
+                0,
+                OP_TUN_V6,
+                &frame,
+                InboundPath::Udp(([127, 0, 0, 1], 40000)),
+                &mut out,
+            );
+            assert_eq!(out.wrote_tun, 0, "a retired generation must not write the TUN");
+            assert_eq!(d.stats().v6_stale_generation_drops, stale0 + 1);
+        })
+        .expect("device");
+        assert!(tun_read(tun_end).is_none(), "nothing reached the retired TUN");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn v6_generation_machine_walks_begin_confirm_retire_and_back() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.with_device(|d| {
+            // NeverEnabled: the pre-v6 default.
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+            assert!(!d.v6_forwarding_active());
+
+            // NeverEnabled → Pending (never active yet).
+            d.begin_v6_generation(1);
+            assert_eq!(
+                d.v6_lifecycle(),
+                V6Lifecycle::Pending { gen: 1, ever_active: false }
+            );
+            assert!(!d.v6_forwarding_active(), "a pending generation never forwards");
+
+            // Pending → Active (same generation confirmed).
+            assert!(d.confirm_v6_generation(1));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Active { gen: 1 });
+            assert!(d.v6_forwarding_active());
+
+            // Duplicate confirmation: idempotent true, still Active.
+            assert!(d.confirm_v6_generation(1));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Active { gen: 1 });
+
+            // Active → Retired.
+            d.retire_v6_generation("test");
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Retired);
+            assert!(!d.v6_forwarding_active());
+
+            // Retired → Pending carries the "was active" marker.
+            d.begin_v6_generation(2);
+            assert_eq!(
+                d.v6_lifecycle(),
+                V6Lifecycle::Pending { gen: 2, ever_active: true }
+            );
+            // Pending → Active again on the NEW generation number.
+            assert!(d.confirm_v6_generation(2));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Active { gen: 2 });
+            assert!(d.v6_forwarding_active());
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn v6_confirm_rejects_mismatched_and_late_receipts_without_changing_state() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.with_device(|d| {
+            // NeverEnabled: no receipt can activate anything.
+            assert!(!d.confirm_v6_generation(1));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+
+            d.begin_v6_generation(1);
+            // Mismatched generation: refused, state untouched.
+            assert!(!d.confirm_v6_generation(2));
+            assert_eq!(
+                d.v6_lifecycle(),
+                V6Lifecycle::Pending { gen: 1, ever_active: false }
+            );
+            // The matching receipt still applies.
+            assert!(d.confirm_v6_generation(1));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Active { gen: 1 });
+
+            // Late receipt after retire: must NOT resurrect the generation.
+            d.retire_v6_generation("test");
+            assert!(!d.confirm_v6_generation(1));
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Retired);
+            assert!(!d.v6_forwarding_active());
+
+            // Old generation arriving while a NEW one is pending: refused.
+            d.begin_v6_generation(2);
+            assert!(!d.confirm_v6_generation(1));
+            assert_eq!(
+                d.v6_lifecycle(),
+                V6Lifecycle::Pending { gen: 2, ever_active: true }
+            );
+            assert!(d.confirm_v6_generation(2));
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn v6_retire_from_never_enabled_is_a_noop_and_repeats_are_silent() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.with_device(|d| {
+            // NeverEnabled: retire has nothing to retire (no state change).
+            d.retire_v6_generation("test");
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+            // A pending generation that was never active retires like any
+            // other — the number is invalidated, and inbound becomes refused.
+            d.begin_v6_generation(1);
+            d.retire_v6_generation("test");
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Retired);
+            // A repeated retire must not invent a generation to log.
+            d.retire_v6_generation("test");
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::Retired);
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn v6_generation_log_lines_are_pinned() {
+        assert_eq!(
+            v6_gen_begin_line(3, "never-enabled"),
+            "N6_WG_DEVICE|v6-gen|begin|gen=3|from=never-enabled"
+        );
+        assert_eq!(
+            v6_gen_begin_line(4, "retired"),
+            "N6_WG_DEVICE|v6-gen|begin|gen=4|from=retired"
+        );
+        assert_eq!(
+            v6_gen_applied_line(3),
+            "N6_WG_DEVICE|v6-gen|applied|gen=3"
+        );
+        assert_eq!(
+            v6_gen_receipt_stale_line(2, "active"),
+            "N6_WG_DEVICE|v6-gen|receipt-stale|gen=2|state=active"
+        );
+        assert_eq!(
+            v6_gen_receipt_stale_line(7, "pending"),
+            "N6_WG_DEVICE|v6-gen|receipt-stale|gen=7|state=pending"
+        );
+        assert_eq!(
+            v6_gen_retire_line(3, "v6-withdrawn"),
+            "N6_WG_DEVICE|v6-gen|retire|gen=3|reason=v6-withdrawn"
+        );
+        // State tokens cover all four states.
+        assert_eq!(V6Lifecycle::NeverEnabled.token(), "never-enabled");
+        assert_eq!(V6Lifecycle::Pending { gen: 1, ever_active: false }.token(), "pending");
+        assert_eq!(V6Lifecycle::Active { gen: 1 }.token(), "active");
+        assert_eq!(V6Lifecycle::Retired.token(), "retired");
+    }
+
+    /// S1-b: the Pending generation never forwards outbound (only Active
+    /// does), in BOTH the never-active and the previously-active shapes.
+    #[test]
+    fn ipv6_outbound_pending_generation_is_a_short_frame_drop() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key = key32(0x77);
+        slot.apply_peers(&[v6_peer(&key, &[(v6_octets("fd00:9::"), 64)])])
+            .expect("v6 peer registers");
+        let carrier = RecordingCarrier::new();
+        slot.with_device(|d| {
+            d.set_carrier(&key, carrier.clone()).expect("carrier");
+
+            // Pending, never active: outbound v6 stays a short-frame drop.
+            d.begin_v6_generation(1);
+            let short0 = d.stats().short_frame_drops;
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("fd00:9::5")), 1_000));
+            assert_eq!(d.stats().short_frame_drops, short0 + 1);
+            assert_eq!(carrier.count(), 0, "a pending generation must not encapsulate");
+
+            // Confirm, then retire, then begin a successor: the successor is
+            // Pending and must NOT forward either.
+            assert!(d.confirm_v6_generation(1));
+            d.retire_v6_generation("test");
+            d.begin_v6_generation(2);
+            let short1 = d.stats().short_frame_drops;
+            assert!(!d.send_from_tun(&ipv6_udp_frame(v6_octets("fd00:9::5")), 1_000));
+            assert_eq!(d.stats().short_frame_drops, short1 + 1);
+            assert_eq!(carrier.count(), 0);
+
+            // The same-generation confirm turns forwarding on.
+            assert!(d.confirm_v6_generation(2));
+            assert!(d.send_from_tun(&ipv6_udp_frame(v6_octets("fd00:9::5")), 1_000));
+            assert_eq!(carrier.count(), 1);
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    /// S1-b inbound rule: a Pending generation writes v6 to the TUN ONLY when
+    /// no generation was ever active (`ever_active == false`, the never-enabled
+    /// behaviour); the pending successor of an active generation REFUSES it.
+    #[test]
+    fn ipv6_pending_inbound_writes_only_before_ever_active() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.apply_peers(&[peer_entry(&key32(0x88), [100, 108, 1, 2])])
+            .expect("peer registers");
+        let frame = ipv6_udp_frame(v6_octets("fd00:9::1"));
+        let deliver = |d: &mut WgDevice| {
+            let mut out = WgInbound::default();
+            d.process_outcome(
+                0,
+                OP_TUN_V6,
+                &frame,
+                InboundPath::Udp(([127, 0, 0, 1], 40001)),
+                &mut out,
+            );
+            out.wrote_tun
+        };
+
+        // Pending, never active: today's write-through behaviour stands.
+        slot.with_device(|d| {
+            d.begin_v6_generation(1);
+            assert_eq!(deliver(d), frame.len(), "pending-never-active writes as before");
+        })
+        .expect("device");
+        assert_eq!(tun_read(tun_end).as_deref(), Some(frame.as_slice()));
+
+        // Active, then a successor Pending (ever_active = true): refused.
+        slot.with_device(|d| {
+            assert!(d.confirm_v6_generation(1));
+            d.retire_v6_generation("test");
+            d.begin_v6_generation(2);
+            let stale0 = d.stats().v6_stale_generation_drops;
+            assert_eq!(deliver(d), 0, "the pending successor of an active gen refuses v6");
+            assert_eq!(d.stats().v6_stale_generation_drops, stale0 + 1);
+        })
+        .expect("device");
+        assert!(tun_read(tun_end).is_none(), "nothing reached the TUN after retire");
+
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn v6_registration_rejects_prefixes_over_128_and_keeps_the_v4_error() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.with_device(|d| {
+            let mut spec = WgPeerSpec::new(key32(0x55), vec![]);
+            spec.allowed_ips_v6 = vec![(v6_octets("fd00::1"), 129)];
+            assert_eq!(
+                d.set_peers(&[spec], 0).expect_err("v6 /129 must be rejected"),
+                "wg-device-allowed-ip-prefix-invalid-v6 (/129)"
+            );
+            let v4 = WgPeerSpec::new(key32(0x56), vec![([10, 0, 0, 1], 33)]);
+            assert_eq!(
+                d.set_peers(&[v4], 0).expect_err("v4 /33 must stay rejected"),
+                "wg-device-allowed-ip-prefix-invalid (/33)"
+            );
+            assert_eq!(d.peer_count(), 0, "validation is all-or-nothing");
+        })
+        .expect("device");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn wg_peer_json_only_appends_allowed_ips_v6_when_non_empty() {
+        let mut p = WgPeerStatus {
+            pub_key_b64: "Zm9v".into(),
+            endpoint: None,
+            allowed_ips: vec![([10, 0, 0, 1], 32)],
+            allowed_ips_v6: vec![],
+            session_established: false,
+            expired: false,
+            last_handshake_s: -1,
+            egress_local: None,
+            carrier_attached: false,
+            on_carrier: false,
+            tx_bytes: 0,
+            rx_bytes: 0,
+        };
+        let v4_only = wg_peer_json(&p);
+        assert!(!v4_only.contains("allowed_ips_v6"), "{v4_only}");
+        assert!(v4_only.ends_with("\"rx_bytes\":0}"), "{v4_only}");
+        p.allowed_ips_v6 = vec![(v6_octets("fd00::1"), 128)];
+        let with_v6 = wg_peer_json(&p);
+        assert!(
+            with_v6.ends_with(",\"allowed_ips_v6\":[\"fd00::1/128\"]}"),
+            "the v6 key is tail-appended only when non-empty: {with_v6}"
         );
     }
 }
@@ -7204,7 +9391,7 @@ mod session_expiry_tests {
     fn lan_route(peer: &str, metric: i64) -> ManagedRoute {
         ManagedRoute {
             id: format!("r-lan-{metric}"),
-            network: config::Route { addr: LAN_NET.0, prefix_len: LAN_NET.1 },
+            network: config::Route::new_v4(LAN_NET.0, LAN_NET.1).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-lan".into(),
             network_type: 1,

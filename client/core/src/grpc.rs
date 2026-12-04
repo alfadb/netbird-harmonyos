@@ -115,6 +115,8 @@
 use crate::envelope::{EnvelopeKeyPair, EnvelopePublicKey};
 use crate::management::ManagementError;
 use prost::Message as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::Status;
 
@@ -250,7 +252,62 @@ pub struct PeerMeta {
     pub os_version: String,
     /// Client version (`netbirdVersion`, field 7).
     pub netbird_version: String,
+    /// S4 (design §3.6 / §7 D2): the IPv6 overlay capability switch,
+    /// `true` = IPv6 overlay OFF = do NOT advertise
+    /// `PeerCapabilityIPv6Overlay` (the omitted-config default).
+    ///
+    /// It is a SHARED live switch (every `PeerMeta` clone carries the same
+    /// `Arc`), so a runtime toggle
+    /// ([`crate::connector::ConnectorHandle::set_disable_ipv6`]) reaches the
+    /// NEXT Login / Sync first frame / SyncMeta without rebuilding the
+    /// session — H1's withdrawal discipline "撤宣告先于新 Sync" needs the
+    /// capability read at frame-build time, not a meta snapshot frozen at
+    /// connect time.
+    pub disable_ipv6: Ipv6CapabilitySwitch,
 }
+
+/// S4: the LIVE `disable_ipv6` switch shared by every [`PeerMeta`] clone.
+///
+/// `true` = IPv6 overlay OFF (no capability declaration, no `address_v6`
+/// request, no `-v6` exit rows). [`Default`] is `true`: an omitted config flag
+/// is the product default (T0 D2), so a meta built before S4 — or by a test
+/// that does not care — stays byte-identical on the wire.
+#[derive(Debug, Clone)]
+pub struct Ipv6CapabilitySwitch(Arc<AtomicBool>);
+
+impl Default for Ipv6CapabilitySwitch {
+    fn default() -> Self {
+        // Omitted / never configured = OFF (T0 D2).
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl Ipv6CapabilitySwitch {
+    /// A switch starting in state `disable` (`true` = OFF).
+    pub fn new(disable: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(disable)))
+    }
+
+    /// `true` = advertise nothing (IPv6 overlay OFF).
+    pub fn disabled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Flip the live value (the next Login / Sync first frame / SyncMeta reads it).
+    pub fn set_disabled(&self, disable: bool) {
+        self.0.store(disable, Ordering::Release);
+    }
+}
+
+impl PartialEq for Ipv6CapabilitySwitch {
+    /// Compares the VALUE at read time (the identity of the shared cell is
+    /// deliberately not part of `PeerMeta` equality).
+    fn eq(&self, other: &Self) -> bool {
+        self.disabled() == other.disabled()
+    }
+}
+
+impl Eq for Ipv6CapabilitySwitch {}
 
 /// Parameters for [`ManagementGrpcClient::login`] — mirrors upstream
 /// `GrpcClient::Register(...)` (`shared/management/client/grpc.go`).
@@ -937,13 +994,25 @@ fn human_os_name(os_name: &str) -> String {
 /// Wire `PeerSystemMeta` from the minimal [`PeerMeta`] — shared by Login,
 /// Sync first frame and ExtendAuthSession (upstream `infoToMetaData`,
 /// grpc.go:995-1057, fills the full posture-check surface; we send the
-/// identity subset and leave capabilities EMPTY and `syncMessageVersion = 0`
-/// (`Base`, shared/management/grpc/sync_message_versions.go:9-16): we do
-/// NOT advertise `PeerCapabilityComponentNetworkMap`, so management keeps
-/// sending the legacy full `NetworkMap` this crate consumes — and a
-/// components envelope arriving anyway is an explicit error, see
-/// `crate::sync`).
+/// identity subset and leave `syncMessageVersion = 0` (`Base`,
+/// shared/management/grpc/sync_message_versions.go:9-16): we do NOT advertise
+/// `PeerCapabilityComponentNetworkMap`, so management keeps sending the legacy
+/// full `NetworkMap` this crate consumes — and a components envelope arriving
+/// anyway is an explicit error, see `crate::sync`).
+///
+/// S4 (design §3.6, H1): this is the ONE place the capability list is built,
+/// shared by Login, the Sync first frame, ExtendAuthSession and SyncMeta
+/// (`build_peer_system_meta_with_proofs` delegates here). With the product
+/// switch ON (`disable_ipv6 = false`) it declares
+/// `PeerCapabilityIPv6Overlay` (= 2); with the switch OFF (the default) the
+/// list stays EMPTY, so the encoded meta is byte-identical to the pre-S4
+/// builder (an empty repeated protobuf field writes no bytes).
 pub fn build_peer_system_meta(meta: &PeerMeta) -> proto::PeerSystemMeta {
+    let capabilities = if meta.disable_ipv6.disabled() {
+        Vec::new()
+    } else {
+        vec![proto::PeerCapability::IPv6Overlay as i32]
+    };
     proto::PeerSystemMeta {
         hostname: meta.hostname.clone(),
         go_os: meta.os_name.clone(),
@@ -955,6 +1024,7 @@ pub fn build_peer_system_meta(meta: &PeerMeta) -> proto::PeerSystemMeta {
         os: human_os_name(&meta.os_name),
         os_version: meta.os_version.clone(),
         netbird_version: meta.netbird_version.clone(),
+        capabilities,
         ..Default::default()
     }
 }
@@ -1060,6 +1130,7 @@ mod tests {
                 os_name: "harmonyos".into(),
                 os_version: "26.0.0".into(),
                 netbird_version: "0.1.0".into(),
+                disable_ipv6: Default::default(),
             },
         };
         let req = ManagementGrpcClient::build_login_request(&params);
@@ -1125,6 +1196,7 @@ mod tests {
             os_name: "harmonyos".into(),
             os_version: "26.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         };
         let proofs = vec![proto::CertificateProof {
             nonce: vec![0x5a; 40],
@@ -1154,6 +1226,76 @@ mod tests {
         // every other platform keeps its reported value verbatim
         assert_eq!(human_os_name("android"), "android");
         assert_eq!(human_os_name("windows"), "windows");
+    }
+
+    /// S4 (design §3.6, H1): the ONE capability builder serves all four meta
+    /// paths — Login (`build_login_request`), the Sync first frame
+    /// (`open_sync_stream` → `build_peer_system_meta_with_proofs`),
+    /// ExtendAuthSession (`build_peer_system_meta`) and SyncMeta (the proof
+    /// variant, used by `GrpcCertProofSender`). OFF (the omitted-config
+    /// default) leaves the capability list EMPTY and the wire bytes identical
+    /// to HEAD; ON declares `PeerCapabilityIPv6Overlay` (= 2) and NOTHING else.
+    #[test]
+    fn ipv6_overlay_capability_is_advertised_only_when_the_switch_is_on() {
+        let want = vec![proto::PeerCapability::IPv6Overlay as i32];
+        assert_eq!(want, vec![2], "the proto enum value is pinned at 2");
+
+        // OFF = omitted config = today's default: no capability at all.
+        let closed = PeerMeta {
+            hostname: "ohos-dev".into(),
+            os_name: "harmonyos".into(),
+            os_version: "26.0.0".into(),
+            netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
+        };
+        let plain = build_peer_system_meta(&closed);
+        assert!(plain.capabilities.is_empty(), "OFF ⇒ capabilities stay EMPTY");
+        assert_eq!(plain.sync_message_version, 0, "H1: Base version never changes");
+        // Byte-identical to the pre-S4 builder: an EMPTY repeated field writes
+        // no bytes, so this literal (capabilities omitted) encodes identically.
+        let head_shape = proto::PeerSystemMeta {
+            hostname: "ohos-dev".into(),
+            go_os: "harmonyos".into(),
+            os: "HarmonyOS".into(),
+            os_version: "26.0.0".into(),
+            netbird_version: "0.1.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(plain.encode_to_vec(), head_shape.encode_to_vec());
+        // Sync / SyncMeta (proof variant): same EMPTY list when OFF.
+        assert!(build_peer_system_meta_with_proofs(&closed, Vec::new())
+            .capabilities
+            .is_empty());
+
+        // ON = explicit `disable_ipv6=false`: exactly one capability, on EVERY
+        // builder the four paths use.
+        let opened = PeerMeta {
+            disable_ipv6: Ipv6CapabilitySwitch::new(false),
+            ..closed.clone()
+        };
+        assert_eq!(build_peer_system_meta(&opened).capabilities, want);
+        assert_eq!(
+            build_peer_system_meta_with_proofs(&opened, Vec::new()).capabilities,
+            want,
+            "Sync first frame / SyncMeta"
+        );
+        let login = ManagementGrpcClient::build_login_request(&LoginParams {
+            meta: opened.clone(),
+            ..Default::default()
+        });
+        assert_eq!(
+            login.meta.expect("login meta").capabilities,
+            want,
+            "Login"
+        );
+        assert_eq!(build_peer_system_meta(&opened).sync_message_version, 0);
+
+        // The switch is LIVE and shared by every clone (the runtime toggle's
+        // next frame must read the new value without rebuilding the meta).
+        opened.disable_ipv6.set_disabled(true);
+        assert!(build_peer_system_meta(&opened).capabilities.is_empty());
+        opened.disable_ipv6.set_disabled(false);
+        assert_eq!(build_peer_system_meta(&opened).capabilities, want);
     }
 
     #[test]

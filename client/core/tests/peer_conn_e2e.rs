@@ -534,14 +534,15 @@ fn gated_config(
         peer: None,
         peers: vec![netbird_core::network_map::PeerInfo {
             wg_pub_key: KEY_B.into(),
-            allowed_ips: vec![config::Route { addr: [10, 30, 30, 1], prefix_len: 32 }],
+            allowed_ips: vec![config::Route::new_v4([10, 30, 30, 1], 32)
+                .expect("valid v4 test route")],
             fqdn: None,
         }],
         peers_is_empty: false,
         offline_peers: vec![],
         routes: vec![netbird_core::network_map::ManagedRoute {
             id: "r-default".into(),
-            network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+            network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-d".into(),
             network_type: 1,
@@ -553,6 +554,7 @@ fn gated_config(
         }],
         skipped_routes: vec![],
         dns: None,
+        own_v6: None,
     };
     ShellNetworkConfig::from_map_gated(&map, false, tunnel_ready && ice_ready_for_default_route(ice))
 }

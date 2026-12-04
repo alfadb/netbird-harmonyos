@@ -26,7 +26,9 @@
 //!   "peer_auth_key":  "-----BEGIN PRIVATE KEY-----\n... (optional,
 //!                      PKCS#8 Ed25519 PEM, L1 peer-auth identity key)",
 //!   "peer_auth_enabled": false (optional, default false; true requires
-//!                      peer_auth_key — see the field docs)
+//!                      peer_auth_key — see the field docs),
+//!   "disable_ipv6":   true (optional, DEFAULT true; omitted = IPv6 overlay
+//!                      OFF — the S3/S4 product switch, see the field docs)
 //! }
 //! ```
 //!
@@ -61,18 +63,159 @@ impl Endpoint {
     }
 }
 
-/// One allowed-IP / route entry. `is_default()` marks `0.0.0.0/0`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Address family of a [`Route`]. Order matters: `V4 < V6` so the derived
+/// [`Ord`] keeps every IPv4 prefix ahead of every IPv6 prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// One allowed-IP / route entry, dual-family (IPv4 or IPv6).
+///
+/// Every field is private: only [`Route::new_v4`] / [`Route::new_v6`] can
+/// create a value, so "family matches the populated address lane" and the
+/// per-family prefix bound cannot be violated from outside this module. The
+/// constructors are STRICT: an out-of-range prefix or ANY non-zero host bit
+/// returns `None`. Call [`Route::masked`] explicitly when a host address has
+/// to be reduced to its network prefix first (management map parsing).
+///
+/// Field/inherited order of the derived [`Ord`] is `(family, addr_v4,
+/// addr_v6, prefix_len)`; because the unused lane is all zeros this is the
+/// documented key order `(family, address bytes, prefix_len)` — every IPv4
+/// prefix sorts before every IPv6 prefix, and within a family by address
+/// then prefix length.
+///
+/// `Display` renders per family: IPv4 as `a.b.c.d/len` (byte-identical to the
+/// pre-dual-family rendering) and IPv6 via [`std::net::Ipv6Addr`]'s textual
+/// form plus `/len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Route {
-    /// Network address; host bits are required to be zero.
-    pub addr: [u8; 4],
-    pub prefix_len: u8,
+    family: Family,
+    addr_v4: [u8; 4],
+    addr_v6: [u8; 16],
+    prefix_len: u8,
 }
 
 impl Route {
-    pub fn is_default(&self) -> bool {
-        self.addr == [0, 0, 0, 0] && self.prefix_len == 0
+    /// IPv4 prefix. `None` when `prefix_len > 32` or when `addr` carries
+    /// non-zero host bits (strict: mask first via [`Route::masked`]).
+    pub fn new_v4(addr: [u8; 4], prefix_len: u8) -> Option<Self> {
+        if prefix_len > 32 {
+            return None;
+        }
+        if addr != mask_v4(addr, prefix_len) {
+            return None;
+        }
+        Some(Route {
+            family: Family::V4,
+            addr_v4: addr,
+            addr_v6: [0; 16],
+            prefix_len,
+        })
     }
+
+    /// IPv6 prefix. `None` when `prefix_len > 128` or when `addr` carries
+    /// non-zero host bits (strict: mask first via [`Route::masked`]).
+    pub fn new_v6(addr: [u8; 16], prefix_len: u8) -> Option<Self> {
+        if prefix_len > 128 {
+            return None;
+        }
+        if addr != mask_v6(addr, prefix_len) {
+            return None;
+        }
+        Some(Route {
+            family: Family::V6,
+            addr_v4: [0; 4],
+            addr_v6: addr,
+            prefix_len,
+        })
+    }
+
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
+    /// Prefix length (≤32 for V4, ≤128 for V6).
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// The IPv4 network address when this is a V4 route.
+    pub fn addr_v4(&self) -> Option<[u8; 4]> {
+        match self.family {
+            Family::V4 => Some(self.addr_v4),
+            Family::V6 => None,
+        }
+    }
+
+    /// The IPv6 network address when this is a V6 route.
+    pub fn addr_v6(&self) -> Option<[u8; 16]> {
+        match self.family {
+            Family::V4 => None,
+            Family::V6 => Some(self.addr_v6),
+        }
+    }
+
+    /// `0.0.0.0/0`.
+    pub fn is_default_v4(&self) -> bool {
+        self.family == Family::V4 && self.addr_v4 == [0, 0, 0, 0] && self.prefix_len == 0
+    }
+
+    /// `::/0`.
+    pub fn is_default_v6(&self) -> bool {
+        self.family == Family::V6 && self.addr_v6 == [0; 16] && self.prefix_len == 0
+    }
+
+    /// Either family's default route.
+    pub fn is_default(&self) -> bool {
+        self.is_default_v4() || self.is_default_v6()
+    }
+
+    /// Host bits zeroed; idempotent (`r.masked().masked() == r.masked()`).
+    pub fn masked(&self) -> Self {
+        match self.family {
+            Family::V4 => Route { addr_v4: mask_v4(self.addr_v4, self.prefix_len), ..*self },
+            Family::V6 => Route { addr_v6: mask_v6(self.addr_v6, self.prefix_len), ..*self },
+        }
+    }
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.family {
+            Family::V4 => write!(
+                f,
+                "{}.{}.{}.{}/{}",
+                self.addr_v4[0], self.addr_v4[1], self.addr_v4[2], self.addr_v4[3], self.prefix_len
+            ),
+            Family::V6 => {
+                write!(f, "{}/{}", std::net::Ipv6Addr::from(self.addr_v6), self.prefix_len)
+            }
+        }
+    }
+}
+
+/// Mask host bits off an IPv4 network address.
+fn mask_v4(addr: [u8; 4], prefix_len: u8) -> [u8; 4] {
+    let mask: u32 = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len as u32)
+    };
+    (u32::from_be_bytes(addr) & mask).to_be_bytes()
+}
+
+/// Mask host bits off an IPv6 network address. `prefix_len` must be ≤128.
+fn mask_v6(addr: [u8; 16], prefix_len: u8) -> [u8; 16] {
+    let mut masked = [0u8; 16];
+    let whole = (prefix_len / 8) as usize;
+    let bits = prefix_len % 8;
+    masked[..whole].copy_from_slice(&addr[..whole]);
+    if bits != 0 {
+        masked[whole] = addr[whole] & (0xffu8 << (8 - bits));
+    }
+    masked
 }
 
 /// Fully validated client configuration for one peer/tunnel.
@@ -121,6 +264,19 @@ pub struct ClientConfig {
     /// `--peer-auth-required`，关开关会同时失去 signal 与 relay（flag
     /// day），只能作为回退手段。
     pub peer_auth_enabled: bool,
+    /// IPv6 overlay 产品开关（JSON 键 `disable_ipv6`，**默认 `true` = 关闭**；
+    /// 省略即关闭 —— 设计稿 §3.6 / §7 D2 的 T0 裁定）。
+    ///
+    /// 语义是"撤回/不启用"，不是"禁用系统 IPv6"：
+    /// - **true（默认）**：不向管理端宣告 `PeerCapabilityIPv6Overlay`、
+    ///   不接收 `PeerConfig.address_v6`、不下发 `-v6` exit / v6 路由、
+    ///   壳层快照完全省略 v6 键（关态中性，H3）。
+    /// - **false（显式开启）**：S3 起 `desired_cfg` 才允许含 v6；真正的
+    ///   能力位宣告属 S4（本阶段该值只影响 core 侧 `desired_cfg` 与壳层
+    ///   快照，`grpc.rs` 能力位保持逐字节不变，H1）。
+    ///
+    /// 非法值按既有风格报 `ConfigError::Field { field: "disable_ipv6" }`。
+    pub disable_ipv6: bool,
 }
 
 /// Sensitive-material discipline (blocker A): field names + "set/unset" +
@@ -152,6 +308,7 @@ impl core::fmt::Debug for ClientConfig {
                     .map(|pem| format!("<redacted {} bytes>", pem.len())),
             )
             .field("peer_auth_enabled", &self.peer_auth_enabled)
+            .field("disable_ipv6", &self.disable_ipv6)
             .finish()
     }
 }
@@ -256,6 +413,9 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
     let mut listen_port: Option<Option<u16>> = None;
     let mut peer_auth_key: Option<String> = None;
     let mut peer_auth_enabled: Option<bool> = None;
+    // S3 product switch: IPv6 overlay OFF unless the document says otherwise
+    // (omitted = `true`, design §3.6 / §7 D2).
+    let mut disable_ipv6: Option<bool> = None;
 
     for (key, val) in entries {
         macro_rules! dup {
@@ -370,6 +530,12 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
                 }
                 peer_auth_enabled = Some(field_bool(val, "peer_auth_enabled")?);
             }
+            "disable_ipv6" => {
+                if disable_ipv6.is_some() {
+                    dup!("disable_ipv6")
+                }
+                disable_ipv6 = Some(field_bool(val, "disable_ipv6")?);
+            }
             other => {
                 return Err(ConfigError::Field {
                     field: "(root)",
@@ -384,6 +550,9 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
         reason: "missing required field".into(),
     };
     let peer_auth_enabled = peer_auth_enabled.unwrap_or(false);
+    // T0 D2: omitted = OFF. The switch only gates the S3 `desired_cfg` / shell
+    // projection; the management capability bit stays untouched until S4 (H1).
+    let disable_ipv6 = disable_ipv6.unwrap_or(true);
     // L2: 二态不可混 —— 开但缺身份密钥就无法上报 authPubKey，而服务端一旦
     // 要求认证就会同时失去 signal 与 relay；在解析期就拒绝，别让连接期才炸。
     if peer_auth_enabled && peer_auth_key.is_none() {
@@ -406,6 +575,7 @@ fn config_from_entries(entries: &[(String, Json)]) -> Result<ClientConfig, Confi
         listen_port: listen_port.unwrap_or(None),
         peer_auth_key,
         peer_auth_enabled,
+        disable_ipv6,
     })
 }
 
@@ -588,7 +758,7 @@ pub fn parse_cidr_v4(s: &str) -> Result<Route, ConfigError> {
             host_zeroed[0], host_zeroed[1], host_zeroed[2], host_zeroed[3]
         )));
     }
-    Ok(Route { addr, prefix_len: prefix })
+    Ok(Route::new_v4(addr, prefix).expect("prefix and host bits were validated above"))
 }
 
 /// `host:port` endpoint. host = hostname (RFC-ish charset/length) or IPv4
@@ -1299,6 +1469,47 @@ mod tests {
         assert!(matches!(err, ConfigError::Field { field: "peer_auth_enabled", .. }), "{err}");
     }
 
+    // S3 / T0 D2：IPv6 overlay 开关 —— 省略即关闭（`true`），显式 false 才是
+    // 开启；非法值与重复键按既有 peer_auth_enabled 风格拒绝。
+    #[test]
+    fn disable_ipv6_defaults_true_and_parses_strictly() {
+        let cfg = ClientConfig::from_json(&valid_doc()).expect("valid doc");
+        assert!(cfg.disable_ipv6, "省略 disable_ipv6 ⇒ 关闭（默认 true）");
+
+        let mk = |value: &str| {
+            format!(
+                "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+                  \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+                  \"disable_ipv6\":{value}}}",
+                key_text(1),
+                key_text(2),
+            )
+        };
+        let cfg = ClientConfig::from_json(&mk("false")).expect("explicit enable");
+        assert!(!cfg.disable_ipv6, "显式 false = 开启");
+        let cfg = ClientConfig::from_json(&mk("true")).expect("explicit disable");
+        assert!(cfg.disable_ipv6, "显式 true = 关闭");
+
+        // 非布尔拒绝，错误字段指向 disable_ipv6
+        let err = ClientConfig::from_json(&mk("\"no\"")).unwrap_err();
+        assert!(matches!(err, ConfigError::Field { field: "disable_ipv6", .. }), "{err}");
+
+        // 重复键拒绝
+        let dup = format!(
+            "{{\"private_key\":\"{}\",\"peer_public_key\":\"{}\",\
+              \"endpoint\":\"vpn.example.com:51820\",\"allowed_ips\":[],\
+              \"disable_ipv6\":false,\"disable_ipv6\":true}}",
+            key_text(1),
+            key_text(2),
+        );
+        let err = ClientConfig::from_json(&dup).unwrap_err();
+        assert!(err.to_string().contains("duplicate field"), "{err}");
+
+        // Debug 白名单带上开关（布尔事实，不是密钥）
+        let debug = format!("{:?}", ClientConfig::from_json(&mk("false")).expect("cfg"));
+        assert!(debug.contains("disable_ipv6: false"), "{debug}");
+    }
+
     #[test]
     fn rejects_malformed_json_without_panicking() {
         let base = valid_doc();
@@ -1347,15 +1558,136 @@ mod tests {
         assert!(parse_ipv4("256.1.1.1").is_none());
         assert!(parse_ipv4("01.2.3.4").is_none());
         let r = parse_cidr_v4("10.0.0.0/8").unwrap();
-        assert_eq!(r.prefix_len, 8);
-        assert_eq!(r.addr, [10, 0, 0, 0]);
+        assert_eq!(r.prefix_len(), 8);
+        assert_eq!(r.addr_v4(), Some([10, 0, 0, 0]));
         assert!(parse_cidr_v4("10.1.2.3/8").is_err(), "host bits must be rejected");
-        assert_eq!(parse_cidr_v4("10.1.2.3").unwrap().prefix_len, 32);
+        assert_eq!(parse_cidr_v4("10.1.2.3").unwrap().prefix_len(), 32);
         let k = key_text(11);
         let decoded = parse_wg_key(&k).unwrap();
         let expected: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(11).wrapping_add(11)).collect();
         assert_eq!(decoded, expected[..]);
         assert!(parse_wg_key("AAAA").is_none());
         assert!(parse_wg_key("AAAAAAA=").is_none());
+    }
+
+    fn v6_octets(text: &str) -> [u8; 16] {
+        text.parse::<std::net::Ipv6Addr>().expect("valid v6 literal").octets()
+    }
+
+    #[test]
+    fn route_dual_family_boundaries_and_masking() {
+        // v4: /0 and /32 are valid, >32 is not representable.
+        let v4_default = Route::new_v4([0, 0, 0, 0], 0).expect("0.0.0.0/0");
+        assert_eq!(v4_default.family(), Family::V4);
+        assert_eq!(v4_default.addr_v4(), Some([0, 0, 0, 0]));
+        assert_eq!(v4_default.addr_v6(), None);
+        assert_eq!(v4_default.prefix_len(), 0);
+        let v4_host = Route::new_v4([10, 1, 2, 3], 32).expect("10.1.2.3/32");
+        assert_eq!(v4_host.addr_v4(), Some([10, 1, 2, 3]));
+        assert_eq!(v4_host.addr_v6(), None);
+        assert!(Route::new_v4([10, 0, 0, 0], 33).is_none());
+        assert!(Route::new_v4([10, 0, 0, 0], 255).is_none());
+
+        // The constructor is STRICT: non-zero host bits are rejected.
+        assert!(Route::new_v4([10, 0, 0, 1], 24).is_none());
+        assert!(Route::new_v4([10, 1, 2, 3], 24).is_none());
+        // A pre-masked address is accepted, and `masked()` is idempotent.
+        let v4_lan = Route::new_v4([10, 1, 2, 0], 24).expect("/24");
+        assert_eq!(v4_lan.addr_v4(), Some([10, 1, 2, 0]));
+        assert_eq!(v4_lan.masked(), v4_lan);
+        assert_eq!(v4_lan.masked().masked(), v4_lan);
+        assert_eq!(v4_lan.masked().addr_v4(), Some([10, 1, 2, 0]));
+
+        // v6: /0, /128 and >128.
+        let v6_default = Route::new_v6([0; 16], 0).expect("::/0");
+        assert_eq!(v6_default.family(), Family::V6);
+        assert_eq!(v6_default.addr_v6(), Some([0; 16]));
+        assert_eq!(v6_default.addr_v4(), None);
+        let host6 = v6_octets("fd00:1234:5678:9abc::1");
+        let v6_host = Route::new_v6(host6, 128).expect("/128");
+        assert_eq!(v6_host.addr_v6(), Some(host6));
+        assert_eq!(v6_host.addr_v4(), None);
+        assert!(Route::new_v6([0; 16], 129).is_none());
+        assert!(Route::new_v6([0; 16], 255).is_none());
+
+        // v6 host bits are rejected at a byte boundary and at a partial byte.
+        let net6 = v6_octets("fd00:1234:5678:9abc::");
+        assert!(Route::new_v6(host6, 64).is_none());
+        assert!(Route::new_v6([0xff; 16], 10).is_none());
+        let v6_net = Route::new_v6(net6, 64).expect("/64");
+        assert_eq!(v6_net.addr_v6(), Some(net6));
+        assert_eq!(v6_net.masked(), v6_net);
+        assert_eq!(v6_net.masked().masked(), v6_net);
+        // /10 keeps the top 2 bits of the second byte, everything after is zero.
+        let v6_ten = Route::new_v6([0xff, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)
+            .expect("/10");
+        assert_eq!(v6_ten.addr_v6(), Some([0xff, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+        // Derived order keeps every v4 prefix ahead of every v6 prefix.
+        assert!(Route::new_v4([255, 255, 255, 255], 32) < Route::new_v6([0; 16], 0));
+    }
+
+    /// Ord key contract: `(family, address bytes, prefix_len)` — IPv4 sorts
+    /// before IPv6, and within a family by address first, then prefix length.
+    #[test]
+    fn route_ord_key_contract() {
+        let v4 = |addr: [u8; 4], prefix_len: u8| {
+            Route::new_v4(addr, prefix_len).expect("valid v4 test prefix")
+        };
+        let v6 = |addr: &str, prefix_len: u8| {
+            Route::new_v6(v6_octets(addr), prefix_len).expect("valid v6 test prefix")
+        };
+
+        // family is the first key: the largest v4 sorts before the smallest v6.
+        assert!(v4([255, 255, 255, 255], 32) < v6("::", 0));
+        // address before prefix length inside a family.
+        assert!(v4([10, 0, 0, 0], 32) < v4([11, 0, 0, 0], 8));
+        assert!(v6("fd00::", 128) < v6("fd00::1", 128));
+        // prefix length breaks ties for the same address.
+        assert!(v4([10, 0, 0, 0], 8) < v4([10, 0, 0, 0], 24));
+        assert!(v6("fd00::", 8) < v6("fd00::", 64));
+    }
+
+    #[test]
+    fn route_default_predicates_are_per_family() {
+        let v4_default = Route::new_v4([0, 0, 0, 0], 0).expect("0.0.0.0/0");
+        let v6_default = Route::new_v6([0; 16], 0).expect("::/0");
+        assert!(v4_default.is_default_v4());
+        assert!(!v4_default.is_default_v6());
+        assert!(v4_default.is_default());
+        assert!(!v6_default.is_default_v4());
+        assert!(v6_default.is_default_v6());
+        assert!(v6_default.is_default());
+
+        // Same address bytes at a non-zero prefix are NOT default routes.
+        assert!(!Route::new_v4([0, 0, 0, 0], 8).expect("/8").is_default());
+        assert!(!Route::new_v6([0; 16], 64).expect("/64").is_default());
+        assert!(!Route::new_v4([10, 0, 0, 0], 8).expect("/8").is_default());
+        assert!(!Route::new_v6(v6_octets("fd00::"), 64).expect("/64").is_default());
+    }
+
+    #[test]
+    fn route_display_is_family_aware_and_v4_byte_identical() {
+        // IPv4 text is byte-identical to the pre-dual-family rendering.
+        assert_eq!(
+            Route::new_v4([192, 168, 50, 0], 24).expect("/24").to_string(),
+            "192.168.50.0/24"
+        );
+        assert_eq!(Route::new_v4([0, 0, 0, 0], 0).expect("/0").to_string(), "0.0.0.0/0");
+        assert_eq!(Route::new_v4([10, 0, 0, 0], 8).expect("/8").to_string(), "10.0.0.0/8");
+        assert_eq!(Route::new_v4([10, 99, 8, 0], 24).expect("/24").to_string(), "10.99.8.0/24");
+        // Host addresses are not representable at all (strict constructor).
+        assert!(Route::new_v4([192, 168, 50, 42], 24).is_none());
+
+        // IPv6 uses Ipv6Addr's Display + /len.
+        assert_eq!(
+            Route::new_v6(v6_octets("fd00:1234:5678:9abc::"), 64).expect("/64").to_string(),
+            "fd00:1234:5678:9abc::/64"
+        );
+        assert_eq!(Route::new_v6([0; 16], 0).expect("::/0").to_string(), "::/0");
+        assert_eq!(
+            Route::new_v6(v6_octets("fd2a:85e7:f05b:9218::2"), 128).expect("/128").to_string(),
+            "fd2a:85e7:f05b:9218::2/128"
+        );
     }
 }

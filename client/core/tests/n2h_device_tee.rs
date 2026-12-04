@@ -258,7 +258,9 @@ impl Node {
             pub_key_b64: peer_key,
             allowed_ips: peer_ips
                 .into_iter()
-                .map(|(addr, prefix_len)| config::Route { addr, prefix_len })
+                .map(|(addr, prefix_len)| {
+                    config::Route::new_v4(addr, prefix_len).expect("valid v4 test route")
+                })
                 .collect(),
         }])
         .expect("apply_peers");

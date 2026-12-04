@@ -611,6 +611,7 @@ fn spawn_connector(
             os_name: "harmonyos".into(),
             os_version: "5.0.0".into(),
             netbird_version: "0.1.0".into(),
+            disable_ipv6: Default::default(),
         },
         deterministic_backoff(max_elapsed),
         SyncPolicy {
@@ -652,6 +653,7 @@ fn login_action_meta() -> netbird_core::grpc::PeerMeta {
         os_name: "harmonyos".into(),
         os_version: "5.0.0".into(),
         netbird_version: "0.1.0".into(),
+        disable_ipv6: Default::default(),
     }
 }
 
@@ -724,7 +726,7 @@ async fn lifecycle_login_updates_apply_to_data_plane() {
     assert_eq!(peers[0].pub_key_b64, format!("UEVFUjBBM{0:0>2}", 0));
     assert_eq!(
         peers[0].allowed_ips,
-        vec![Route { addr: [10, 30, 30, 0], prefix_len: 32 }]
+        vec![Route::new_v4([10, 30, 30, 0], 32).expect("valid v4 test route")]
     );
 
     // login captured once (the key-less Login: this peer is already

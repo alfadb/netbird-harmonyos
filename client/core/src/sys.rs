@@ -13,6 +13,14 @@
 //! `getsockopt` (sys/socket.h) for the `SO_MARK`/`SO_BINDTODEVICE` reads of
 //! the posctl probe socket only. Nothing here ever writes to a socket: no
 //! `setsockopt`, no `connect`, no bind change goes through the added externs.
+//!
+//! Deviation registered 2026-12-04 (S4-d core-side v6 capture self-check): the
+//! `AF_INET6` diagnostics section adds `sockaddr_in6`, `IPPROTO_UDP` and a
+//! family-agnostic `sendto_raw` (the SAME `sendto` syscall the existing wrapper
+//! calls, widened to a `*const c_void` destination). Used ONLY by the v6
+//! self-check probe socket (`crate::wg_device::WgDevice::v6_probe_send`): it is
+//! created, sendto'd and closed inside one call — never bound, never protected,
+//! never part of the data plane, and never stored anywhere.
 
 #![allow(non_camel_case_types)]
 
@@ -49,12 +57,17 @@ extern "C" {
     // shell-protected socket (ice.rs).
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub fn bind(fd: c_int, addr: *const sockaddr_in, len: u32) -> c_int;
-    pub fn sendto(
+    // The ONE declaration of the `sendto` symbol, with a family-agnostic
+    // destination pointer: the IPv4 callers go through the [`sendto`] wrapper
+    // below (unchanged signature), the S4-d v6 self-check probe through
+    // [`sendto_raw`].
+    #[link_name = "sendto"]
+    fn sendto_addr(
         fd: c_int,
         buf: *const c_void,
         len: usize,
         flags: c_int,
-        addr: *const sockaddr_in,
+        addr: *const c_void,
         addrlen: u32,
     ) -> isize;
     pub fn recvfrom(
@@ -179,15 +192,43 @@ impl sockaddr_in {
     }
 }
 
+/// IPv6 socket address (`struct sockaddr_in6`, 28 bytes on the target sysroot
+/// and on the host): `sin6_port` is big-endian like [`sockaddr_in`]'s,
+/// `sin6_addr` is bytewise, `sin6_flowinfo`/`sin6_scope_id` stay zero for the
+/// global diagnostic destinations the v6 self-check probe sends to.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sockaddr_in6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+impl sockaddr_in6 {
+    pub fn new(addr: [u8; 16], port: u16) -> Self {
+        sockaddr_in6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: addr,
+            sin6_scope_id: 0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // constants (values per target sysroot headers)
 // ---------------------------------------------------------------------------
 
 pub const CLOCK_MONOTONIC: c_int = 1;
 pub const AF_INET: c_int = 2;
+pub const AF_INET6: c_int = 10; // S4-d v6 self-check probe socket
 pub const SOCK_DGRAM: c_int = 2;
 pub const SOCK_STREAM: c_int = 1; // N3-7 mgmt TCP pre-open (values per target sysroot)
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
+pub const IPPROTO_UDP: c_int = 17; // S4-d v6 self-check probe socket
 pub const POLLIN: i16 = 0x001;
 pub const POLLOUT: i16 = 0x004;
 pub const POLLERR: i16 = 0x008;
@@ -213,6 +254,7 @@ pub const EAGAIN: c_int = 11;
 pub const EBADF: c_int = 9;
 pub const EINTR: c_int = 4;
 pub const EINVAL: c_int = 22; // the protect-probe seam's "query not encodable" send refusal
+pub const EAFNOSUPPORT: c_int = 97; // S4-d: diagnosable v6-probe socket refusal
 pub const EMSGSIZE: c_int = 90;
 pub const ESRCH: c_int = 3;
 pub const EISCONN: c_int = 106; // N3-7: adopt an already-connected provided socket
@@ -299,6 +341,36 @@ pub fn write_fd(fd: c_int, buf: &[u8]) -> (isize, c_int) {
     let n = unsafe { write(fd, buf.as_ptr() as *const c_void, buf.len()) };
     let e = if n == -1 { errno() } else { 0 };
     (n, e)
+}
+
+/// `sendto(2)` with a family-agnostic destination pointer (the same syscall as
+/// [`sendto`], which only accepts `*const sockaddr_in`). One caller: the
+/// core-side v6 self-check probe (`WgDevice::v6_probe_send`), which passes a
+/// [`sockaddr_in6`]. Returns the raw syscall result (bytes sent or `-1`; read
+/// [`errno`] after a negative return).
+pub unsafe fn sendto_raw(
+    fd: c_int,
+    buf: *const c_void,
+    len: usize,
+    flags: c_int,
+    addr: *const c_void,
+    addrlen: u32,
+) -> isize {
+    sendto_addr(fd, buf, len, flags, addr, addrlen)
+}
+
+/// `sendto(2)` with an IPv4 destination — the pre-existing surface every IPv4
+/// caller uses, kept byte-for-byte in shape over the ONE generic declaration
+/// ([`sendto_raw`] is the same syscall with a v6 destination).
+pub unsafe fn sendto(
+    fd: c_int,
+    buf: *const c_void,
+    len: usize,
+    flags: c_int,
+    addr: *const sockaddr_in,
+    addrlen: u32,
+) -> isize {
+    sendto_addr(fd, buf, len, flags, addr.cast(), addrlen)
 }
 
 /// Real and effective uid of this process (`getuid`/`geteuid` never fail).

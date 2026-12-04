@@ -278,6 +278,9 @@ pub mod sync;
 pub mod sys;
 pub mod tun;
 pub mod util;
+// S1-b: pure IPv6 generation/receipt bookkeeping + the ONE tunnel-MTU
+// selection (design §3.3 items 0/5; no IO, no device state).
+pub mod v6_lifecycle;
 // N6: multi-peer WireGuard data plane (real BoringTun tunnels + protected
 // UDP socket + TUN dup) — the real driver behind the connector WG seam.
 pub mod wg_device;

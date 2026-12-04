@@ -16,21 +16,25 @@
 //!
 //! ## Model decisions
 //!
-//! - **Reuse, not duplication**: parsed IPv4 prefixes are
-//!   [`crate::config::Route`] values — the exact type `config.rs` already
-//!   uses for tunnel allowed-ips, so a future engine can feed management
-//!   routes and peer allowed-ips straight into the WG configuration path.
+//! - **Reuse, not duplication**: parsed prefixes are [`crate::config::Route`]
+//!   values — the exact dual-family type `config.rs` already uses for tunnel
+//!   allowed-ips, so a future engine can feed management routes and peer
+//!   allowed-ips straight into the WG configuration path.
+//! - **Dual-family**: a prefix string carrying `:` is an IPv6 prefix (0..=128),
+//!   anything else an IPv4 prefix (0..=32). The parsed routes / allowed-ips
+//!   keep the family in the SAME `config::Route` vec — there is no second
+//!   field to drift.
 //! - **Upstream masking semantics**: upstream converts `Route.network` with
 //!   `netip.ParsePrefix` + `prefix.Masked()` (engine.go:1750-1755), i.e. a
 //!   network with host bits set is accepted and MASKED, not rejected. We do
-//!   the same for route networks; peer allowed-ips are canonicalized the
-//!   same way (a WireGuard AllowedIPs entry with host bits set is malformed
-//!   on the wire anyway). Anything that is not an IPv4 prefix (garbage or
-//!   IPv6) is SKIPPED for routes and recorded in
-//!   [`NetworkMap::skipped_routes`] — upstream logs and skips bad route
-//!   networks (engine.go:1751-1753) and one bad route must not discard the
-//!   whole snapshot. Peer allowed-ips, by contrast, are strict: a peer whose
-//!   allowed-ips cannot parse is a hard error (wrong tunnel configuration).
+//!   the same for both families; peer allowed-ips are canonicalized the same
+//!   way (a WireGuard AllowedIPs entry with host bits set is malformed on the
+//!   wire anyway). An unparseable prefix (garbage) is SKIPPED for routes and
+//!   recorded in [`NetworkMap::skipped_routes`] — upstream logs and skips bad
+//!   route networks (engine.go:1751-1753) and one bad route must not discard
+//!   the whole snapshot. Peer allowed-ips, by contrast, are strict: a peer
+//!   whose allowed-ips cannot parse is a hard error (wrong tunnel
+//!   configuration).
 //! - **Strictness elsewhere**: a remote peer without `wgPubKey`, an
 //!   out-of-range name-server port, or a components-format envelope are
 //!   explicit errors. Unknown proto FIELDS are tolerated (prost skips
@@ -40,6 +44,8 @@
 use crate::config;
 use crate::grpc::proto;
 use crate::management::ManagementError;
+use std::net::Ipv6Addr;
+use std::str::FromStr;
 
 // ---------------------------------------------------------------------------
 // model
@@ -71,6 +77,13 @@ pub struct NetworkMap {
     pub skipped_routes: Vec<String>,
     /// DNS config (`DNSConfig`, field 6); `None` = absent from the snapshot.
     pub dns: Option<DnsConfig>,
+    /// Our own IPv6 overlay INTERFACE address + prefix length, decoded from
+    /// `PeerConfig.address_v6` (field 9, compact 17 bytes). Host bits are
+    /// PRESERVED here (the shell's `LinkAddress` needs the host address);
+    /// [`NetworkMap::own_v6_cidr`] is the masked network. `None` = management
+    /// did not deliver a usable IPv6 address (capability off, absent, or
+    /// rejected — see [`decode_address_v6`]).
+    pub own_v6: Option<(Ipv6Addr, u8)>,
 }
 
 /// Our own peer config (`PeerConfig` message; consumed upstream at
@@ -92,6 +105,10 @@ pub struct PeerSelfConfig {
     /// `LazyConnectionEnabled` (field 6) — lazy connection flag
     /// (engine.go:1580-1582).
     pub lazy_connection_enabled: bool,
+    /// IPv6 overlay interface address + prefix length (`PeerConfig.address_v6`,
+    /// field 9: 16 address bytes + 1 prefix byte). Host bits preserved. `None`
+    /// = not delivered / rejected; see [`decode_address_v6`].
+    pub address_v6: Option<(Ipv6Addr, u8)>,
 }
 
 /// A remote peer we are allowed to connect to (`RemotePeerConfig`).
@@ -303,9 +320,27 @@ impl core::fmt::Debug for RelayServers {
 
 /// Parse a management prefix string into a masked `config::Route`
 /// (upstream `netip.ParsePrefix` + `prefix.Masked()`, engine.go:1750-1755).
-/// IPv4 only — an IPv6 or garbage prefix is an explicit parse error
-/// (the caller decides skip-vs-fail: routes skip upstream, peer allowed-ips
-/// do not).
+///
+/// Dual-family: a string containing `:` is an IPv6 prefix (0..=128), anything
+/// else an IPv4 prefix (0..=32). Both branches mask host bits BEFORE the
+/// strict `config::Route::new_*` constructor, exactly like upstream
+/// `prefix.Masked()`. A garbage prefix is an explicit parse error (the caller
+/// decides skip-vs-fail: routes skip upstream, peer allowed-ips do not).
+///
+/// Prefix-length policy differs by family ON PURPOSE:
+/// - IPv4 keeps the pre-dual-family behavior: a bare address means `/32`.
+/// - IPv6 REQUIRES an explicit `/len` (a bare v6 address is an error):
+///   an operator typo must not silently become a `/128` host route.
+fn parse_masked_prefix(s: &str) -> Result<config::Route, ManagementError> {
+    if s.contains(':') {
+        parse_masked_prefix_v6(s)
+    } else {
+        parse_masked_prefix_v4(s)
+    }
+}
+
+/// IPv4 branch of [`parse_masked_prefix`] — error strings are byte-identical
+/// to the pre-dual-family form for v4 input.
 fn parse_masked_prefix_v4(s: &str) -> Result<config::Route, ManagementError> {
     let (addr_part, prefix_len) = match s.split_once('/') {
         None => (s, 32u8),
@@ -327,10 +362,62 @@ fn parse_masked_prefix_v4(s: &str) -> Result<config::Route, ManagementError> {
             "route network {s:?} is not an IPv4 prefix (IPv6 routes not supported yet)"
         ))
     })?;
-    // mask host bits like upstream prefix.Masked()
+    // mask host bits like upstream prefix.Masked() BEFORE the strict
+    // constructor (which rejects a host address by design)
     let mask: u32 = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len as u32) };
-    let net = u32::from_be_bytes(addr);
-    Ok(config::Route { addr: u32::to_be_bytes(net & mask), prefix_len })
+    let net = u32::from_be_bytes(addr) & mask;
+    config::Route::new_v4(net.to_be_bytes(), prefix_len)
+        .ok_or_else(|| ManagementError::Parse(format!("prefix length > 32 in route network {s:?}")))
+}
+
+/// IPv6 branch of [`parse_masked_prefix`] — new error strings (the v4 ones are
+/// pinned by tests, these are not).
+fn parse_masked_prefix_v6(s: &str) -> Result<config::Route, ManagementError> {
+    let (addr_part, prefix_len) = match s.split_once('/') {
+        // IPv6 has no bare-address default: an explicit prefix is REQUIRED
+        // (v4 keeps its historical bare-address ⇒ /32 rule).
+        None => {
+            return Err(ManagementError::Parse(format!(
+                "IPv6 route network {s:?} needs an explicit prefix length"
+            )))
+        }
+        Some((a, p)) => {
+            let p: u8 = p.parse().map_err(|_| {
+                ManagementError::Parse(format!("bad prefix length in IPv6 route network {s:?}"))
+            })?;
+            if p > 128 {
+                return Err(ManagementError::Parse(format!(
+                    "prefix length {p} > 128 in IPv6 route network {s:?}"
+                )));
+            }
+            (a, p)
+        }
+    };
+    let addr = Ipv6Addr::from_str(addr_part).map_err(|_| {
+        ManagementError::Parse(format!("route network {s:?} is not a valid IPv6 prefix"))
+    })?;
+    // mask host bits like upstream prefix.Masked() BEFORE the strict
+    // constructor (which rejects a host address by design)
+    config::Route::new_v6(mask_v6_host_bits(addr.octets(), prefix_len), prefix_len)
+        .ok_or_else(|| {
+            ManagementError::Parse(format!(
+                "prefix length {prefix_len} > 128 in IPv6 route network {s:?}"
+            ))
+        })
+}
+
+/// Zero the host bits of an IPv6 address (`config::Route::masked` is only
+/// reachable from an already-masked value; the management map must mask a host
+/// address BEFORE the strict constructor). Mirrors `config.rs`'s masking.
+fn mask_v6_host_bits(addr: [u8; 16], prefix_len: u8) -> [u8; 16] {
+    let mut masked = [0u8; 16];
+    let whole = (prefix_len / 8) as usize;
+    let bits = prefix_len % 8;
+    masked[..whole].copy_from_slice(&addr[..whole]);
+    if bits != 0 {
+        masked[whole] = addr[whole] & (0xffu8 << (8 - bits));
+    }
+    masked
 }
 
 impl PeerInfo {
@@ -342,7 +429,7 @@ impl PeerInfo {
         }
         let mut allowed_ips = Vec::with_capacity(p.allowed_ips.len());
         for ip in &p.allowed_ips {
-            allowed_ips.push(parse_masked_prefix_v4(ip)?);
+            allowed_ips.push(parse_masked_prefix(ip)?);
         }
         let fqdn = (!p.fqdn.is_empty()).then(|| p.fqdn.clone());
         Ok(PeerInfo { wg_pub_key: p.wg_pub_key.clone(), allowed_ips, fqdn })
@@ -350,11 +437,11 @@ impl PeerInfo {
 }
 
 impl ManagedRoute {
-    /// `Ok(None)` = route skipped (unparseable/IPv6 network); the caller
-    /// reports the raw network string (upstream log+skip,
-    /// engine.go:1751-1753).
+    /// `Ok(None)` = route skipped (unparseable network — both families are
+    /// accepted); the caller reports the raw network string (upstream
+    /// log+skip, engine.go:1751-1753).
     fn from_proto(r: &proto::Route) -> Result<Option<Self>, ManagementError> {
-        let network = match parse_masked_prefix_v4(&r.network) {
+        let network = match parse_masked_prefix(&r.network) {
             Ok(net) => net,
             Err(_) => return Ok(None),
         };
@@ -427,11 +514,65 @@ impl PeerSelfConfig {
             mtu: (p.mtu != 0).then_some(p.mtu),
             routing_peer_dns_resolution_enabled: p.routing_peer_dns_resolution_enabled,
             lazy_connection_enabled: p.lazy_connection_enabled,
+            address_v6: decode_address_v6(&p.address_v6),
         }
     }
 }
 
+/// Decode `PeerConfig.address_v6` (management compact prefix: 16 address bytes
+/// + 1 prefix byte) into `(interface address, prefix length)`.
+///
+/// Empty = not delivered (`None`, no log — the normal S0–S3 state). A
+/// non-empty value is usable only when, per upstream
+/// `netiputil.DecodePrefix` (`shared/netiputil/compact.go:38`):
+/// - it is exactly 17 bytes;
+/// - the prefix length is ≤128;
+/// - the address is still IPv6 after the official `Unmap()` — a
+///   `::ffff:a.b.c.d` v4-mapped address normalizes to IPv4, so it is NOT an
+///   IPv6 overlay address.
+///
+/// Any other value is treated as not-delivered AND logged once
+/// (`N6_MAP|address-v6-skipped|len=<n>|reason=<len|prefix|unmapped-v4>`), so a
+/// malformed delivery is never silently swallowed. The interface address keeps
+/// its host bits — [`NetworkMap::own_v6_cidr`] is the masked network.
+fn decode_address_v6(bytes: &[u8]) -> Option<(Ipv6Addr, u8)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let skip = |reason: &str| -> Option<(Ipv6Addr, u8)> {
+        crate::hilog::emit(&format!(
+            "N6_MAP|address-v6-skipped|len={}|reason={reason}",
+            bytes.len()
+        ));
+        None
+    };
+    if bytes.len() != 17 {
+        return skip("len");
+    }
+    let prefix_len = bytes[16];
+    if prefix_len > 128 {
+        return skip("prefix");
+    }
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&bytes[..16]);
+    // netip.Addr.Unmap(): ::ffff:0:0/96 becomes IPv4, i.e. no longer IPv6.
+    if octets[..10] == [0u8; 10] && octets[10] == 0xff && octets[11] == 0xff {
+        return skip("unmapped-v4");
+    }
+    Some((Ipv6Addr::from(octets), prefix_len))
+}
+
 impl NetworkMap {
+    /// The masked own IPv6 overlay NETWORK derived from [`NetworkMap::own_v6`]
+    /// (account `/64` ⇒ `fd2a:85e7:f05b:9218::/64`). Interface address and
+    /// network are two different values on purpose (§3.2 note): the address
+    /// keeps its host bits for the platform `LinkAddress`, this one is only for
+    /// routing / `-v6` pair validation.
+    pub fn own_v6_cidr(&self) -> Option<config::Route> {
+        let (addr, prefix_len) = self.own_v6?;
+        config::Route::new_v6(mask_v6_host_bits(addr.octets(), prefix_len), prefix_len)
+    }
+
     /// Convert a decoded `proto::NetworkMap` into the minimal model.
     ///
     /// Errors (strict, per the test contract): peer without `wgPubKey`,
@@ -459,15 +600,18 @@ impl NetworkMap {
             Some(d) => Some(DnsConfig::from_proto(d)?),
             None => None,
         };
+        let peer = map.peer_config.as_ref().map(PeerSelfConfig::from_proto);
+        let own_v6 = peer.as_ref().and_then(|p| p.address_v6);
         Ok(NetworkMap {
             serial: map.serial,
-            peer: map.peer_config.as_ref().map(PeerSelfConfig::from_proto),
+            peer,
             peers,
             peers_is_empty: map.remote_peers_is_empty,
             offline_peers,
             routes,
             skipped_routes,
             dns,
+            own_v6,
         })
     }
 }
@@ -533,6 +677,20 @@ mod tests {
             agent_version: "1.2.3".into(),
             lazy_state: 0,
         }
+    }
+
+    /// Valid IPv6 prefix helper (panics on a bad literal / host bits — tests
+    /// only pass already-masked prefixes).
+    fn v6(text: &str, prefix_len: u8) -> config::Route {
+        let addr = text.parse::<Ipv6Addr>().expect("valid v6 literal").octets();
+        config::Route::new_v6(addr, prefix_len).expect("valid v6 test prefix")
+    }
+
+    /// Compact `PeerConfig.address_v6` bytes (16 address bytes + prefix byte).
+    fn compact_v6(text: &str, prefix_len: u8) -> Vec<u8> {
+        let mut bytes = text.parse::<Ipv6Addr>().expect("valid v6 literal").octets().to_vec();
+        bytes.push(prefix_len);
+        bytes
     }
 
     fn dns_config() -> proto::DnsConfig {
@@ -652,8 +810,8 @@ mod tests {
         assert_eq!(
             p.allowed_ips,
             vec![
-                config::Route { addr: [10, 30, 30, 1], prefix_len: 32 },
-                config::Route { addr: [192, 168, 0, 0], prefix_len: 24 },
+                config::Route::new_v4([10, 30, 30, 1], 32).expect("valid v4 prefix"),
+                config::Route::new_v4([192, 168, 0, 0], 24).expect("valid v4 prefix"),
             ]
         );
         assert!(!model.peers_is_empty);
@@ -664,7 +822,10 @@ mod tests {
         assert_eq!(model.routes.len(), 1);
         let r = &model.routes[0];
         assert_eq!(r.id, "r-1");
-        assert_eq!(r.network, config::Route { addr: [172, 16, 0, 0], prefix_len: 12 });
+        assert_eq!(
+            r.network,
+            config::Route::new_v4([172, 16, 0, 0], 12).expect("valid v4 prefix")
+        );
         assert_eq!(r.metric, 10);
         assert!(r.masquerade);
         assert_eq!(r.domains, vec!["corp.example."]);
@@ -688,6 +849,8 @@ mod tests {
         assert!(model.routes.is_empty());
         assert!(model.dns.is_none());
         assert!(model.peer.is_none());
+        assert!(model.own_v6.is_none());
+        assert!(model.own_v6_cidr().is_none());
         assert!(model.skipped_routes.is_empty());
         // peers_is_empty preserved even when the list is unset (proto3
         // cannot distinguish [] from absent — the explicit flag carries it)
@@ -699,27 +862,300 @@ mod tests {
     #[test]
     fn route_network_host_bits_are_masked() {
         let map = proto::NetworkMap {
-            routes: vec![route("10.1.2.3/24")],
+            routes: vec![
+                route("10.1.2.3/24"),
+                // v6 host bits are masked the same way (/64 byte boundary and
+                // /10 partial byte), while /0 and /128 are valid boundaries.
+                route("fd2a:85e7:f05b:9218::1/64"),
+                route("fd00::/0"),
+                route("fd00::1/128"),
+                route("fdff:1:2:3:ffff:ffff:ffff:ffff/10"),
+            ],
             ..Default::default()
         };
         let model = NetworkMap::from_proto(&map).expect("converts");
-        assert_eq!(model.routes[0].network, config::Route { addr: [10, 1, 2, 0], prefix_len: 24 });
+        assert_eq!(
+            model.routes[0].network,
+            config::Route::new_v4([10, 1, 2, 0], 24).expect("valid v4 prefix")
+        );
+        assert_eq!(model.routes[1].network, v6("fd2a:85e7:f05b:9218::", 64));
+        assert_eq!(model.routes[2].network, v6("::", 0));
+        assert_eq!(model.routes[3].network, v6("fd00::1", 128));
+        // /10 keeps the top 2 bits of the second byte (0xff & 0xc0 = 0xc0).
+        assert_eq!(
+            model.routes[4].network,
+            config::Route::new_v6(
+                [0xfd, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                10
+            )
+            .expect("valid v6 prefix")
+        );
         assert!(model.skipped_routes.is_empty());
     }
 
-    /// Garbage and IPv6 route networks are skipped and REPORTED, not fatal —
+    /// Only an UNPARSEABLE route network is skipped and REPORTED, not fatal —
     /// upstream logs and skips (engine.go:1751-1753); the whole snapshot
-    /// must survive one bad route.
+    /// must survive one bad route. IPv6 route networks are ACCEPTED now (S0
+    /// migration: `fd00::/8` used to be skipped), so `skipped_routes` is
+    /// narrowed to "invalid prefix".
     #[test]
     fn bad_route_networks_are_skipped_and_reported() {
         let map = proto::NetworkMap {
-            routes: vec![route("not-a-prefix"), route("fd00::/8"), route("10.9.0.0/16")],
+            routes: vec![
+                route("not-a-prefix"),
+                route("fd00::/8"),
+                route("10.9.0.0/16"),
+                // invalid prefixes in BOTH families stay skipped.
+                route("fd00::1/129"),
+                route("10.9.1.0/33"),
+            ],
             ..Default::default()
         };
         let model = NetworkMap::from_proto(&map).expect("converts despite skips");
-        assert_eq!(model.routes.len(), 1);
-        assert_eq!(model.routes[0].network, config::Route { addr: [10, 9, 0, 0], prefix_len: 16 });
-        assert_eq!(model.skipped_routes, vec!["not-a-prefix".to_string(), "fd00::/8".to_string()]);
+        assert_eq!(model.routes.len(), 2);
+        assert_eq!(
+            model.routes[0].network,
+            v6("fd00::", 8),
+            "an IPv6 route network is accepted, not skipped"
+        );
+        assert_eq!(
+            model.routes[1].network,
+            config::Route::new_v4([10, 9, 0, 0], 16).expect("valid v4 prefix")
+        );
+        assert_eq!(
+            model.skipped_routes,
+            vec!["not-a-prefix".to_string(), "fd00::1/129".to_string(), "10.9.1.0/33".to_string()]
+        );
+    }
+
+    /// Full v6 map: compact `address_v6` (17B), a `<v6>/128` peer allowed-ip
+    /// and both v6 route shapes (`fd00::/8`, `::/0`) in ONE parse.
+    #[test]
+    fn full_map_with_ipv6_converts_with_fields_intact() {
+        let map = proto::NetworkMap {
+            serial: 43,
+            peer_config: Some(proto::PeerConfig {
+                address: "10.64.0.7".into(),
+                address_v6: compact_v6("fd2a:85e7:f05b:9218::2", 64),
+                ..Default::default()
+            }),
+            remote_peers: vec![peer("QUJDREVGRw==", &["10.30.30.1/32", "fd00::1/128"])],
+            routes: vec![route("fd00::/8"), route("::/0"), route("172.16.0.0/12")],
+            ..Default::default()
+        };
+        let model = NetworkMap::from_proto(&map).expect("converts the full v6 map");
+        assert_eq!(model.serial, 43);
+
+        let own = model.own_v6.expect("address_v6 decoded");
+        assert_eq!(own.0.to_string(), "fd2a:85e7:f05b:9218::2");
+        assert_eq!(own.1, 64, "interface address keeps its host bits");
+        assert_eq!(model.own_v6_cidr(), Some(v6("fd2a:85e7:f05b:9218::", 64)));
+        assert_eq!(model.peer.as_ref().and_then(|p| p.address_v6), Some(own));
+
+        // ONE dual-family allowed-ips vec: the /32 and the /128 side by side.
+        assert_eq!(
+            model.peers[0].allowed_ips,
+            vec![
+                config::Route::new_v4([10, 30, 30, 1], 32).expect("valid v4 prefix"),
+                v6("fd00::1", 128),
+            ]
+        );
+
+        assert_eq!(model.routes.len(), 3);
+        assert_eq!(model.routes[0].network, v6("fd00::", 8));
+        assert_eq!(model.routes[1].network, v6("::", 0));
+        assert!(model.routes[1].network.is_default_v6());
+        assert_eq!(
+            model.routes[2].network,
+            config::Route::new_v4([172, 16, 0, 0], 12).expect("valid v4 prefix")
+        );
+        assert!(model.skipped_routes.is_empty());
+    }
+
+    /// Allowed-IP positive/negative cases: `::/0` and `<v6>/128` are accepted
+    /// into the same vec; an over-long v6 prefix is still a HARD error for peer
+    /// allowed-ips (unchanged strictness), garbage likewise.
+    #[test]
+    fn peer_allowed_ips_accept_ipv6_and_still_reject_bad_prefixes() {
+        let ok = proto::NetworkMap {
+            remote_peers: vec![peer("S1ZBTElE", &["::/0", "fd00::1/128"])],
+            ..Default::default()
+        };
+        let model = NetworkMap::from_proto(&ok).expect("v6 allowed-ips accepted");
+        assert_eq!(model.peers[0].allowed_ips, vec![v6("::", 0), v6("fd00::1", 128)]);
+
+        let over_long = proto::NetworkMap {
+            remote_peers: vec![peer("S1ZBTElE", &["fd00::1/129"])],
+            ..Default::default()
+        };
+        let err = NetworkMap::from_proto(&over_long).unwrap_err();
+        assert!(
+            matches!(&err, ManagementError::Parse(m) if m.contains("fd00::1/129") && m.contains("128")),
+            "{err:?}"
+        );
+
+        let garbage = proto::NetworkMap {
+            remote_peers: vec![peer("S1ZBTElE", &["not-a-prefix"])],
+            ..Default::default()
+        };
+        assert!(NetworkMap::from_proto(&garbage).is_err(), "garbage stays a hard error");
+    }
+
+    /// `address_v6` compact decoding: only a 17-byte, prefix-≤128,
+    /// still-IPv6-after-`Unmap()` value is usable; everything else is treated
+    /// as not delivered (`own_v6 == None`) and logged, never fatal.
+    #[test]
+    fn address_v6_compact_decoding_accepts_only_a_usable_17_byte_ipv6_prefix() {
+        let with_bytes = |address_v6: Vec<u8>| {
+            let map = proto::NetworkMap {
+                peer_config: Some(proto::PeerConfig {
+                    address: "10.64.0.7".into(),
+                    address_v6,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            NetworkMap::from_proto(&map).expect("a skipped address_v6 never fails the map")
+        };
+
+        // positive: interface address keeps the host bits, cidr is masked.
+        let ok = with_bytes(compact_v6("fd2a:85e7:f05b:9218::2", 64));
+        assert_eq!(
+            ok.own_v6.map(|(addr, prefix)| (addr.to_string(), prefix)),
+            Some(("fd2a:85e7:f05b:9218::2".to_string(), 64))
+        );
+        assert_eq!(ok.own_v6_cidr(), Some(v6("fd2a:85e7:f05b:9218::", 64)));
+        // `/0` is a valid prefix: the interface address is kept, the cidr is ::/0.
+        let any = with_bytes(compact_v6("fd2a:85e7:f05b:9218::2", 0));
+        assert_eq!(
+            any.own_v6.map(|(addr, prefix)| (addr.to_string(), prefix)),
+            Some(("fd2a:85e7:f05b:9218::2".to_string(), 0))
+        );
+        assert_eq!(any.own_v6_cidr(), Some(v6("::", 0)));
+        // a /128 host address is preserved verbatim.
+        let host = with_bytes(compact_v6("fd00::1", 128));
+        assert_eq!(host.own_v6_cidr(), Some(v6("fd00::1", 128)));
+
+        // empty = not delivered (the normal S0–S3 state).
+        let empty = with_bytes(Vec::new());
+        assert_eq!(empty.own_v6, None);
+        assert_eq!(empty.own_v6_cidr(), None);
+        assert_eq!(empty.peer.as_ref().and_then(|p| p.address_v6), None);
+
+        // 5B (an IPv4 compact prefix), 16B (prefix byte missing) and 18B are
+        // rejected by LENGTH.
+        let seventeen = compact_v6("fd00::1", 128);
+        let negatives: Vec<Vec<u8>> = vec![
+            vec![10, 0, 0, 7, 16],
+            seventeen[..16].to_vec(),
+            {
+                let mut long = seventeen.clone();
+                long.push(0);
+                long
+            },
+            // prefix 129 is out of range even at the right length.
+            compact_v6("fd00::1", 129),
+            // `::ffff:a.b.c.d` normalizes to IPv4 via `Unmap()`: not IPv6.
+            compact_v6("::ffff:10.0.0.1", 128),
+        ];
+        for bytes in negatives {
+            let model = with_bytes(bytes.clone());
+            assert_eq!(model.own_v6, None, "rejected address_v6 {bytes:?}");
+            assert_eq!(model.own_v6_cidr(), None, "rejected address_v6 {bytes:?}");
+            assert_eq!(
+                model.peer.as_ref().and_then(|p| p.address_v6),
+                None,
+                "rejected address_v6 {bytes:?}"
+            );
+        }
+
+        // A bad own_v6 never blocks the SAME map's IPv4 / DNS / peer parsing.
+        let mixed = NetworkMap::from_proto(&proto::NetworkMap {
+            serial: 44,
+            peer_config: Some(proto::PeerConfig {
+                address: "10.64.0.7".into(),
+                address_v6: compact_v6("::ffff:10.0.0.1", 128),
+                ..Default::default()
+            }),
+            remote_peers: vec![peer("S1ZBTElE", &["10.30.30.1/32", "fd00::1/128"])],
+            routes: vec![route("10.9.0.0/16"), route("fd00::/8")],
+            dns_config: Some(dns_config()),
+            offline_peers: vec![peer("T0ZGTElORQ==", &["10.9.9.9/32"])],
+            ..Default::default()
+        })
+        .expect("a bad own_v6 must not block the rest of the map");
+        assert_eq!(mixed.own_v6, None);
+        assert_eq!(mixed.peer.as_ref().and_then(|p| p.address.as_deref()), Some("10.64.0.7"));
+        assert_eq!(mixed.peers[0].allowed_ips.len(), 2);
+        assert_eq!(mixed.offline_peers[0].allowed_ips.len(), 1);
+        assert_eq!(mixed.routes.len(), 2);
+        assert!(mixed.skipped_routes.is_empty());
+        assert!(mixed.dns.as_ref().is_some_and(|d| d.service_enable));
+
+        // A NEW full map that drops address_v6 must not retain the old value.
+        let full = |address_v6: Vec<u8>| proto::NetworkMap {
+            serial: 45,
+            peer_config: Some(proto::PeerConfig {
+                address: "10.64.0.7".into(),
+                address_v6,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(NetworkMap::from_proto(&full(compact_v6("fd2a:85e7:f05b:9218::2", 64)))
+            .unwrap()
+            .own_v6
+            .is_some());
+        assert_eq!(NetworkMap::from_proto(&full(Vec::new())).unwrap().own_v6, None);
+    }
+
+    /// Management parse boundaries: both families mask FIRST and then use the
+    /// strict constructor; v6 refuses a bare address; mapped text is still an
+    /// IPv6 route, so the IPv4 product lane can never consume it.
+    #[test]
+    fn prefix_parsing_boundaries_are_per_family() {
+        // v6 /0, non-byte-aligned /10, /128.
+        assert_eq!(parse_masked_prefix("fd00::/0").expect("/0"), v6("::", 0));
+        assert_eq!(
+            parse_masked_prefix("fdff:1:2:3:ffff:ffff:ffff:ffff/10").expect("/10"),
+            config::Route::new_v6(
+                [0xfd, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                10
+            )
+            .expect("valid v6 prefix")
+        );
+        assert_eq!(parse_masked_prefix("fd00::1/128").expect("/128"), v6("fd00::1", 128));
+
+        // /129, garbage address, garbage prefix length and a bare v6 address
+        // are all errors (v6 REQUIRES an explicit prefix).
+        for bad in ["fd00::1/129", "fd00::zz/64", "fd00::1/nope", "fd00::1"] {
+            assert!(parse_masked_prefix(bad).is_err(), "{bad} must be rejected");
+        }
+
+        // Textual v4-mapped input is accepted as a V6 route — the current IPv4
+        // application only ever reads `addr_v4()`, so it cannot enter it.
+        let mapped = parse_masked_prefix("::ffff:1.2.3.4/128").expect("v6-mapped is a v6 prefix");
+        assert_eq!(mapped.family(), config::Family::V6);
+        assert_eq!(mapped.addr_v4(), None);
+
+        // IPv4 keeps the historical bare-address ⇒ /32 rule and the old errors.
+        assert_eq!(
+            parse_masked_prefix("10.1.2.3").expect("v4 bare"),
+            config::Route::new_v4([10, 1, 2, 3], 32).expect("valid v4 prefix")
+        );
+        assert!(parse_masked_prefix("10.1.2.3/33").is_err());
+    }
+
+    /// Garbage allowed-ips are a hard error for OFFLINE peers too (the online
+    /// case is pinned by `peer_allowed_ip_garbage_is_an_error`, unchanged).
+    #[test]
+    fn offline_peer_allowed_ip_garbage_is_an_error() {
+        let map = proto::NetworkMap {
+            offline_peers: vec![peer("T0ZGTElORQ==", &["10.0.0.1/32", "oops"])],
+            ..Default::default()
+        };
+        let err = NetworkMap::from_proto(&map).unwrap_err();
+        assert!(matches!(&err, ManagementError::Parse(m) if m.contains("oops")), "{err:?}");
     }
 
     #[test]

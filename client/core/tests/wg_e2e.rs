@@ -149,7 +149,7 @@ use netbird_core::peer_conn::{
 };
 use netbird_core::sys;
 use netbird_core::tun::TunFd;
-use netbird_core::wg_device::{WgDevice, WgDeviceApplier, WgDeviceConfig, WgDeviceStats};
+use netbird_core::wg_device::{WgDevice, WgDeviceApplier, WgDeviceConfig, WgDeviceStats, WgPeerSpec};
 
 // ---------------------------------------------------------------------------
 // explicit TEST key material (synthetic; never real deployment secrets) and
@@ -258,8 +258,29 @@ fn ip_udp_packet(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[
     p
 }
 
-fn write_tun(node: &Node, frame: &[u8]) {
-    let (n, e) = sys::write_fd(node.tun_test_end, frame);
+fn v6_addr(text: &str) -> [u8; 16] {
+    text.parse::<std::net::Ipv6Addr>().expect("valid v6 literal").octets()
+}
+
+/// One IPv6/UDP packet: 40-byte fixed header + UDP header + payload. The
+/// header layout is the one `ipv6_dst` reads (dst at bytes 24..40).
+fn ipv6_udp_packet(dst: [u8; 16], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let src = v6_addr("fd00::99");
+    let mut p = Vec::with_capacity(48 + payload.len());
+    p.extend_from_slice(&[0x60, 0, 0, 0]); // version 6, tc 0, flow 0
+    p.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p.extend_from_slice(&[17, 64]); // next header UDP, hop limit 64
+    p.extend_from_slice(&src);
+    p.extend_from_slice(&dst);
+    p.extend_from_slice(&sport.to_be_bytes());
+    p.extend_from_slice(&dport.to_be_bytes());
+    p.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0]); // udp checksum 0 (inner checksums are not validated)
+    p.extend_from_slice(payload);
+    p
+}
+
+fn write_tun(node: &Node, frame: &[u8]) {    let (n, e) = sys::write_fd(node.tun_test_end, frame);
     assert_eq!((n as usize, e), (frame.len(), 0), "TUN-side test write");
 }
 
@@ -382,16 +403,40 @@ impl Node {
         peers: Vec<(&str, Vec<([u8; 4], u8)>)>,
         cfg: WgDeviceConfig,
     ) -> Node {
+        Node::adopt_families(
+            wg_raw,
+            _addr,
+            key,
+            peers.into_iter().map(|(k, ips)| (k, ips, Vec::new())).collect(),
+            cfg,
+        )
+    }
+
+    /// S1 dual-family variant: per-peer `(key, v4 allowed_ips, v6 allowed_ips)`
+    /// — the v6 entries ride `WgPeerEntry.allowed_ips` as `config::Route::new_v6`
+    /// exactly like the network map hands them in.
+    fn adopt_families(
+        wg_raw: i32,
+        _addr: [u8; 4],
+        key: &str,
+        peers: Vec<(&str, Vec<([u8; 4], u8)>, Vec<([u8; 16], u8)>)>,
+        cfg: WgDeviceConfig,
+    ) -> Node {
         let (tun_raw, test_end) = tun_socketpair();
         let tun = TunFd::dup_from_raw(tun_raw).expect("tun dup");
         let dev = WgDevice::adopt(cfg, wg_raw, tun).expect("device adopt");
         let entries: Vec<WgPeerEntry> = peers
             .into_iter()
-            .map(|(k, ips)| WgPeerEntry {
+            .map(|(k, ips, ips_v6)| WgPeerEntry {
                 pub_key_b64: k.to_string(),
                 allowed_ips: ips
                     .iter()
-                    .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+                    .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
+                    .chain(
+                        ips_v6
+                            .iter()
+                            .map(|&(a, p)| config::Route::new_v6(a, p).expect("valid v6 test route")),
+                    )
                     .collect(),
             })
             .collect();
@@ -405,6 +450,18 @@ impl Node {
             tun_test_end: test_end,
             raws: Mutex::new(vec![wg_raw, tun_raw, test_end]),
         }
+    }
+
+    /// S1 v6 node: same harness, v6 entries allowed per peer.
+    fn build_v6(
+        secret: &[u8; 32],
+        addr: [u8; 4],
+        key: &str,
+        peers: Vec<(&str, Vec<([u8; 4], u8)>, Vec<([u8; 16], u8)>)>,
+    ) -> Node {
+        let (wg_raw, _port) = udp_socket_lo();
+        let cfg = test_config(secret);
+        Node::adopt_families(wg_raw, addr, key, peers, cfg)
     }
 
     fn port(&self) -> u16 {
@@ -658,6 +715,100 @@ fn allowed_ips_longest_prefix_routes_and_unmatched_drops() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. S1 IPv6 overlay: dual-family LPM + lifecycle gate, two real devices
+// ---------------------------------------------------------------------------
+
+/// S1 acceptance: a REAL IPv6 overlay frame crosses two devices exactly like
+/// an IPv4 frame, but ONLY while the v6 lifecycle is Active. `NeverEnabled`
+/// keeps today's rule — the frame is a short-frame drop at the source and
+/// nothing reaches the destination TUN. The destination runs Active so the
+/// inbound generation gate writes the plaintext (design §4 S1).
+#[test]
+fn ipv6_overlay_frame_crosses_two_devices_only_when_active() {
+    let a_v6 = v6_addr("fd00::a");
+    let b_v6 = v6_addr("fd00::b");
+    let a = Node::build_v6(
+        &SECRET_A,
+        ADDR_A,
+        key_a(),
+        // A routes B's /128 through the tunnel; B routes A's /128 back.
+        vec![(key_b(), vec![(ADDR_B, 32)], vec![(b_v6, 128)])],
+    );
+    let b = Node::build_v6(
+        &SECRET_B,
+        ADDR_B,
+        key_b(),
+        vec![(key_a(), vec![(ADDR_A, 32)], vec![(a_v6, 128)])],
+    );
+    let mut now = 5_000u64;
+    let frame = ipv6_udp_packet(b_v6, 40_000, 8080, b"v6-overlay");
+
+    // NeverEnabled (the default): the outbound frame is a short-frame drop,
+    // exactly as before S1, and B sees nothing. No handshake is needed for
+    // this check — the drop happens before any encapsulation.
+    let short0 = a.stats().short_frame_drops;
+    write_tun(&a, &frame);
+    assert_eq!(a.dev(|d| d.service_tun(now)), 1, "the frame was read off the TUN");
+    assert_eq!(a.stats().short_frame_drops, short0 + 1);
+    assert_eq!(a.stats().no_route_drops, 0, "v6 never falls into the v4 no-route path");
+    assert!(read_tun(&b).is_none(), "NeverEnabled must not forward the v6 frame");
+
+    // Active on both sides, THEN establish: the lifecycle never touches the
+    // handshake, and the settle pump drains the simultaneous-initiation glare
+    // before the first data frame (a plaintext packet WG will not retransmit).
+    // S1-b: walk the REAL receipt path (begin → same-generation confirm); a
+    // bare state setter no longer exists on the production surface.
+    a.dev(|d| {
+        d.begin_v6_generation(1);
+        assert!(d.confirm_v6_generation(1), "generation 1 must apply");
+    });
+    b.dev(|d| {
+        d.begin_v6_generation(1);
+        assert!(d.confirm_v6_generation(1), "generation 1 must apply");
+    });
+    establish(&a, &b, &mut now);
+    for _ in 0..50 {
+        step(&a, now);
+        step(&b, now);
+        now += 10;
+    }
+
+    // The same bytes cross and land in B's TUN.
+    let v6_tx0 = a.stats().tx_packets;
+    let v6_wire0 = a.stats().tx_bytes;
+    let v6_peer0 = a.dev(|d| d.peers()[0].tx_bytes);
+    let got = carry_frame(&a, &b, &mut now, &frame);
+    assert_eq!(got, frame, "B must read the exact IPv6 frame A wrote");
+    assert_eq!(a.stats().short_frame_drops, short0 + 1, "Active adds no short drop");
+
+    // S1-b product accounting (§3.3 item 2 / D): a forwarded v6 frame enters
+    // the SAME counters as a v4 frame — device `tx_packets`/`tx_bytes` and the
+    // peer's plaintext `tx_bytes` — with the same increments for the same
+    // input size. A v4 frame of EXACTLY the v6 frame's length must charge the
+    // same amounts (one data datagram; identical encapsulation cost).
+    let v6_tx = a.stats().tx_packets - v6_tx0;
+    let v6_wire = a.stats().tx_bytes - v6_wire0;
+    let v6_peer = a.dev(|d| d.peers()[0].tx_bytes) - v6_peer0;
+    assert_eq!(v6_tx, 1, "one forwarded v6 frame ⇒ one device tx packet");
+    assert_eq!(v6_peer, frame.len() as u64, "the peer is charged the plaintext bytes");
+    assert!(v6_wire > 0, "encapsulated bytes are counted too");
+
+    let v4 = ip_udp_packet(ADDR_A, ADDR_B, 40_002, 8080, &[0x11u8; 30]);
+    assert_eq!(v4.len(), frame.len(), "fixture: the two frames must be the same size");
+    let v4_tx0 = a.stats().tx_packets;
+    let v4_wire0 = a.stats().tx_bytes;
+    let v4_peer0 = a.dev(|d| d.peers()[0].tx_bytes);
+    assert_eq!(carry_frame(&a, &b, &mut now, &v4), v4);
+    assert_eq!(a.stats().tx_packets - v4_tx0, v6_tx, "same tx_packets rule");
+    assert_eq!(a.stats().tx_bytes - v4_wire0, v6_wire, "same encapsulated-bytes rule");
+    assert_eq!(
+        a.dev(|d| d.peers()[0].tx_bytes) - v4_peer0,
+        v6_peer,
+        "same per-peer plaintext rule"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 4. tunnel_ready ↔ N3-7 default-route gate, through the REAL seam
 // ---------------------------------------------------------------------------
 
@@ -670,7 +821,7 @@ fn gated_map(peers: Vec<PeerInfo>) -> NetworkMap {
         offline_peers: vec![],
         routes: vec![ManagedRoute {
             id: "r-default".into(),
-            network: config::Route { addr: [0, 0, 0, 0], prefix_len: 0 },
+            network: config::Route::new_v4([0, 0, 0, 0], 0).expect("valid v4 test route"),
             domains: vec![],
             net_id: "net-d".into(),
             network_type: 1,
@@ -682,13 +833,14 @@ fn gated_map(peers: Vec<PeerInfo>) -> NetworkMap {
         }],
         skipped_routes: vec![],
         dns: None,
+        own_v6: None,
     }
 }
 
 fn one_peer_map() -> NetworkMap {
     gated_map(vec![PeerInfo {
         wg_pub_key: key_b().to_string(),
-        allowed_ips: vec![config::Route { addr: [10, 99, 0, 2], prefix_len: 32 }],
+        allowed_ips: vec![config::Route::new_v4([10, 99, 0, 2], 32).expect("valid v4 test route")],
         fqdn: None,
     }])
 }
@@ -1269,12 +1421,15 @@ fn applier_peer_set_follows_network_map_snapshots() {
     // fail-closed: endpoint for an UNREGISTERED peer is a config bug
     assert!(app.apply_endpoint(key_b(), [127, 0, 0, 1], 1).is_err());
 
-    // invalid spec (bad prefix) is rejected BEFORE any mutation
-    assert!(app
-        .apply_peers(&[WgPeerEntry {
-            pub_key_b64: key_b().to_string(),
-            allowed_ips: vec![config::Route { addr: [10, 0, 0, 0], prefix_len: 40 }],
-        }])
+    // invalid spec (bad prefix) is rejected BEFORE any mutation. A typed
+    // `config::Route` can no longer represent /40 (the constructors bound the
+    // prefix per family), so the raw spec entry point keeps the device-level
+    // prefix check exercised.
+    assert!(a
+        .dev(|d| d.set_peers(
+            &[WgPeerSpec::new(key_b(), vec![([10, 0, 0, 0], 40)])],
+            sys::mono_ms(),
+        ))
         .is_err());
     assert_eq!(a.dev(|d| d.peer_count()), 1, "failed snapshot must not mutate");
 
@@ -1406,7 +1561,7 @@ fn entry(key: &str, ips: &[([u8; 4], u8)]) -> WgPeerEntry {
         pub_key_b64: key.to_string(),
         allowed_ips: ips
             .iter()
-            .map(|&(a, p)| config::Route { addr: a, prefix_len: p })
+            .map(|&(a, p)| config::Route::new_v4(a, p).expect("valid v4 test route"))
             .collect(),
     }
 }

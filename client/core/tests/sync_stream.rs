@@ -162,6 +162,7 @@ fn peer_meta() -> PeerMeta {
         os_name: "harmonyos".into(),
         os_version: "26.0.0".into(),
         netbird_version: "0.1.0".into(),
+        disable_ipv6: Default::default(),
     }
 }
 
@@ -637,7 +638,8 @@ async fn sync_first_frame_and_updates_decode_in_order() {
     assert_eq!(map1.peers[0].fqdn.as_deref(), Some("peer1.example.net"));
     assert_eq!(
         map1.peers[0].allowed_ips,
-        vec![netbird_core::config::Route { addr: [10, 30, 30, 1], prefix_len: 32 }]
+        vec![netbird_core::config::Route::new_v4([10, 30, 30, 1], 32)
+            .expect("valid v4 test route")]
     );
     let pc = map1.peer.as_ref().expect("own peer config");
     assert_eq!(pc.address.as_deref(), Some("10.64.0.9"));
@@ -653,7 +655,7 @@ async fn sync_first_frame_and_updates_decode_in_order() {
     assert_eq!(map1.routes[0].id, "r-100");
     assert_eq!(
         map1.routes[0].network,
-        netbird_core::config::Route { addr: [172, 16, 0, 0], prefix_len: 12 }
+        netbird_core::config::Route::new_v4([172, 16, 0, 0], 12).expect("valid v4 test route")
     );
     // dns
     let dns = map1.dns.as_ref().expect("dns 1");
