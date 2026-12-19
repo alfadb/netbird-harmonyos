@@ -595,9 +595,11 @@ async fn physical(
 // win cancel a member mid-flight.
 //
 // The lines are the DNS analogue of `DnsStats` above: INDEXES, RESULT TOKENS
-// and DURATIONS only. No query name, no server address and no reply content can
-// ever reach one — the same red line `DnsStats` states. `group=` is the group's
-// position in the request's resolved group list (groups race concurrently).
+// and DURATIONS, plus the queried domain (`name=`) and its record type
+// (`qtype=`) on every detail line — the user-facing requirement that makes an
+// `all-failed` readable. No server address and no reply content can ever reach
+// one. `group=` is the group's position in the request's resolved group list
+// (groups race concurrently). The window summary stays domain-free.
 //
 // RATE GATE (P6 V6, 2026-11-30): the detail lines are written ONLY for a slow or
 // non-clean group. A healthy device answers every lookup in a few ms, so a
@@ -670,25 +672,36 @@ fn take_group_lines() -> Vec<String> {
     GROUP_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
-/// `dns:group-start|group=N|upstreams=i|stagger_ms=x|deadline_ms=y` — the group
-/// shape ONCE per group, written together with the other detail lines once the
-/// verdict says the group is worth reporting. `deadline_ms` is the bound this
-/// path actually enforces: the shared 5 s group deadline for a race, the
-/// member's own 4 s exchange bound for a lone upstream.
-fn group_start_line(group: usize, upstreams: usize, stagger: Duration, deadline: Duration) -> String {
+/// `dns:group-start|group=N|upstreams=i|stagger_ms=x|deadline_ms=y|name=…|qtype=…`
+/// — the group shape ONCE per group, written together with the other detail
+/// lines once the verdict says the group is worth reporting. `deadline_ms` is
+/// the bound this path actually enforces: the shared 5 s group deadline for a
+/// race, the member's own 4 s exchange bound for a lone upstream.
+fn group_start_line(
+    group: usize,
+    name: &str,
+    qtype: &str,
+    upstreams: usize,
+    stagger: Duration,
+    deadline: Duration,
+) -> String {
     format!(
-        "dns:group-start|group={group}|upstreams={upstreams}|stagger_ms={}|deadline_ms={}",
+        "dns:group-start|group={group}|upstreams={upstreams}|stagger_ms={}|deadline_ms={}|\
+         name={name}|qtype={qtype}",
         stagger.as_millis(),
         deadline.as_millis()
     )
 }
 
-/// `dns:group-member|group=N|member=i|started_at_ms=x|result=…|elapsed_ms=y` —
-/// ONE line per started member, in member order. `started_at_ms` is measured
-/// from the group start, so the stagger is visible without a second "started"
-/// line per member; `result` is `ok|timeout|servfail|cancelled`.
+/// `dns:group-member|group=N|member=i|started_at_ms=x|result=…|elapsed_ms=y|
+/// name=…|qtype=…` — ONE line per started member, in member order.
+/// `started_at_ms` is measured from the group start, so the stagger is visible
+/// without a second "started" line per member; `result` is
+/// `ok|timeout|servfail|cancelled`.
 fn group_member_line(
     group: usize,
+    name: &str,
+    qtype: &str,
     member: usize,
     started_at_ms: u128,
     result: &str,
@@ -696,23 +709,52 @@ fn group_member_line(
 ) -> String {
     format!(
         "dns:group-member|group={group}|member={member}|started_at_ms={started_at_ms}|\
-         result={result}|elapsed_ms={elapsed_ms}"
+         result={result}|elapsed_ms={elapsed_ms}|name={name}|qtype={qtype}"
     )
 }
 
 /// `dns:group-verdict|group=N|verdict=first-win|deadline|all-failed|total_ms=x`
 /// plus `winner=i` ONLY for `first-win`: a fabricated winner index on a group
-/// that had none would be worse than an absent field.
-fn group_verdict_line(group: usize, verdict: &str, total_ms: u128, winner: Option<usize>) -> String {
+/// that had none would be worse than an absent field; then `name=…|qtype=…`.
+fn group_verdict_line(
+    group: usize,
+    name: &str,
+    qtype: &str,
+    verdict: &str,
+    total_ms: u128,
+    winner: Option<usize>,
+) -> String {
     match winner {
         Some(winner) => format!(
-            "dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}|winner={winner}"
+            "dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}|\
+             winner={winner}|name={name}|qtype={qtype}"
         ),
-        None => format!("dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}"),
+        None => format!(
+            "dns:group-verdict|group={group}|verdict={verdict}|total_ms={total_ms}|\
+             name={name}|qtype={qtype}"
+        ),
     }
 }
 
-/// One member's recorded exit — all a detail line needs, and domain-free.
+/// The queried domain and record type of ONE query wire, as printed on the
+/// group's detail lines. The name is the query's presentation form verbatim
+/// (the user asked to see the domain as queried); a malformed wire falls back
+/// to `?` so the field is still present.
+fn query_question(query: &[u8]) -> (String, String) {
+    use hickory_proto::op::Message;
+    Message::from_vec(query)
+        .ok()
+        .and_then(|message| {
+            message
+                .queries()
+                .first()
+                .map(|question| (question.name().to_string(), question.query_type().to_string()))
+        })
+        .unwrap_or_else(|| ("?".into(), "?".into()))
+}
+
+/// One member's recorded exit — the per-member fields of its detail line.
+/// The queried name and type are passed separately to the line builders.
 struct MemberRecord {
     member: usize,
     started_at_ms: u128,
@@ -914,6 +956,8 @@ fn group_summary_line(
 /// it can only be `first-win` or `all-failed`.
 async fn race_observed<T, F, Fut>(
     group: usize,
+    name: &str,
+    qtype: &str,
     len: usize,
     deadline: Duration,
     summaries: Arc<Mutex<GroupSummaries>>,
@@ -978,10 +1022,12 @@ where
         || verdict != "first-win"
         || members.iter().any(|member| member.result != "ok");
     if detailed {
-        emit_group_line(&group_start_line(group, len, stagger, deadline));
+        emit_group_line(&group_start_line(group, name, qtype, len, stagger, deadline));
         for member in &members {
             emit_group_line(&group_member_line(
                 group,
+                name,
+                qtype,
                 member.member,
                 member.started_at_ms,
                 member.result,
@@ -990,6 +1036,8 @@ where
         }
         emit_group_line(&group_verdict_line(
             group,
+            name,
+            qtype,
             verdict,
             total_ms,
             if answer.is_some() { winner } else { None },
@@ -1014,13 +1062,18 @@ async fn race_groups(
     summaries: Arc<Mutex<GroupSummaries>>,
 ) -> Option<Vec<u8>> {
     let mut tasks = JoinSet::new();
+    let (name, qtype) = query_question(query);
     for (index, group) in groups.into_iter().enumerate() {
         let query = query.to_vec();
         let supply = supply.clone();
         let summaries = summaries.clone();
+        let name = name.clone();
+        let qtype = qtype.clone();
         // `group=` in every observation line is this index: groups of one
         // request race concurrently, so the index is what joins their lines.
-        tasks.spawn(async move { race_group(index, supply, group, query, tcp, summaries).await });
+        tasks.spawn(async move {
+            race_group(index, supply, group, query, tcp, summaries, name, qtype).await
+        });
     }
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some(wire)) = result {
@@ -1039,12 +1092,14 @@ async fn race_group(
     query: Vec<u8>,
     tcp: bool,
     summaries: Arc<Mutex<GroupSummaries>>,
+    name: String,
+    qtype: String,
 ) -> Option<Vec<u8>> {
     let len = servers.len();
     // Official upstream.go:407-425 tryRace: a lone member has no group race and
     // keeps the exchange's own 4 s bound (UpstreamTimeout).
     let deadline = if len == 1 { EXCHANGE_TIMEOUT } else { GROUP_DEADLINE };
-    race_observed(group, len, deadline, summaries, move |idx| {
+    race_observed(group, &name, &qtype, len, deadline, summaries, move |idx| {
         let supply = supply.clone();
         let query = query.clone();
         let server = servers[idx];
@@ -1234,7 +1289,7 @@ mod tests {
         let summaries = summaries();
         let start = tokio::time::Instant::now();
         let answer: Option<Vec<u8>> =
-            race_observed(0, 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            race_observed(0, "host.test", "A", 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
                 if idx == 0 {
                     tokio::time::sleep(EXCHANGE_TIMEOUT).await;
                     MemberOutcome::Timeout
@@ -1252,11 +1307,11 @@ mod tests {
         assert_eq!(
             take_group_lines(),
             vec![
-                "dns:group-start|group=0|upstreams=3|stagger_ms=2000|deadline_ms=5000",
-                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000",
-                "dns:group-member|group=0|member=1|started_at_ms=2000|result=cancelled|elapsed_ms=3000",
-                "dns:group-member|group=0|member=2|started_at_ms=4000|result=cancelled|elapsed_ms=1000",
-                "dns:group-verdict|group=0|verdict=deadline|total_ms=5000",
+                "dns:group-start|group=0|upstreams=3|stagger_ms=2000|deadline_ms=5000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=1|started_at_ms=2000|result=cancelled|elapsed_ms=3000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=2|started_at_ms=4000|result=cancelled|elapsed_ms=1000|name=host.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=deadline|total_ms=5000|name=host.test|qtype=A",
             ]
         );
     }
@@ -1269,7 +1324,7 @@ mod tests {
         let _ = take_group_lines();
         let summaries = summaries();
         let start = tokio::time::Instant::now();
-        let answer = race_observed(1, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+        let answer = race_observed(1, "host.test", "A", 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
             if idx == 1 {
                 MemberOutcome::Answer(b"answer".to_vec())
             } else {
@@ -1286,10 +1341,10 @@ mod tests {
         assert_eq!(
             take_group_lines(),
             vec![
-                "dns:group-start|group=1|upstreams=2|stagger_ms=2500|deadline_ms=5000",
-                "dns:group-member|group=1|member=0|started_at_ms=0|result=cancelled|elapsed_ms=2500",
-                "dns:group-member|group=1|member=1|started_at_ms=2500|result=ok|elapsed_ms=0",
-                "dns:group-verdict|group=1|verdict=first-win|total_ms=2500|winner=1",
+                "dns:group-start|group=1|upstreams=2|stagger_ms=2500|deadline_ms=5000|name=host.test|qtype=A",
+                "dns:group-member|group=1|member=0|started_at_ms=0|result=cancelled|elapsed_ms=2500|name=host.test|qtype=A",
+                "dns:group-member|group=1|member=1|started_at_ms=2500|result=ok|elapsed_ms=0|name=host.test|qtype=A",
+                "dns:group-verdict|group=1|verdict=first-win|total_ms=2500|winner=1|name=host.test|qtype=A",
             ]
         );
     }
@@ -1304,7 +1359,7 @@ mod tests {
     async fn a_single_upstream_group_reports_without_a_group_race() {
         let _ = take_group_lines();
         let summaries = summaries();
-        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+        let answer = race_observed(0, "host.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             MemberOutcome::Answer(b"one".to_vec())
         })
@@ -1313,14 +1368,14 @@ mod tests {
         assert_eq!(
             take_group_lines(),
             vec![
-                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
-                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=1000",
-                "dns:group-verdict|group=0|verdict=first-win|total_ms=1000|winner=0",
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=1000|name=host.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=first-win|total_ms=1000|winner=0|name=host.test|qtype=A",
             ]
         );
 
         let answer: Option<Vec<u8>> =
-            race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            race_observed(0, "host.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
                 tokio::time::sleep(EXCHANGE_TIMEOUT).await;
                 MemberOutcome::Timeout
             })
@@ -1329,9 +1384,9 @@ mod tests {
         assert_eq!(
             take_group_lines(),
             vec![
-                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
-                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000",
-                "dns:group-verdict|group=0|verdict=all-failed|total_ms=4000",
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=timeout|elapsed_ms=4000|name=host.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=all-failed|total_ms=4000|name=host.test|qtype=A",
             ]
         );
     }
@@ -1346,7 +1401,7 @@ mod tests {
     async fn a_healthy_fast_first_win_writes_only_the_window_summary() {
         let _ = take_group_lines();
         let summaries = summaries();
-        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+        let answer = race_observed(0, "host.test", "A", 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
             if idx == 0 {
                 tokio::time::sleep(Duration::from_millis(8)).await;
                 MemberOutcome::Answer(b"fast".to_vec())
@@ -1365,7 +1420,7 @@ mod tests {
         // line reports the ENDED window (a measured `window_ms`) and this lookup
         // opens the next one.
         tokio::time::advance(Duration::from_secs(10)).await;
-        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+        let answer = race_observed(0, "host.test", "A", 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
             if idx == 0 {
                 MemberOutcome::Answer(b"fast".to_vec())
             } else {
@@ -1383,7 +1438,7 @@ mod tests {
         // The counters reset with the window: the next boundary reports only its
         // own window (this lookup answered in 0 ms).
         tokio::time::advance(Duration::from_secs(10)).await;
-        let answer = race_observed(0, 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+        let answer = race_observed(0, "host.test", "A", 2, GROUP_DEADLINE, summaries.clone(), |idx| async move {
             if idx == 0 {
                 MemberOutcome::Answer(b"fast".to_vec())
             } else {
@@ -1408,7 +1463,7 @@ mod tests {
     async fn a_slow_healthy_first_win_crosses_the_slow_gate() {
         let _ = take_group_lines();
         let summaries = summaries();
-        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+        let answer = race_observed(0, "host.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
             tokio::time::sleep(Duration::from_millis(249)).await;
             MemberOutcome::Answer(b"n".to_vec())
         })
@@ -1419,7 +1474,7 @@ mod tests {
             "249 ms is still a healthy fast lookup"
         );
 
-        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+        let answer = race_observed(0, "host.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
             tokio::time::sleep(Duration::from_millis(250)).await;
             MemberOutcome::Answer(b"s".to_vec())
         })
@@ -1428,24 +1483,23 @@ mod tests {
         assert_eq!(
             take_group_lines(),
             vec![
-                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000",
-                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=250",
-                "dns:group-verdict|group=0|verdict=first-win|total_ms=250|winner=0",
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=host.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=250|name=host.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=first-win|total_ms=250|winner=0|name=host.test|qtype=A",
             ]
         );
     }
 
-    /// The observation red line (`DnsStats`): whether it is a detail line or a
-    /// window summary, a group line carries indexes, result tokens and durations
-    /// ONLY — never a query name, a server address or a reply byte. Structural
-    /// check ("no dot": both addresses and domain names carry one) plus the two
-    /// literals the PC capture used.
+    /// The user-facing requirement: every DETAIL line (including a failure
+    /// group) names the queried domain and record type; the window summary
+    /// stays an aggregate without `name=`. No server address ever reaches
+    /// either shape.
     #[tokio::test(start_paused = true)]
-    async fn group_lines_never_carry_a_domain_name_or_an_address() {
+    async fn group_detail_lines_carry_the_queried_name_and_the_summary_does_not() {
         let _ = take_group_lines();
         let summaries = summaries();
         let answer: Option<Vec<u8>> =
-            race_observed(0, 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
+            race_observed(0, "example.test", "AAAA", 3, GROUP_DEADLINE, summaries.clone(), |idx| async move {
                 if idx == 0 {
                     tokio::time::sleep(EXCHANGE_TIMEOUT).await;
                     MemberOutcome::Timeout
@@ -1458,7 +1512,7 @@ mod tests {
         // One window later, a healthy lookup closes the window: both line shapes
         // are checked, not just the gated detail ones.
         tokio::time::advance(Duration::from_secs(10)).await;
-        let answer = race_observed(0, 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+        let answer = race_observed(0, "example.test", "AAAA", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
             MemberOutcome::Answer(b"ok".to_vec())
         })
         .await;
@@ -1472,12 +1526,79 @@ mod tests {
             lines.iter().any(|line| line.starts_with("dns:group-verdict|")),
             "{lines:?}"
         );
+        let mut detail_lines = 0;
         for line in &lines {
             assert!(line.starts_with("dns:group-"), "{line}");
-            assert!(!line.contains('.'), "{line}");
             assert!(!line.contains("223.5.5.5"), "{line}");
             assert!(!line.contains("114.114.114.114"), "{line}");
-            assert!(!line.contains("example"), "{line}");
+            if line.starts_with("dns:group-summary|") {
+                assert!(!line.contains("name="), "{line}");
+                assert!(!line.contains("qtype="), "{line}");
+            } else {
+                detail_lines += 1;
+                assert!(line.ends_with("|name=example.test|qtype=AAAA"), "{line}");
+            }
         }
+        assert_eq!(detail_lines, 5, "{lines:?}");
+    }
+
+    /// A SERVFAIL member is a failure line too: `name=`/`qtype=` make the bad
+    /// rcode attributable, and the failure group is emitted even though it is
+    /// far below the slow gate (failures are never sampled away).
+    #[tokio::test(start_paused = true)]
+    async fn a_servfail_group_still_names_the_query() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer: Option<Vec<u8>> = race_observed(
+            2,
+            "servfail.test",
+            "AAAA",
+            1,
+            EXCHANGE_TIMEOUT,
+            summaries,
+            |_| async { MemberOutcome::Servfail },
+        )
+        .await;
+        assert!(answer.is_none());
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=2|upstreams=1|stagger_ms=0|deadline_ms=4000|name=servfail.test|qtype=AAAA",
+                "dns:group-member|group=2|member=0|started_at_ms=0|result=servfail|elapsed_ms=0|name=servfail.test|qtype=AAAA",
+                "dns:group-verdict|group=2|verdict=all-failed|total_ms=0|name=servfail.test|qtype=AAAA",
+            ]
+        );
+    }
+
+    /// The production path takes the name and type from the query wire itself,
+    /// so the detail lines name what was actually asked, not a side channel.
+    #[test]
+    fn query_question_reads_name_and_type_from_the_wire() {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RecordType},
+        };
+        let mut query = Message::new();
+        query.set_id(7).add_query(Query::query(
+            Name::from_ascii("host.test").unwrap(),
+            RecordType::A,
+        ));
+        assert_eq!(
+            query_question(&query.to_vec().unwrap()),
+            ("host.test.".into(), "A".into())
+        );
+        let mut query = Message::new();
+        query.set_id(7).add_query(Query::query(
+            Name::from_ascii("dual.test").unwrap(),
+            RecordType::AAAA,
+        ));
+        assert_eq!(
+            query_question(&query.to_vec().unwrap()),
+            ("dual.test.".into(), "AAAA".into())
+        );
+        assert_eq!(
+            query_question(b"not-a-dns-message"),
+            ("?".into(), "?".into())
+        );
     }
 }
