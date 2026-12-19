@@ -6827,11 +6827,11 @@ struct Index {
 
   // 诊断日志 (settings tab, 2026-10-05): the local-only log families, their
   // rotation, and the ONE export action. The wording below must stay tied to
-  // the real writers: the UI writer keeps 4 x 512 KiB ≈ 2 MiB (the diagnostics
-  // module's own cap), the native/VPN writer keeps 4 x 2 MiB ≈ 8 MiB, so the
-  // local total is about 10 MiB; the newest segment replaces the oldest. The
-  // export only COPIES: each file is read up to 2 MiB and the whole export up
-  // to 12 MiB, and a cut is marked in the document (and in the result below).
+  // the real writers: the UI writer keeps 16 x 8 MiB = 128 MiB (the diagnostics
+  // module's own cap), the native/VPN writer keeps 32 x 64 MiB = 2 GiB, so the
+  // local total is 2176 MiB; the newest segment replaces the oldest. The
+  // export only COPIES: each file is read up to 65 MiB and the whole export up
+  // to 2180 MiB, and a cut is marked in the document (and in the result below).
   // A killed process can lose the records its writer had not flushed yet.
   @Builder
   diagnosticsLogCard() {
@@ -6855,12 +6855,12 @@ struct Index {
         }
       })
       if (this.diagnosticsNoteOpen) {
-        Text('滚动保留：界面日志 4 段 × 512 KiB ≈ 2 MiB，VPN/原生日志 4 段 × 2 MiB ≈ 8 MiB，' +
-          '合计约 10 MiB；写满后最旧的段被覆盖，另外每 60 秒记录一次本进程内存采样。')
+        Text('滚动保留：界面日志 16 段 × 8 MiB = 128 MiB，VPN/原生日志 32 段 × 64 MiB = 2 GiB，' +
+          '合计约 2.1 GiB；写满后最旧的段被覆盖，另外每 60 秒记录一次本进程内存采样。')
           .fontSize(TYPE_CAPTION_FP)
           .fontColor($r('app.color.nb_text_secondary'))
           .width('100%')
-        Text('导出只做复制（不改动本机日志）：导出期间日志仍在写，每个文件最多取 2 MiB、总量最多 12 MiB，' +
+        Text('导出只做复制（不改动本机日志）：导出期间日志仍在写，每个文件最多取 65 MiB、总量最多 2180 MiB，' +
           '超出部分在文件里标记为截断；系统强制结束进程时，还没落盘的日志尾部可能丢失。')
           .fontSize(TYPE_CAPTION_FP)
           .fontColor($r('app.color.nb_text_secondary'))

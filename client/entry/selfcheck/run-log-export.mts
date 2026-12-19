@@ -10,9 +10,10 @@
 // recording hilog formatter).
 //
 // What this suite pins (the parts a device run cannot cheaply repeat):
-//   A. the allow-list: exactly the eight fixed basenames, oldest -> newest,
-//      no path/pattern/caller input anywhere;
-//   B. the caps (25 MiB per file, 104 MiB total — the writers' 100 MiB
+//   A. the allow-list: the 48 basenames derived from the two families' fixed
+//      basenames + segment counts, oldest -> newest, no path/pattern/caller
+//      input anywhere;
+//   B. the caps (65 MiB per file, 2180 MiB total — the writers' 2176 MiB
 //      storage budget plus export headroom) and the document shape
 //      (preamble / per-file header / end-footer);
 //   C. honest reporting: absent vs unreadable, a file rotated away
@@ -26,7 +27,7 @@
 //   F. log discipline: no filesDir path, no picked URI and no log content in
 //      any recorded hilog line.
 //
-// HOST MEMORY: a full-budget case is ~100 MiB of log content, and the stub's
+// HOST MEMORY: a full-budget case is ~2.1 GiB of log content, and the stub's
 // write() would retain every copied byte until close(). The fixtures for those
 // cases are therefore SPARSE (a virtual {length, copy()} file over one fill
 // byte instead of a real Buffer) and the destination is COUNTED for them — see
@@ -59,18 +60,29 @@ writeFileSync(fixture, readFileSync(REAL)); // byte-identical copy of the real m
 const FILES_DIR: string = '/data/storage/el2/base/haps/entry/files';
 const DEST: string = pickerStub.state.uri;
 
-const NAMES: string[] = [
-  'netbird-ui.log.3', 'netbird-ui.log.2', 'netbird-ui.log.1', 'netbird-ui.log',
-  'netbird-vpn.log.3', 'netbird-vpn.log.2', 'netbird-vpn.log.1', 'netbird-vpn.log'
-];
+// The expected candidate table, built the same way the writer families are
+// named: oldest (highest numeric suffix) -> newest (base name), UI first.
+function familyNames(active: string, segments: number): string[] {
+  const names: string[] = [];
+  for (let index = segments - 1; index >= 1; index--) {
+    names.push(active + '.' + index);
+  }
+  names.push(active);
+  return names;
+}
+const UI_NAMES: string[] = familyNames('netbird-ui.log', 16);
+const VPN_NAMES: string[] = familyNames('netbird-vpn.log', 32);
+const NAMES: string[] = UI_NAMES.concat(VPN_NAMES);
 const MIB: number = 1024 * 1024;
 // The caps this suite pins (read back from the module in B) and the writers'
-// own segment sizes they are sized against: native phone_log keeps 24 MiB x 4
-// and the UI writer 1 MiB x 4, i.e. a 100 MiB running-log budget.
-const PER_FILE_CAP: number = 25 * MIB;
-const TOTAL_CAP: number = 104 * MIB;
-const VPN_SEGMENT: number = 24 * MIB;
-const UI_SEGMENT: number = 1 * MIB;
+// own segment sizes they are sized against: native phone_log keeps 64 MiB x 32
+// and the UI writer 8 MiB x 16, i.e. a 2176 MiB running-log budget.
+const PER_FILE_CAP: number = 65 * MIB;
+const TOTAL_CAP: number = 2180 * MIB;
+const VPN_SEGMENT: number = 64 * MIB;
+const UI_SEGMENT: number = 8 * MIB;
+const UI_SEGMENTS: number = 16;
+const VPN_SEGMENTS: number = 32;
 
 let passed: number = 0;
 let failedCount: number = 0;
@@ -101,10 +113,10 @@ function resetLog(): void {
 
 // ---- host-memory economy: sparse sources + a counting destination ---------
 //
-// The module under test copies up to 25 MiB per file and 104 MiB in total, so a
-// fixture for the writers' real 100 MiB budget must not cost the host 100 MiB
+// The module under test copies up to 65 MiB per file and 2180 MiB in total, so a
+// fixture for the writers' real 2176 MiB budget must not cost the host 2.1 GiB
 // of Buffer per file set, and the stub's write() (which keeps every copied byte
-// until close()) must not cost another ~100 MiB. Neither has to, because the
+// until close()) must not cost another ~2.1 GiB. Neither has to, because the
 // module is still driven through the untouched stub:
 //   * a SPARSE source is a virtual {length, copy()} file over one fill byte.
 //     The stub's stat() reads .length and its read() calls .copy() with one
@@ -217,8 +229,13 @@ try {
   };
 
   // ---- A. the allow-list ---------------------------------------------------
-  check('candidate table is exactly the eight allowed basenames, oldest first',
-    deepEq(mod.logExportCandidateNames(), NAMES));
+  check('candidate table is the 48 derived basenames, oldest first',
+    deepEq(mod.logExportCandidateNames(), NAMES) && NAMES.length === 48);
+  check('candidate order is numeric-suffix oldest -> newest, UI family first',
+    (mod.logExportCandidateNames() as string[])[0] === 'netbird-ui.log.15' &&
+    (mod.logExportCandidateNames() as string[])[15] === 'netbird-ui.log' &&
+    (mod.logExportCandidateNames() as string[])[16] === 'netbird-vpn.log.31' &&
+    (mod.logExportCandidateNames() as string[])[47] === 'netbird-vpn.log');
   check('no candidate is a path (no separator, no parent reference)',
     (mod.logExportCandidateNames() as string[]).every(
       (n: string) => !n.includes('/') && !n.includes('..')));
@@ -230,17 +247,17 @@ try {
     ((): boolean => {
       const table = mod.logExportCandidateNames() as string[];
       table.push('netbird-setup-key');
-      return (mod.logExportCandidateNames() as string[]).length === 8;
+      return (mod.logExportCandidateNames() as string[]).length === 48;
     })());
 
   // ---- B. caps + document shape -------------------------------------------
-  check('per-file cap is 25 MiB (24 MiB native segment + a tail record)',
+  check('per-file cap is 65 MiB (64 MiB native segment + a tail record)',
     mod.LOG_EXPORT_PER_FILE_CAP_BYTES === PER_FILE_CAP);
-  check('total cap is 104 MiB (96 MiB native + 4 MiB UI budget + tail records)',
+  check('total cap is 2180 MiB (32 x 64 MiB native + 16 x 8 MiB UI + tail records)',
     mod.LOG_EXPORT_TOTAL_CAP_BYTES === TOTAL_CAP);
-  check('both caps grew past the old 2 MiB / 12 MiB pair they replace',
-    (mod.LOG_EXPORT_PER_FILE_CAP_BYTES as number) > 2 * MIB &&
-    (mod.LOG_EXPORT_TOTAL_CAP_BYTES as number) > 12 * MIB);
+  check('both caps grew past the old 25 MiB / 104 MiB pair they replace',
+    (mod.LOG_EXPORT_PER_FILE_CAP_BYTES as number) > 25 * MIB &&
+    (mod.LOG_EXPORT_TOTAL_CAP_BYTES as number) > 104 * MIB);
   check('copy chunk is 64 KiB (bounded memory, reused buffer)',
     mod.LOG_EXPORT_COPY_CHUNK_BYTES === 65536);
   check('ENOENT is the only code read as "this log does not exist"',
@@ -266,7 +283,7 @@ try {
   check('preamble reports an unreadable candidate with its code, not as absent',
     preamble.includes('unreadable netbird-vpn.log.2  code=13900012'));
   check('preamble names both caps',
-    preamble.includes('per-file 26214400 bytes, total 109051904 bytes'));
+    preamble.includes('per-file 68157440 bytes, total 2285895680 bytes'));
   check('preamble states the ordering rule',
     preamble.includes('oldest -> newest inside each family'));
   const header: string = mod.buildFileHeader('netbird-vpn.log.1', 4096, 1700000000);
@@ -287,8 +304,8 @@ try {
   check('C1 no logs at all -> outcome no-logs', r1.outcome === 'no-logs');
   check('C1 the picker is never opened', pickerStub.state.calls === 0);
   check('C1 no destination file is created', fsStub.sizeOf(DEST) === undefined);
-  check('C1 the plan reports all eight candidates as absent, zero bytes',
-    (r1.files as Record<string, unknown>[]).length === 8 &&
+  check('C1 the plan reports all 48 candidates as absent, zero bytes',
+    (r1.files as Record<string, unknown>[]).length === 48 &&
     (r1.files as Record<string, unknown>[]).every((f) => f.present === false && f.bytes === 0));
   check('C1 no uri, zero bytes, no cap hit',
     r1.uri === undefined && r1.bytes === 0 && r1.totalCapHit === false);
@@ -326,12 +343,12 @@ try {
     doc3.includes('===== end netbird-ui.log.2 | copied 10 bytes =====') &&
     doc3.includes('===== end netbird-ui.log | copied 10 bytes =====') &&
     doc3.includes('===== end netbird-vpn.log | copied 11 bytes ====='));
-  check('C3 the five absent siblings are still listed in the preamble',
+  check('C3 the 45 absent siblings are still listed in the preamble',
     doc3.includes('  absent     netbird-ui.log.3') &&
     doc3.includes('  absent     netbird-ui.log.1') &&
     doc3.includes('  absent     netbird-vpn.log.3'));
   check('C3 absent candidates are reported present:false',
-    (r3.files as Record<string, unknown>[]).filter((f) => f.present === false).length === 5);
+    (r3.files as Record<string, unknown>[]).filter((f) => f.present === false).length === 45);
   check('C3 bytes equals the sum of the per-file bytes',
     r3.bytes === (r3.files as Record<string, unknown>[])
       .reduce((acc: number, f: Record<string, unknown>) => acc + (f.bytes as number), 0) &&
@@ -389,7 +406,7 @@ try {
       l.includes('present=3|copiedFiles=2|')));
 
   // ---- C5. per-file cap --------------------------------------------------
-  // Sparse 25 MiB source: a native segment at the writers' own 24 MiB would fit
+  // Sparse 65 MiB source: a native segment at the writers' own 64 MiB would fit
   // whole, but a file PAST the cap must still be cut and flagged.
   arm();
   sinkMode = 'count';
@@ -397,7 +414,7 @@ try {
   fsStub.seedFile(pathOf('netbird-ui.log'), 'short\n', 1700000001);
   const r5 = await exportDiagnostics({ filesDir: FILES_DIR });
   const text5: string = sinkText;
-  check('C5 a file over the per-file cap is cut at exactly 25 MiB and flagged',
+  check('C5 a file over the per-file cap is cut at exactly 65 MiB and flagged',
     reportOf(r5, 'netbird-vpn.log').bytes === PER_FILE_CAP &&
     reportOf(r5, 'netbird-vpn.log').truncated === true);
   check('C5 the footer says the export was truncated',
@@ -423,41 +440,48 @@ try {
   check('C6 no handle leaked', fsStub.assertNoLeak());
 
   // ---- C7. total cap -----------------------------------------------------
-  // The five seeded sizes sum to exactly the 104 MiB budget (4 x 25 MiB + 4 MiB),
-  // so the three newest native candidates are skipped. Sparse sources + a
-  // counted destination: the verdicts and the document skeleton are what matter
-  // here, not 104 MiB of retained output.
+  // The first 33 candidates (16 UI + 17 VPN) are seeded at the per-file cap
+  // (33 x 65 MiB = 2145 MiB) and the 34th at the remaining 35 MiB, so the
+  // seeded total equals the 2180 MiB budget and the last 14 VPN candidates are
+  // skipped. Sparse sources + a counted destination: the verdicts and the
+  // document skeleton are what matter here, not 2180 MiB of retained output.
   arm();
   sinkMode = 'count';
-  seedSparse(pathOf('netbird-ui.log.3'), PER_FILE_CAP, 0x61, 1700000000);
-  seedSparse(pathOf('netbird-ui.log.2'), PER_FILE_CAP, 0x62, 1700000001);
-  seedSparse(pathOf('netbird-ui.log.1'), PER_FILE_CAP, 0x63, 1700000002);
-  seedSparse(pathOf('netbird-ui.log'), PER_FILE_CAP, 0x64, 1700000003);
-  seedSparse(pathOf('netbird-vpn.log.3'), 4 * MIB, 0x65, 1700000004);
-  fsStub.seedFile(pathOf('netbird-vpn.log.2'), 'NEWER-BUT-SKIPPED\n', 1700000005);
-  fsStub.seedFile(pathOf('netbird-vpn.log.1'), 'NEWER-BUT-SKIPPED\n', 1700000006);
-  fsStub.seedFile(pathOf('netbird-vpn.log'), 'NEWEST-BUT-SKIPPED\n', 1700000007);
+  const seededAtCap: number = 33;
+  for (let i = 0; i < seededAtCap; i++) {
+    seedSparse(pathOf(NAMES[i]), PER_FILE_CAP, 0x61 + (i & 15), 1700000000 + i);
+  }
+  const lastFitting: string = NAMES[seededAtCap];
+  seedSparse(pathOf(lastFitting), TOTAL_CAP - seededAtCap * PER_FILE_CAP, 0x65,
+    1700000000 + seededAtCap);
+  for (let i = seededAtCap + 1; i < NAMES.length; i++) {
+    fsStub.seedFile(pathOf(NAMES[i]), 'SKIPPED\n', 1700000000 + i);
+  }
   const r7 = await exportDiagnostics({ filesDir: FILES_DIR });
   const text7: string = sinkText;
   const skipped = (r7.files as Record<string, unknown>[]).filter((f) => f.skipped === true);
-  check('C7 the total cap skips the newest candidates rather than overrunning',
-    skipped.length === 3 && skipped.every((f) => f.bytes === 0 && f.truncated === true));
+  const skippedNames: string[] = NAMES.slice(seededAtCap + 1);
+  check('C7 the total cap skips the 14 newest candidates rather than overrunning',
+    skipped.length === 14 && skippedNames.length === 14 &&
+    skippedNames[0] === 'netbird-vpn.log.13' &&
+    skippedNames[skippedNames.length - 1] === 'netbird-vpn.log' &&
+    skipped.every((f) => f.bytes === 0 && f.truncated === true));
   check('C7 the cap hit is reported on the result', r7.totalCapHit === true);
-  check('C7 exactly the 104 MiB budget is copied',
+  check('C7 exactly the 2180 MiB budget is copied',
     r7.bytes === TOTAL_CAP && sinkContentBytes === TOTAL_CAP);
   check('C7 a skipped candidate leaves no section behind',
-    !text7.includes('===== netbird-vpn.log.2 |') &&
+    !text7.includes('===== netbird-vpn.log.13 |') &&
     !text7.includes('===== netbird-vpn.log.1 |') &&
     !text7.includes('===== netbird-vpn.log |'));
   check('C7 the skipped candidates are still listed as present in the preamble',
-    text7.includes('present    netbird-vpn.log.2  ') &&
+    text7.includes('present    netbird-vpn.log.13  ') &&
     text7.includes('present    netbird-vpn.log.1  ') &&
     text7.includes('present    netbird-vpn.log  '));
-  check('C7 the five files that fit the budget were not flagged as truncated',
-    (r7.files as Record<string, unknown>[]).slice(0, 4)
+  check('C7 the 34 files that fit the budget were not flagged as truncated',
+    (r7.files as Record<string, unknown>[]).slice(0, seededAtCap)
       .every((f) => f.truncated === false && f.bytes === PER_FILE_CAP) &&
-    reportOf(r7, 'netbird-vpn.log.3').bytes === 4 * MIB &&
-    reportOf(r7, 'netbird-vpn.log.3').truncated === false);
+    reportOf(r7, lastFitting).bytes === TOTAL_CAP - seededAtCap * PER_FILE_CAP &&
+    reportOf(r7, lastFitting).truncated === false);
   check('C7 no handle leaked', fsStub.assertNoLeak());
 
   // ---- C8. a source read failure ----------------------------------------
@@ -564,35 +588,35 @@ try {
 
   // ---- C16. the writers' whole storage budget fits inside the copy caps --
   // The realistic worst case from the two writers' own configuration: native
-  // 4 x 24 MiB + UI 4 x 1 MiB = 100 MiB. Under the caps this suite replaced
-  // (2 MiB per file, 12 MiB total) every one of those eight files would have
-  // been cut or skipped; with 25 MiB / 104 MiB all eight must come across whole.
-  // Sparse sources + a counted destination keep the host cost near zero instead
-  // of ~200 MiB, while the read/write calls measured below are the module's real
-  // 64 KiB chunk loop.
+  // 32 x 64 MiB + UI 16 x 8 MiB = 2176 MiB. Under the old caps (25 MiB per
+  // file, 104 MiB total) every file would have been cut or skipped; with
+  // 65 MiB / 2180 MiB all 48 must come across whole. Sparse sources + a
+  // counted destination keep the host cost near zero instead of ~2.1 GiB,
+  // while the read/write calls measured below are the module's real 64 KiB
+  // chunk loop.
   arm();
   sinkMode = 'count';
-  seedSparse(pathOf('netbird-ui.log.3'), UI_SEGMENT, 0x75, 1700000000);
-  seedSparse(pathOf('netbird-ui.log.2'), UI_SEGMENT, 0x75, 1700000001);
-  seedSparse(pathOf('netbird-ui.log.1'), UI_SEGMENT, 0x75, 1700000002);
-  seedSparse(pathOf('netbird-ui.log'), UI_SEGMENT, 0x75, 1700000003);
-  seedSparse(pathOf('netbird-vpn.log.3'), VPN_SEGMENT, 0x76, 1700000004);
-  seedSparse(pathOf('netbird-vpn.log.2'), VPN_SEGMENT, 0x76, 1700000005);
-  seedSparse(pathOf('netbird-vpn.log.1'), VPN_SEGMENT, 0x76, 1700000006);
-  seedSparse(pathOf('netbird-vpn.log'), VPN_SEGMENT, 0x76, 1700000007);
+  for (let i = 0; i < NAMES.length; i++) {
+    const vpn: boolean = NAMES[i].startsWith('netbird-vpn.log');
+    seedSparse(pathOf(NAMES[i]), vpn ? VPN_SEGMENT : UI_SEGMENT, vpn ? 0x76 : 0x75,
+      1700000000 + i);
+  }
   const r16 = await exportDiagnostics({ filesDir: FILES_DIR });
   const text16: string = sinkText;
   const files16 = r16.files as Record<string, unknown>[];
-  check('C16 the full budget is 100 MiB (4 x 24 MiB native + 4 x 1 MiB UI)',
-    4 * VPN_SEGMENT + 4 * UI_SEGMENT === 100 * MIB && r16.bytes === 100 * MIB &&
-    sinkContentBytes === 100 * MIB);
-  check('C16 neither cap truncates or skips any of the eight files',
+  check('C16 the full budget is 2176 MiB (32 x 64 MiB native + 16 x 8 MiB UI)',
+    VPN_SEGMENTS * VPN_SEGMENT + UI_SEGMENTS * UI_SEGMENT === 2176 * MIB &&
+    r16.bytes === 2176 * MIB && sinkContentBytes === 2176 * MIB);
+  check('C16 neither cap truncates or skips any of the 48 files',
     r16.outcome === 'exported' && r16.totalCapHit === false &&
+    files16.length === 48 &&
     files16.every((f) => f.truncated === false && f.skipped === false));
-  check('C16 every native segment came across at its full 24 MiB',
+  check('C16 every native segment came across at its full 64 MiB',
+    files16.filter((f) => (f.name as string).startsWith('netbird-vpn.log')).length === VPN_SEGMENTS &&
     files16.filter((f) => (f.name as string).startsWith('netbird-vpn.log'))
       .every((f) => f.bytes === VPN_SEGMENT));
-  check('C16 every UI segment came across at its full 1 MiB',
+  check('C16 every UI segment came across at its full 8 MiB',
+    files16.filter((f) => (f.name as string).startsWith('netbird-ui.log')).length === UI_SEGMENTS &&
     files16.filter((f) => (f.name as string).startsWith('netbird-ui.log'))
       .every((f) => f.bytes === UI_SEGMENT));
   check('C16 no footer in the document reports a truncation',

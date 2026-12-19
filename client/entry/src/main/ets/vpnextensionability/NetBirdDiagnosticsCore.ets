@@ -13,11 +13,12 @@
 // here, so every decision below is host-verifiable without a device.
 //
 // FIXED BASENAMES (export-friendly; nothing else is ever touched)
-//   UI records, newest -> oldest, exactly 4 files, 1 MiB each, 4 MiB total:
-//     [0] netbird-ui.log      (active append target)
+//   UI records, newest -> oldest, UI_LOG_SEGMENTS (16) files, 8 MiB each,
+//   128 MiB total:
+//     [0] netbird-ui.log       (active append target)
 //     [1] netbird-ui.log.1
-//     [2] netbird-ui.log.2
-//     [3] netbird-ui.log.3    (oldest; dropped on the next rotation)
+//     ...
+//     [15] netbird-ui.log.15   (oldest; dropped on the next rotation)
 //   Lifecycle markers, ONE PER ROLE (separate basenames, never the log name):
 //     ui  -> netbird-diag-ui.marker
 //     vpn -> netbird-diag-vpn.marker
@@ -169,10 +170,19 @@ export const RECORD_SCHEMA_VERSION: number = 1;
 // entry, shifts every other entry one step right, then moves the active file
 // into slot 0 (see rotationSteps()).
 export const UI_LOG_ACTIVE: string = 'netbird-ui.log';
-export const UI_LOG_ROTATED: string[] = ['netbird-ui.log.1', 'netbird-ui.log.2', 'netbird-ui.log.3'];
-export const UI_LOG_FILES_BY_AGE: string[] = [
-  'netbird-ui.log', 'netbird-ui.log.1', 'netbird-ui.log.2', 'netbird-ui.log.3'
-];
+// Kept files for the UI family: the current segment plus .1 … .(N-1).
+export const UI_LOG_SEGMENTS: number = 16;
+// The rotated basenames are DERIVED from the segment count (newest -> oldest),
+// never a hand-written list, so the family grows with UI_LOG_SEGMENTS.
+function rotatedLogNames(active: string, segments: number): string[] {
+  const names: string[] = [];
+  for (let index = 1; index < segments; index++) {
+    names.push(active + '.' + index);
+  }
+  return names;
+}
+export const UI_LOG_ROTATED: string[] = rotatedLogNames(UI_LOG_ACTIVE, UI_LOG_SEGMENTS);
+export const UI_LOG_FILES_BY_AGE: string[] = [UI_LOG_ACTIVE].concat(UI_LOG_ROTATED);
 export const MARKER_BASENAME_UI: string = 'netbird-diag-ui.marker';
 export const MARKER_BASENAME_VPN: string = 'netbird-diag-vpn.marker';
 export const MARKER_STATE_OPEN: string = 'open';
@@ -192,17 +202,18 @@ export const MARKER_STATE_CLEAN: string = 'clean';
 // The token is 8 chars, exactly the state bound buildMarker() enforces.
 export const MARKER_STATE_STOPPING: string = 'stopping';
 
-export const PER_FILE_MAX_BYTES: number = 1048576; // 1 MiB
-export const TOTAL_MAX_BYTES: number = 4194304; // 4 MiB = 4 files x 1 MiB
+export const PER_FILE_MAX_BYTES: number = 8 * 1024 * 1024; // 8 MiB
+export const TOTAL_MAX_BYTES: number = PER_FILE_MAX_BYTES * UI_LOG_SEGMENTS; // 128 MiB = 16 x 8 MiB
 export const MAX_LINE_CHARS: number = 512; // incl. the trailing newline
 export const MAX_VALUE_CHARS: number = 48;
 export const MAX_EVENT_NAME_CHARS: number = 40;
 export const QUEUE_CAPACITY: number = 256;
 export const SAMPLE_INTERVAL_MS: number = 1000; // vpn role
 // 2026-10-11 (0.0.21): the UI process samples every 10 s, NOT every 1 s. The UI
-// log is 1 MiB x 4 and its dominant writer is one mem_sample (~280-320 B) per
-// tick, so the shared 1 s cadence filled the whole 4 MiB in ~5 h; 10 s keeps the
-// same format, fields and bounds while stretching the window past a day. The vpn
+// log is 8 MiB x 16 (it was 1 MiB x 4) and its dominant writer is one
+// mem_sample (~280-320 B) per tick, so the shared 1 s cadence filled the then
+// 4 MiB in ~5 h; 10 s keeps the same format, fields and bounds while stretching
+// the window past a day. The vpn
 // process keeps 1 s — its per-second series is what the recycle analysis reads.
 export const UI_SAMPLE_INTERVAL_MS: number = 10000; // ui role
 // Every Nth mem_sample is followed by ONE mem_detail record (see the header:

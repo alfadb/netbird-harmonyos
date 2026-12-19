@@ -239,7 +239,7 @@ pub mod n2_cd;
 pub mod n2_ring;
 // Phone-side persistent diagnostic log (2026-10-06): a phone-local file tee of
 // the SAME `hilog::emit` funnel, INDEPENDENT of the armed-only n2_ring — one
-// background writer, bounded try_send queue, rotating 2 MiB x 4 segments,
+// background writer, bounded try_send queue, rotating 64 MiB x 32 segments,
 // best-effort credential redaction at ingress, bounded flush/shutdown. Inert
 // until `phone_log::configure` (api + durability semantics: module docs).
 pub mod phone_log;

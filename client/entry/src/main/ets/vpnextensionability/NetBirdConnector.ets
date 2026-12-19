@@ -3071,7 +3071,7 @@ export function nativeResourceSample(status: ConnectorResourceStatus | null): Na
 // (client/core/src/phone_log.rs; NAPI wrappers in client/core/src/napi.rs).
 //
 // The native module ALREADY tees every NATIVE event into
-// filesDir/netbird-vpn.log (2 MiB x 4 segments, its own rotation and its own
+// filesDir/netbird-vpn.log (64 MiB x 32 segments, its own rotation and its own
 // redaction); these four wrappers are the ArkTS-facing counterpart, not a
 // second forwarder:
 //   phone_log_configure(path) — install/replace the file tee. ONCE PER PATH:

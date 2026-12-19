@@ -29,7 +29,7 @@
 //! Rotation bounds how much history is KEPT; it does not bound how fast new
 //! records reach the flash. A producer stuck in a loop (an ICE log storm while
 //! the device is already at `SWAP_FULL`) could therefore churn disk forever
-//! inside a 96 MiB file set. So every line is admitted through a fixed
+//! inside a 2 GiB file set. So every line is admitted through a fixed
 //! ONE-SECOND budget before it is redacted or queued:
 //!
 //! * [`DEFAULT_RATE_BYTES_PER_SEC`] = 8192 charged bytes per second;
@@ -133,9 +133,8 @@
 //! ## Files, rotation, sessions
 //!
 //! The current segment is `<path>`; rotated segments are `<path>.1` …
-//! `<path>.(segments-1)` (defaults: 24 MiB each, 4 files ⇒ ≈ 96 MiB total,
-//! the VPN share of the phone's 100 MiB running-log budget, `segments` is
-//! bounded to 2..=8). Rotation is plain and **without ACK
+//! `<path>.(segments-1)` (defaults: 64 MiB each, 32 files ⇒ ≈ 2 GiB total,
+//! `segments` is bounded to 2..=64). Rotation is plain and **without ACK
 //! semantics**: when a record would exceed the current segment cap the oldest
 //! segment is deleted and the rest are renamed. Total disk use is therefore
 //! bounded by `segments * max_bytes` plus at most one record — and the rate at
@@ -211,10 +210,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Default cap of the CURRENT segment (24 MiB × 4 files ⇒ ≈ 96 MiB total).
-pub const DEFAULT_MAX_BYTES: u64 = 24 * 1024 * 1024;
-/// Default number of kept files (`<path>`, `<path>.1`, …, `<path>.3`).
-pub const DEFAULT_SEGMENTS: u32 = 4;
+/// Default cap of the CURRENT segment (64 MiB × 32 files ⇒ ≈ 2 GiB total).
+pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Default number of kept files (`<path>`, `<path>.1`, …, `<path>.31`).
+pub const DEFAULT_SEGMENTS: u32 = 32;
 /// Default bounded queue capacity (records, not bytes).
 pub const DEFAULT_QUEUE: usize = 256;
 /// Default per-record payload cap (characters, after redaction). This is a
@@ -262,9 +261,9 @@ pub const DEFAULT_STARTUP_RATE_RECORDS_PER_SEC: u64 = 64;
 /// Smallest accepted segment cap (tests use tiny caps to force rotation).
 pub const MIN_MAX_BYTES: u64 = 1024;
 /// Largest accepted segment cap.
-pub const MAX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Bounds on `segments` (2 files is the minimum meaningful rotation).
-pub const MAX_SEGMENTS: u32 = 8;
+pub const MAX_SEGMENTS: u32 = 64;
 /// Largest accepted queue capacity.
 pub const MAX_QUEUE: usize = 65536;
 /// Largest accepted per-record payload cap.
@@ -325,7 +324,7 @@ const WEAK_LABELS: &[&[u8]] = &[b"token"];
 // ---------------------------------------------------------------------------
 
 /// Tunables for one [`configure_with`]. `Default` is the production shape
-/// (24 MiB × 4 files, 256-record queue, 1024-char records, 8192 B/s + 64
+/// (64 MiB × 32 files, 256-record queue, 1024-char records, 8192 B/s + 64
 /// records/s admission budget, generated session).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -1122,11 +1121,15 @@ impl WriterState {
         let base = self.base.clone();
         let last = self.segments.saturating_sub(1);
         let _ = fs::remove_file(segment_path(&base, last));
-        for index in (1..last).rev() {
-            let from = segment_path(&base, index);
+        // Shift the chain from the oldest surviving sibling down to `.1`, so
+        // the same loop works for ANY segment count (not a fixed `.1/.2/.3`).
+        let mut index = last;
+        while index > 1 {
+            let from = segment_path(&base, index - 1);
             if from.exists() {
-                fs::rename(&from, segment_path(&base, index + 1)).map_err(|e| errno_code(&e))?;
+                fs::rename(&from, segment_path(&base, index)).map_err(|e| errno_code(&e))?;
             }
+            index -= 1;
         }
         fs::rename(&base, segment_path(&base, 1)).map_err(|e| errno_code(&e))?;
         let fresh = OpenOptions::new()

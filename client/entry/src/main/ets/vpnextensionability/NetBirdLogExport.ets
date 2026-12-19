@@ -10,27 +10,28 @@
 // Writing through that URI needs NO storage permission in module.json5 — a
 // diagnostic affordance must not buy always-on broad file access.
 //
-// INPUTS — the whole allow-list is the fixed table below: the eight basenames
-// this app's own writers use under filesDir
-//   netbird-ui.log[.1 .2 .3]    UI-side log, four segments, 4 MiB family total
-//                               (1 MiB per segment; the UI writer's own
-//                               TOTAL_MAX_BYTES is 4 MiB)
-//   netbird-vpn.log[.1 .2 .3]   VPN-extension/native log, 24 MiB per segment x
-//                               4 segments (native phone_log defaults), 96 MiB
-//                               family total
-// STORAGE BUDGET (2026-10-07): the two writers together hold at most
-// 96 MiB + 4 MiB = 100 MiB of current + rotated segments under filesDir, and a
+// INPUTS — the whole allow-list is the table DERIVED below from the two
+// writers' fixed basenames and segment counts, under filesDir:
+//   netbird-ui.log[.1 … .15]    UI-side log, 16 segments, 8 MiB per segment,
+//                               128 MiB family total (the UI writer's own
+//                               TOTAL_MAX_BYTES is PER_FILE_MAX_BYTES x
+//                               UI_LOG_SEGMENTS)
+//   netbird-vpn.log[.1 … .31]   VPN-extension/native log, 64 MiB per segment x
+//                               32 segments (native phone_log defaults),
+//                               2 GiB family total
+// STORAGE BUDGET: the two writers together hold at most
+// 2 GiB + 128 MiB = 2176 MiB of current + rotated segments under filesDir, and a
 // writer may sit one tail record over its own segment cap (phone_log rotation
 // is "segment cap, plus at most one record"). The caps below are therefore
-// 25 MiB / 104 MiB: that 100 MiB storage budget plus the tail-record and
+// 65 MiB / 2180 MiB: that 2176 MiB storage budget plus the tail-record and
 // framing headroom an EXPORT needs. They bound how much may be COPIED; they
 // are not the size the writers are allowed to store.
 // The per-file cap is a safe superset of both writers' segment sizes: it never
 // cuts a file the writers keep within their own cap, and it still bounds the
 // copy if one of them ever exceeds it.
 // Rotation convention (both writers): the base name is the CURRENT file; once
-// it exceeds the writer's cap it becomes .1, .1 becomes .2, the old .3 is
-// unlinked — so .3 is the oldest sibling of its family, the base name newest.
+// it exceeds the writer's cap it becomes .1, .1 becomes .2, … the highest
+// suffix is the oldest sibling of its family, the base name newest.
 // There is deliberately NO directory listing and NO user-supplied path here:
 // config, setup-key, status and every other file under filesDir cannot be
 // exported through this module, and nothing outside filesDir is ever named.
@@ -80,17 +81,29 @@ export const LOG_EXPORT_ENOENT_CODE: number = 13900002;
 
 // Caps, in log-content bytes (the fixed per-file headers/preamble/footers are
 // ASCII overhead of a few hundred bytes and are not counted).
-//   per file: the largest writer segment is native 24 MiB; 25 MiB covers that
+//   per file: the largest writer segment is native 64 MiB; 65 MiB covers that
 //             segment plus the one record a writer may hold over its own cap.
-//   total:    the writers' whole storage budget is 96 MiB (native) + 4 MiB
-//             (UI) = 100 MiB; 104 MiB covers that budget plus those tail
+//   total:    the writers' whole storage budget is 2 GiB (native) + 128 MiB
+//             (UI) = 2176 MiB; 2180 MiB covers that budget plus those tail
 //             records, so a well-behaved pair of writers is exported whole.
-//             The theoretical maximum is 8 x 25 MiB = 200 MiB (per-file cap x
-//             8 candidates), so the total cap CAN bind when a file set exceeds
+//             The theoretical maximum is 48 x 65 MiB = 3120 MiB (per-file cap x
+//             48 candidates), so the total cap CAN bind when a file set exceeds
 //             the writers' configured sizes — that is why a skipped candidate
 //             is reported instead of silently dropped.
-export const LOG_EXPORT_PER_FILE_CAP_BYTES: number = 25 * 1024 * 1024;
-export const LOG_EXPORT_TOTAL_CAP_BYTES: number = 104 * 1024 * 1024;
+const MIB: number = 1024 * 1024;
+const UI_LOG_ACTIVE_NAME: string = 'netbird-ui.log';
+const VPN_LOG_ACTIVE_NAME: string = 'netbird-vpn.log';
+const EXPORT_UI_SEGMENTS: number = 16;
+const EXPORT_VPN_SEGMENTS: number = 32;
+const UI_SEGMENT_MAX_BYTES: number = 8 * MIB;
+const VPN_SEGMENT_MAX_BYTES: number = 64 * MIB;
+// 1 MiB of headroom covers the one tail record a writer may hold over its cap.
+const EXPORT_HEADROOM_BYTES: number = 1 * MIB;
+export const LOG_EXPORT_PER_FILE_CAP_BYTES: number =
+  VPN_SEGMENT_MAX_BYTES + EXPORT_HEADROOM_BYTES;
+export const LOG_EXPORT_TOTAL_CAP_BYTES: number =
+  UI_SEGMENT_MAX_BYTES * EXPORT_UI_SEGMENTS +
+  VPN_SEGMENT_MAX_BYTES * EXPORT_VPN_SEGMENTS + 4 * EXPORT_HEADROOM_BYTES;
 export const LOG_EXPORT_COPY_CHUNK_BYTES: number = 64 * 1024;
 export const LOG_EXPORT_FILE_PREFIX: string = 'netbird-logs-';
 
@@ -98,7 +111,7 @@ export const LOG_EXPORT_FILE_PREFIX: string = 'netbird-logs-';
 // house shape for the pure modules' verdicts): 'exported' — the picked
 // document holds at least one candidate (possibly cut at a cap, see the
 // per-file reports); 'cancelled' — the user dismissed the picker; 'no-logs' —
-// none of the eight candidates exists, so the picker was never shown;
+// none of the candidates exists, so the picker was never shown;
 // 'failed' — the picker or the file system refused (numeric `code`), or every
 // candidate failed to stat.
 export const LOG_EXPORT_OUTCOME_EXPORTED: string = 'exported';
@@ -106,12 +119,31 @@ export const LOG_EXPORT_OUTCOME_CANCELLED: string = 'cancelled';
 export const LOG_EXPORT_OUTCOME_NO_LOGS: string = 'no-logs';
 export const LOG_EXPORT_OUTCOME_FAILED: string = 'failed';
 
+// One family, oldest -> newest: the highest suffix is the oldest rotated
+// sibling, the base name is the current (newest) file. The names are generated
+// from the family's segment count (numeric suffix order), never hand-written.
+function logFamilyCandidates(active: string, segments: number): string[] {
+  const names: string[] = [];
+  for (let index = segments - 1; index >= 1; index--) {
+    names.push(active + '.' + index);
+  }
+  names.push(active);
+  return names;
+}
+
 // The WHOLE allow-list, oldest -> newest inside each family, UI family first.
-// Fixed literals only: no listing, no pattern, no caller input.
-const LOG_EXPORT_CANDIDATES: string[] = [
-  'netbird-ui.log.3', 'netbird-ui.log.2', 'netbird-ui.log.1', 'netbird-ui.log',
-  'netbird-vpn.log.3', 'netbird-vpn.log.2', 'netbird-vpn.log.1', 'netbird-vpn.log'
-];
+// Derived from fixed basenames + segment counts: no listing, no pattern, no
+// caller input.
+function logExportCandidateTable(): string[] {
+  const names: string[] = logFamilyCandidates(UI_LOG_ACTIVE_NAME, EXPORT_UI_SEGMENTS);
+  const vpn: string[] = logFamilyCandidates(VPN_LOG_ACTIVE_NAME, EXPORT_VPN_SEGMENTS);
+  for (let index = 0; index < vpn.length; index++) {
+    names.push(vpn[index]);
+  }
+  return names;
+}
+
+const LOG_EXPORT_CANDIDATES: string[] = logExportCandidateTable();
 
 // A candidate as found at plan time (stat only — nothing is read yet).
 export interface LogExportCandidate {
@@ -417,7 +449,7 @@ export async function exportDiagnostics(
   const nowMs: number = Date.now();
   const names: string[] = logExportCandidateNames();
 
-  // 1. Plan: stat the eight fixed names (no listing, no reading).
+  // 1. Plan: stat the generated family names (no listing, no reading).
   const candidates: LogExportCandidate[] = [];
   let presentCount: number = 0;
   let unreadableCount: number = 0;

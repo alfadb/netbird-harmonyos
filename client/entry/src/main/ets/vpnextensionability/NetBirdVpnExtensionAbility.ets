@@ -578,7 +578,7 @@ const CONNECT_FAILURE_FILE_NAME: string = 'netbird-connect-failure';
 
 // 2026-10-08 shell-side diagnostics wiring:
 //   VPN_LOG_FILE_NAME — the native phone_log tee target under filesDir. The
-//     native module rotates it itself (netbird-vpn.log, .1 … .3, 24 MiB each)
+//     native module rotates it itself (netbird-vpn.log, .1 … .31, 64 MiB each)
 //     and opens it in APPEND mode, so a re-entered extension keeps the older
 //     records and marks the new run with its own `sess=` token.
 //   PHONE_LOG_STATUS_SAMPLE_MS — the writer-health summary cadence. It rides

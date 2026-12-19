@@ -276,6 +276,53 @@ fn rotation_is_bounded_and_conserves_the_tail() {
 }
 
 #[test]
+fn eight_segment_rotation_keeps_eight_files_and_orders_the_chain() {
+    let _guard = lock();
+    let dir = Dir::new("rotation-eight");
+    let path = dir.file("netbird-vpn.log");
+    let segments = 8u32;
+    let max_bytes = 1024u64;
+    phone_log::configure_with(&path, &options(max_bytes, segments, 4096)).unwrap();
+
+    for i in 0..400 {
+        phone_log::append(&format!("EIGHT|i={i}|pad={}", "z".repeat(60)));
+    }
+    assert!(phone_log::flush(Duration::from_secs(5)), "flush timed out");
+
+    // Exactly the configured family: base + .1 … .7, and no .8 sibling.
+    let files = segment_files(&path, segments);
+    assert_eq!(files.len(), segments as usize, "kept files: {files:?}");
+    for index in 0..segments {
+        let candidate = if index == 0 {
+            PathBuf::from(&path)
+        } else {
+            PathBuf::from(format!("{path}.{index}"))
+        };
+        assert!(candidate.exists(), "missing segment {candidate:?}");
+    }
+    assert!(!PathBuf::from(format!("{path}.{segments}")).exists(), "a .8 sibling survived");
+
+    // Oldest -> newest reads as one contiguous run of records: the chain keeps
+    // that order, the newest record is last, and the oldest surviving record is
+    // NOT the first one written (the oldest file was dropped).
+    let records = parse_records(&read_segments(&path, segments));
+    let indexes: Vec<u64> = records
+        .iter()
+        .filter_map(|r| r.line.strip_prefix("EIGHT|i="))
+        .filter_map(|rest| rest.split('|').next())
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert!(!indexes.is_empty(), "no EIGHT records survived");
+    assert!(indexes[0] > 0, "the oldest segment was not dropped: {indexes:?}");
+    assert_eq!(indexes.last().copied(), Some(399), "the newest record was lost");
+    for pair in indexes.windows(2) {
+        assert_eq!(pair[1], pair[0] + 1, "records are not contiguous across the chain: {indexes:?}");
+    }
+    assert!(phone_log::stats().rotations > 0, "no rotation happened");
+    assert!(phone_log::shutdown(Duration::from_secs(5)));
+}
+
+#[test]
 fn native_emit_is_routed_while_n2_ring_stays_unarmed() {
     let _guard = lock();
     let dir = Dir::new("emit");
@@ -742,14 +789,13 @@ fn flush_and_shutdown_are_bounded_when_idle() {
     assert!(json.ends_with('}'), "{json}");
     assert!(json.contains("\"running\":false"), "{json}");
     assert!(json.contains("\"queue_capacity\":256"), "{json}");
-    assert!(json.contains("\"segment_bytes\":25165824"), "{json}");
-    assert!(json.contains("\"segments\":4"), "{json}");
-    // The production default caps the running log at 24 MiB per segment × 4
-    // kept files = 96 MiB on disk (the VPN share of the phone's 100 MiB
-    // running-log budget), and `configure` really resolved that value.
-    assert_eq!(stats.max_bytes, 24 * 1024 * 1024);
-    assert_eq!(stats.segments, 4);
-    assert_eq!(stats.max_bytes * u64::from(stats.segments), 96 * 1024 * 1024);
+    assert!(json.contains("\"segment_bytes\":67108864"), "{json}");
+    assert!(json.contains("\"segments\":32"), "{json}");
+    // The production default caps the running log at 64 MiB per segment × 32
+    // kept files = 2 GiB on disk, and `configure` really resolved that value.
+    assert_eq!(stats.max_bytes, 64 * 1024 * 1024);
+    assert_eq!(stats.segments, 32);
+    assert_eq!(stats.max_bytes * u64::from(stats.segments), 2 * 1024 * 1024 * 1024);
     // The admission budget and its counter are part of the status document.
     assert!(json.contains("\"rate_bytes_per_sec\":8192"), "{json}");
     assert!(json.contains("\"rate_records_per_sec\":64"), "{json}");
@@ -771,6 +817,11 @@ fn configure_validation_is_fail_closed() {
     assert_eq!(phone_log::configure_with(&good, &options(16, 4, 8)), Err("invalid-max-bytes"));
     assert_eq!(phone_log::configure_with(&good, &options(4096, 1, 8)), Err("invalid-segments"));
     assert_eq!(
+        phone_log::configure_with(&good, &options(128 * 1024 * 1024 + 1, 32, 8)),
+        Err("invalid-max-bytes")
+    );
+    assert_eq!(phone_log::configure_with(&good, &options(4096, 65, 8)), Err("invalid-segments"));
+    assert_eq!(
         phone_log::configure_with(&good, &Options { max_line_chars: 16, ..Options::default() }),
         Err("invalid-max-line")
     );
@@ -790,10 +841,10 @@ fn configure_validation_is_fail_closed() {
     let resolved = phone_log::stats();
     assert_eq!(resolved.rate_bytes_per_sec, 8192);
     assert_eq!(resolved.rate_records_per_sec, 64);
-    // `0` fields also resolve to the 24 MiB × 4 = 96 MiB running-log budget.
-    assert_eq!(resolved.max_bytes, 24 * 1024 * 1024);
-    assert_eq!(resolved.segments, 4);
-    assert_eq!(resolved.max_bytes * u64::from(resolved.segments), 96 * 1024 * 1024);
+    // `0` fields also resolve to the 64 MiB × 32 = 2 GiB running-log budget.
+    assert_eq!(resolved.max_bytes, 64 * 1024 * 1024);
+    assert_eq!(resolved.segments, 32);
+    assert_eq!(resolved.max_bytes * u64::from(resolved.segments), 2 * 1024 * 1024 * 1024);
     assert!(phone_log::shutdown(Duration::from_secs(5)));
 
     // A path whose parent does not exist cannot be opened: fail-closed, and

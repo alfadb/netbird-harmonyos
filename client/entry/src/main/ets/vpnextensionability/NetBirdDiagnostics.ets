@@ -17,8 +17,8 @@
 //   stop(): void
 //
 // DESTINATIONS
-//   role 'ui'  -> rotating files under filesDir: netbird-ui.log (+ .1 .2 .3,
-//                 1 MiB each, 4 MiB total; see the core header for the exact
+//   role 'ui'  -> rotating files under filesDir: netbird-ui.log (+ .1 … .15,
+//                 8 MiB each, 128 MiB total; see the core header for the exact
 //                 order). This module never imports the native bridge.
 //   role 'vpn' -> the caller-supplied `sink` line callback (the native
 //                 phone_log append path, which owns its own redaction and
@@ -26,7 +26,7 @@
 //                 the records have no destination at all, so start() says so
 //                 once via hilog (DIAG_SINK_MISSING) while the marker is still
 //                 written. The native writer's own family is netbird-vpn.log*
-//                 (24 MiB x 4 segments) — this module never writes it.
+//                 (64 MiB x 32 segments) — this module never writes it.
 //   A `sink` may also be supplied for 'ui' (fan-out): the record is written to
 //   both destinations in the same serialized order.
 //   A `sink` must be cheap and must not block; it runs inside the serialized

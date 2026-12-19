@@ -5,7 +5,7 @@
 // client/entry/src/main/ets/vpnextensionability/NetBirdDiagnosticsCore.ets).
 // Run: node client/entry/selfcheck/run-diagnostics.mts
 //
-// Pinned here: the fixed basenames/order and the 4 MiB total, the exact record
+// Pinned here: the fixed basenames/order and the 128 MiB total, the exact record
 // and marker line format, the field allowlist + secret redaction + injection
 // guard + line bound, the prior-exit rule, the rotation plan, the sample
 // fields, and the bounded queue semantics.
@@ -41,15 +41,19 @@ try {
 
   // ---- fixed basenames, order, bounds --------------------------------------
   check('active log basename', m.UI_LOG_ACTIVE === 'netbird-ui.log');
-  check('rotated basenames newest -> oldest',
-    m.UI_LOG_ROTATED.length === 3 && m.UI_LOG_ROTATED[0] === 'netbird-ui.log.1' &&
-    m.UI_LOG_ROTATED[1] === 'netbird-ui.log.2' && m.UI_LOG_ROTATED[2] === 'netbird-ui.log.3');
-  check('file order export is active + rotated',
-    m.UI_LOG_FILES_BY_AGE.join(',') ===
-    'netbird-ui.log,netbird-ui.log.1,netbird-ui.log.2,netbird-ui.log.3');
-  check('four files, 1 MiB each, exactly 4 MiB total',
-    m.UI_LOG_FILES_BY_AGE.length === 4 && m.PER_FILE_MAX_BYTES === 1048576 &&
-    m.TOTAL_MAX_BYTES === 4194304 &&
+  check('rotated basenames newest -> oldest, 15 of them (derived from 16 segments)',
+    m.UI_LOG_SEGMENTS === 16 && m.UI_LOG_ROTATED.length === 15 &&
+    m.UI_LOG_ROTATED[0] === 'netbird-ui.log.1' &&
+    m.UI_LOG_ROTATED[14] === 'netbird-ui.log.15');
+  const expectedUiFiles: string[] = [m.UI_LOG_ACTIVE];
+  for (let i = 1; i < m.UI_LOG_SEGMENTS; i++) {
+    expectedUiFiles.push(m.UI_LOG_ACTIVE + '.' + i);
+  }
+  check('file order export is active + .1 … .15',
+    m.UI_LOG_FILES_BY_AGE.join(',') === expectedUiFiles.join(','));
+  check('sixteen files, 8 MiB each, exactly 128 MiB total',
+    m.UI_LOG_FILES_BY_AGE.length === 16 && m.PER_FILE_MAX_BYTES === 8 * 1024 * 1024 &&
+    m.TOTAL_MAX_BYTES === 128 * 1024 * 1024 &&
     m.PER_FILE_MAX_BYTES * m.UI_LOG_FILES_BY_AGE.length === m.TOTAL_MAX_BYTES);
   check('line/value/name bounds',
     m.MAX_LINE_CHARS === 512 && m.MAX_VALUE_CHARS === 48 && m.MAX_EVENT_NAME_CHARS === 40);
@@ -77,15 +81,15 @@ try {
     m.UI_LOG_FILES_BY_AGE.indexOf(m.markerBasename('vpn')) < 0);
 
   // ---- path allowlist ------------------------------------------------------
-  check('allowlist accepts the four logs and two markers',
+  check('allowlist accepts the sixteen logs and two markers',
     m.isAllowlistedBasename('netbird-ui.log') && m.isAllowlistedBasename('netbird-ui.log.1') &&
-    m.isAllowlistedBasename('netbird-ui.log.2') && m.isAllowlistedBasename('netbird-ui.log.3') &&
+    m.isAllowlistedBasename('netbird-ui.log.15') &&
     m.isAllowlistedBasename('netbird-diag-ui.marker') &&
     m.isAllowlistedBasename('netbird-diag-vpn.marker'));
   check('allowlist rejects foreign paths',
     !m.isAllowlistedBasename('netbird-status.json') &&
     !m.isAllowlistedBasename('netbird-setup-key') &&
-    !m.isAllowlistedBasename('netbird-ui.log.4') &&
+    !m.isAllowlistedBasename('netbird-ui.log.16') &&
     !m.isAllowlistedBasename('../netbird-ui.log') &&
     !m.isAllowlistedBasename(''));
   check('recordPath joins an allowlisted basename',
@@ -98,13 +102,17 @@ try {
 
   // ---- rotation plan -------------------------------------------------------
   const steps = m.rotationSteps();
-  check('rotation plan: drop oldest, shift .2->.3, .1->.2, active->.1',
-    JSON.stringify(steps) === JSON.stringify([
-      { op: 'unlink', from: 'netbird-ui.log.3', to: '' },
-      { op: 'rename', from: 'netbird-ui.log.2', to: 'netbird-ui.log.3' },
-      { op: 'rename', from: 'netbird-ui.log.1', to: 'netbird-ui.log.2' },
-      { op: 'rename', from: 'netbird-ui.log', to: 'netbird-ui.log.1' }
-    ]), JSON.stringify(steps));
+  const expectedSteps: Array<{ op: string; from: string; to: string }> = [
+    { op: 'unlink', from: 'netbird-ui.log.15', to: '' }
+  ];
+  for (let i = 14; i >= 1; i--) {
+    expectedSteps.push({
+      op: 'rename', from: 'netbird-ui.log.' + i, to: 'netbird-ui.log.' + (i + 1)
+    });
+  }
+  expectedSteps.push({ op: 'rename', from: 'netbird-ui.log', to: 'netbird-ui.log.1' });
+  check('rotation plan: drop .15, shift .14->.15 … .1->.2, active->.1',
+    JSON.stringify(steps) === JSON.stringify(expectedSteps), JSON.stringify(steps));
   check('every rotation source and target is allowlisted',
     steps.every((s: { from: string; to: string }) =>
       m.isAllowlistedBasename(s.from) && (s.to === '' || m.isAllowlistedBasename(s.to))));
@@ -1314,24 +1322,27 @@ try {
   const dirC = join(dir, 'c');
   const cap = m.PER_FILE_MAX_BYTES;
   const seedActive = 'd'.repeat(cap - 5);
+  const uiFiles: string[] = m.UI_LOG_FILES_BY_AGE;
   files.set(join(dirC, 'netbird-ui.log'), { content: seedActive });
-  files.set(join(dirC, 'netbird-ui.log.1'), { content: 'a'.repeat(cap - 1) });
-  files.set(join(dirC, 'netbird-ui.log.2'), { content: 'b'.repeat(cap - 1) });
-  files.set(join(dirC, 'netbird-ui.log.3'), { content: 'c'.repeat(cap - 1) });
+  for (let i = 1; i < uiFiles.length; i++) {
+    files.set(join(dirC, uiFiles[i]), { content: `SEG-${i}`.repeat(4) });
+  }
   files.set(join(dirC, 'netbird-status.json'), { content: '{"setup_key":"SECRET"}' });
   const runC = await newRuntime('c');
   runC.start(dirC, 'ui');
   await settle();
-  check('rotation: oldest dropped, chain shifted, fresh active file written',
-    fileText(join(dirC, 'netbird-ui.log.3')) === 'b'.repeat(cap - 1) &&
-    fileText(join(dirC, 'netbird-ui.log.2')) === 'a'.repeat(cap - 1) &&
+  check('rotation: oldest .15 dropped, the 16-file chain shifted, fresh active file written',
+    fileText(join(dirC, 'netbird-ui.log.15')) === 'SEG-14'.repeat(4) &&
+    fileText(join(dirC, 'netbird-ui.log.2')) === 'SEG-1'.repeat(4) &&
     fileText(join(dirC, 'netbird-ui.log.1')) === seedActive &&
     fileText(join(dirC, 'netbird-ui.log')) !== seedActive &&
     RECORD_RE.test(linesOf(join(dirC, 'netbird-ui.log'))[0]),
     `active=${fileText(join(dirC, 'netbird-ui.log')).length}`);
-  const logSizes = [0, 1, 2, 3].map((i: number) =>
-    fileText(join(dirC, i === 0 ? 'netbird-ui.log' : 'netbird-ui.log.' + i)).length);
-  check('rotation: every file is under the per-file cap and the total is under 4 MiB',
+  check('rotation: no .16 sibling is created and all 16 chain files exist',
+    !files.has(join(dirC, 'netbird-ui.log.16')) &&
+    uiFiles.every((n: string) => files.has(join(dirC, n))));
+  const logSizes = uiFiles.map((n: string) => fileText(join(dirC, n)).length);
+  check('rotation: every file is under the per-file cap and the total is under 128 MiB',
     logSizes.every((s: number) => s <= m.PER_FILE_MAX_BYTES) &&
     logSizes.reduce((a: number, b: number) => a + b, 0) <= m.TOTAL_MAX_BYTES,
     logSizes.join(','));
