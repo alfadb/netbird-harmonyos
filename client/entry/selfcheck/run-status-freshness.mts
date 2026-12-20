@@ -30,12 +30,14 @@ try {
     peer_count: 1, route_count: 1, last_error_class: 'none', signal_registered: true,
     signal_reconnects: 0, wg_ready: true, wg_sessions: 1 };
   check('fresh connected stays connected', policy.currentPublishedStatus(connected, now)?.state === 'connected');
-  check('boundary at two poll cycles stays connected',
-    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 10000 }, now)?.state === 'connected');
+  check('the reader gate is the 25 s heartbeat window',
+    policy.STATUS_MAX_AGE_MS === 25000);
+  check('boundary at the 25 s reader gate stays connected',
+    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 25000 }, now)?.state === 'connected');
   check('expired connected is not running',
-    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 10001 }, now) === null);
-  check('three ticks old (the pre-2026-10-05 boundary) is not running',
-    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 15000 }, now) === null);
+    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 25001 }, now) === null);
+  check('the 18 s heartbeat write keeps the document inside the 25 s gate',
+    policy.currentPublishedStatus({ ...connected, updated_at_ms: now - 18000 }, now)?.state === 'connected');
   check('stopped stays stopped', policy.currentPublishedStatus({ ...connected, state: 'stopped' }, now)?.state === 'stopped');
   check('missing file means not running', policy.currentPublishedStatus(null, now) === null);
   check('legacy snapshot without timestamp is not running',
@@ -52,6 +54,8 @@ try {
     maxAge === policy.STATUS_MAX_AGE_MS - cadence - policy.STATUS_PUBLISH_FRESHNESS_SLACK_MS &&
     maxAge + cadence <= policy.STATUS_MAX_AGE_MS &&
     maxAge > 0);
+  check('heartbeat: the vpn heartbeat threshold is 18 s',
+    maxAge === 18000);
   check('heartbeat: a cadence longer than the gate clamps to "write every tick"',
     policy.statusHeartbeatMaxAgeMs(policy.STATUS_MAX_AGE_MS + 1) === 0);
   const pub = (changeKey: string, lastChangeKey: string, ageMs: number): boolean =>
@@ -68,13 +72,15 @@ try {
   // (b) nothing changed and the document is young => NO write (the redundant
   //     heartbeat right after an edge publication is exactly this case).
   check('no publish when nothing changed (young document)',
+    pub('40|present|7', '40|present|7', 5000) === false &&
     pub('40|present|7', '40|present|7', 0) === false &&
     pub('40|present|7', '40|present|7', maxAge - 1) === false);
   // (c) nothing changed but the heartbeat is due => a write (the freshness gate
   //     the reader applies must never lapse).
   check('heartbeat still published when nothing changed',
+    pub('40|present|7', '40|present|7', 18000) &&
     pub('40|present|7', '40|present|7', maxAge) &&
-    pub('40|present|7', '40|present|7', cadence + 1));
+    pub('40|present|7', '40|present|7', maxAge + 1));
   // (d) the first publication of a process/session is never debounced away.
   check('the first publication always happens',
     policy.shouldPublishStatus({ changeKey: '9|present|1', lastChangeKey: '',
@@ -128,9 +134,17 @@ try {
     ext.includes('this.subscribeStatusWake();') &&
     ext.includes('this.stopStatusWake();') &&
     ext.indexOf('this.subscribeStatusWake();') < ext.indexOf('this.watcherTimer = setInterval'));
-  check('wiring: the 5 s heartbeat is retained (the reader gate rides it)',
+  check('wiring: the 5 s watcher tick is retained (the 18 s heartbeat rides it)',
     ext.includes('}, STATUS_POLL_MS);') &&
     ext.includes('connectorStatusSubscribe, connectorStatusUnsubscribe,'));
+  check('wiring: the edge wake coalesces through ONE pending 250 ms timer',
+    policy.STATUS_EDGE_COALESCE_MS === 250 &&
+    ext.includes('STATUS_EDGE_COALESCE_MS') &&
+    ext.includes('this.statusEdgePublishTimer') &&
+    ext.includes('clearTimeout(this.statusEdgePublishTimer)'));
+  check('wiring: the UI reader gate is the policy constant, not a 10 s literal',
+    connector.includes('STATUS_MAX_AGE_MS') &&
+    connector.includes('Date.now() - doc.updated_at_ms > STATUS_MAX_AGE_MS'));
   check('wiring: the heartbeat write goes through the debounce policy, never around it',
     ext.includes('shouldPublishStatus({') &&
     ext.includes('heartbeatMaxAgeMs: statusHeartbeatMaxAgeMs(STATUS_POLL_MS)') &&

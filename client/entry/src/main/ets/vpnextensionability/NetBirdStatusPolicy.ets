@@ -1,8 +1,15 @@
-// The extension publishes every 5 seconds (one tick). A snapshot older than
-// TWO ticks no longer proves its process (or the VPN) is still running — the
-// stale "已连接" of a dead extension must decay to 未连接 within bounded time
-// (roam-1005-0014 B.3; two ticks, not three, since 2026-10-05).
-export const STATUS_MAX_AGE_MS: number = 10000;
+// The extension still ticks every 5 s, but it writes only when an edge moves the
+// document or the heartbeat threshold below (18 s) is reached. The reader
+// therefore treats a snapshot older than 25 s as proof the writer is gone — the
+// stale "已连接" of a dead extension still decays within bounded time while the
+// every-tick rewrite is relaxed (ARKTS-CHURN 1).
+export const STATUS_MAX_AGE_MS: number = 25000;
+
+// A core status edge is coalesced into ONE pending delayed publication: the
+// timer is created on demand (no standing timer) and cleared on teardown, so a
+// burst of facts costs one write and a connection/disconnection edge is at
+// most this late.
+export const STATUS_EDGE_COALESCE_MS: number = 250;
 
 interface StatusSnapshot {
   updated_at_ms: number;
@@ -23,15 +30,15 @@ export function currentPublishedStatus<T extends StatusSnapshot>(status: T | nul
 // The two policies below are the WHOLE of the shell-side lag fix, kept pure and
 // import-free so the host selfcheck exercises the shipped code byte-identically:
 //
-//   * `shouldPublishStatus` — the WRITER's debounce (F4). The 5 s watcher
-//     heartbeat stays (it is what keeps the document inside the freshness gate
-//     above), but a tick whose document is already young enough that the gate
-//     cannot lapse before the NEXT tick republishes is not rewritten: the edge
-//     publication that just happened IS the write. The change key is cheap and
-//     covers every input that reaches the document from outside the core's own
-//     edge set — the core status revision, the vpn-tun verdict and the applied
-//     network map's serial — so a peer-list or interface change is never
-//     swallowed by a counter-oriented debounce.
+//   * `shouldPublishStatus` — the WRITER's debounce (F4). The 5 s watcher tick
+//     stays (it is the freshness opportunity), but a tick whose document is
+//     already young enough that the gate cannot lapse before the NEXT tick
+//     republishes is not rewritten: the edge publication that just happened IS
+//     the write. The change key is cheap and covers every input that reaches
+//     the document from outside the core's own edge set — the core status
+//     revision, the vpn-tun verdict and the applied network map's serial — so a
+//     peer-list or interface change is never swallowed by a counter-oriented
+//     debounce.
 //
 //   * `statusDocumentStamp` / `shouldReapplyPublishedStatus` — the READER's
 //     change skip (F3). The peer page now ticks at 1 s (Index.ets

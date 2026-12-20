@@ -170,7 +170,8 @@ import type { V6AddrReading, V6NetmgrReadback, V6RouteInput, V6SelfCheckOutcome,
 // 0.0.34 peer-status lag fix (device report §5 F1/F4): the publish debounce
 // policy — pure, import-free, exercised byte-identically by
 // client/entry/selfcheck/run-status-freshness.mts.
-import { shouldPublishStatus, statusHeartbeatMaxAgeMs, statusPublishChangeKey }
+import { STATUS_EDGE_COALESCE_MS, shouldPublishStatus, statusHeartbeatMaxAgeMs,
+  statusPublishChangeKey }
   from './NetBirdStatusPolicy';
 // 0.0.54 data-plane watchdog (PC 2026-10-21 capture, peers 0 after a lid-close
 // wake): pure, import-free, exercised byte-identically by
@@ -545,6 +546,14 @@ const SOCKET_SUPPLY_SAFETY_NET_MS: number = 5000;
 // store one stat, never a re-read. The retained mailbox means the only cost of a
 // slower tick is ≤0.5 s before an apply starts, plus the page's own 2 s.
 const ROUTE_APPLY_MAILBOX_MS: number = 500;
+// 0.0.66 (ARKTS-CHURN 3): the route catalog is rewritten when its serial moves,
+// plus this bounded fallback so the UI's cached document stays fresh when the
+// serial is stable. The UI displays the document's age (no stale cutoff), so
+// 60 s only bounds the cache age and costs one write per minute.
+const ROUTE_CATALOG_REWRITE_FALLBACK_MS: number = 60000;
+// The skip line is throttled to one per this interval (same change-or-60 s
+// discipline as the other periodic status logs).
+const ROUTE_CATALOG_SKIP_LOG_INTERVAL_MS: number = 60000;
 // 2026-12-20 test-only controlled exit: after the firing line is written (hilog
 // + the native phone-log tee) the process waits at most this long before
 // process.exit(137), so the line is flushed without an onDestroy/teardown path.
@@ -1110,7 +1119,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   private socketSupplyWaked: boolean = false;
   // 0.0.34 peer-status lag fix (device report §5 F1/F3/F4): the core's
   // edge-triggered STATUS wake and the publication bookkeeping it shares with
-  // the retained 5 s heartbeat tick.
+  // the retained 5 s watcher tick (its write heartbeat is 18 s).
   //   * statusWaked       — subscribed to connectorStatusSubscribe (the shell's
   //                         callback runs ON the ArkTS thread on every edge);
   //   * lastStatusChangeKey / lastStatusPublishMs — what the last SUCCESSFUL
@@ -1126,6 +1135,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   private lastStatusChangeKey: string = '';
   private lastStatusPublishMs: number = 0;
   private lastIfacePresence: string = 'unknown';
+  // 0.0.66 (ARKTS-CHURN 2): single-pending coalescing timer for the core's
+  // status edge wake — created on demand, cleared with the watcher.
+  private statusEdgePublishTimer: number = -1;
   // The UI->VPE route-apply mailbox's own poll (it was carried by the retired
   // 100 ms socket-supply tick) — see startRouteApplyMailbox.
   private routeApplyMailboxTimer: number = -1;
@@ -1258,6 +1270,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // temp+rename cycles would race the same .tmp name; the flag is released in
   // every completion path and is the ONLY backlog this path keeps.
   private routeCatalogPublishInFlight: boolean = false;
+  // 0.0.66 (ARKTS-CHURN 3): what the last SUCCESSFUL catalog write published,
+  // so an unchanged serial (same management scope) is skipped unless the
+  // 60 s fallback is due.
+  private routeCatalogLastSerial: number = -1;
+  private routeCatalogLastManagementUrl: string = '';
+  private routeCatalogLastWriteMs: number = 0;
+  private lastRouteCatalogSkipLogAtMs: number = 0;
   // 2026-10-09 live route apply (filesDir/netbird-route-apply-request.json):
   // the last request id this instance CONSUMED (answered with a result, or
   // answered as a scope mismatch). The request document is a RETAINED mailbox
@@ -7557,7 +7576,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // carried across the process boundary by the crate's second threadsafe
   // function. Once per watcher lifetime; a restarted watcher re-subscribes (the
   // core replaces and releases the previous callback). A refusal is a LATENCY
-  // failure only: the 5 s heartbeat below keeps publishing.
+  // failure only: the 18 s heartbeat below keeps publishing.
   private subscribeStatusWake(): void {
     if (this.statusWaked) {
       return;
@@ -7591,10 +7610,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   }
 
   // The core's edge wake: runs ON the ArkTS thread (native threadsafe-function
-  // callback), so it must return immediately and must never throw. It reads the
-  // live status and republishes the document NOW — the whole point of the fix:
-  // the peer page sees a direct↔relay transition in the time the reader needs
-  // to notice the new document (~1 s), not in up to two timer periods (7 s).
+  // callback), so it must return immediately and must never throw. Several
+  // facts can change back-to-back (startup/reconnect burst), so the wake arms
+  // ONE short pending timer instead of publishing synchronously per fact: a
+  // burst costs a single publication and a connection/disconnection edge is at
+  // most STATUS_EDGE_COALESCE_MS (250 ms) late, still inside the reader's ~1 s
+  // notice. The timer is created on demand (no standing timer) and cleared on
+  // teardown.
   //
   // Deliberately synchronous: the vpn-tun verdict rides the LAST measured value
   // (this.lastIfacePresence) instead of issuing a platform statistics probe per
@@ -7605,13 +7627,25 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       this.connectorDeathHandled || this.watcherTimer < 0) {
       return;
     }
-    const status: ConnectorStatusResult | null = pollStatusOrNull();
-    if (status === null) {
-      // the core did not answer: publish NOTHING rather than invent a state
-      // (the heartbeat tick owns the poll-failure accounting).
+    // single-pending: a wake during the window is folded into the one timer,
+    // whose callback reads the live status (never a stale captured snapshot).
+    if (this.statusEdgePublishTimer >= 0) {
       return;
     }
-    this.publishStatusForUi(status, this.lastIfacePresence);
+    this.statusEdgePublishTimer = setTimeout((): void => {
+      this.statusEdgePublishTimer = -1;
+      if (this.destroyRequested || this.destroyPromise !== undefined ||
+        this.connectorDeathHandled || this.watcherTimer < 0) {
+        return;
+      }
+      const status: ConnectorStatusResult | null = pollStatusOrNull();
+      if (status === null) {
+        // the core did not answer: publish NOTHING rather than invent a state
+        // (the heartbeat tick owns the poll-failure accounting).
+        return;
+      }
+      this.publishStatusForUi(status, this.lastIfacePresence);
+    }, STATUS_EDGE_COALESCE_MS);
   }
 
   // Service the queue until it is EMPTY. Every request is answered by
@@ -8456,6 +8490,12 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     if (this.ifaceRecheckTimer >= 0) {
       clearTimeout(this.ifaceRecheckTimer);
       this.ifaceRecheckTimer = -1;
+    }
+    // 0.0.66 (ARKTS-CHURN 2): a pending coalesced edge publication belongs to
+    // the watcher's lifetime — teardown clears it so no late publish fires.
+    if (this.statusEdgePublishTimer >= 0) {
+      clearTimeout(this.statusEdgePublishTimer);
+      this.statusEdgePublishTimer = -1;
     }
     // S5: this is teardown (connector death, fail-closed recreate teardown,
     // onDestroy), so the optional burst survey series is cancelled and its
@@ -9732,7 +9772,8 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       // pid is constant for this extension instance; its debounce latches start
       // empty in each new instance, so identity cannot be swallowed by the key.
       // 0.0.34 peer-status lag fix (device report §5 F4, write debounce): the
-      // 5 s heartbeat must stay (the reader's freshness gate is built on it),
+      // 5 s watcher tick must stay (the 18 s heartbeat rides it and the reader's
+      // freshness gate is built on it),
       // but a publication whose document would be IDENTICAL to the one already
       // on disk is a redundant flash write. The change key is cheap and covers
       // every input that can come from outside the core's own edge set (the
@@ -9788,7 +9829,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // 0.0.34 peer-status lag fix (device report `peer-status-lag/REPORT.md` §3.5
   // + §6.8, the two埋点 that turn the 0–7 s derivation into a measurement):
   // ONE record per REAL publication — the debounce above already folds the
-  // unchanged heartbeat ticks away, so this rate is (core edges + 5 s
+  // unchanged heartbeat ticks away, so this rate is (core edges + 18 s
   // heartbeat), never a timer of its own. It carries the document's own write
   // stamp and edge revision plus the two peer counts the F5 label change
   // moves, so the NEXT capture can put `N13_WG|…|peer=` edge wall_ms next to
@@ -9859,10 +9900,29 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     }
     const managementUrl: string = this.managementUrl;
     const requestId: string = this.requestId;
+    const serial: number = catalog.serial;
+    const nowMs: number = Date.now();
+    // 0.0.66 (ARKTS-CHURN 3): the core bumps `serial` only when the route
+    // catalog changes, so a stable serial means an identical document on
+    // disk (temp write + fsync + rename every 5 s tick was pure churn). Skip
+    // until the 60 s fallback is due; a serial OR management-scope change
+    // rewrites immediately.
+    if (serial === this.routeCatalogLastSerial &&
+      managementUrl === this.routeCatalogLastManagementUrl &&
+      nowMs - this.routeCatalogLastWriteMs < ROUTE_CATALOG_REWRITE_FALLBACK_MS) {
+      if (nowMs - this.lastRouteCatalogSkipLogAtMs >= ROUTE_CATALOG_SKIP_LOG_INTERVAL_MS) {
+        this.lastRouteCatalogSkipLogAtMs = nowMs;
+        hilog.info(DOMAIN, TAG, 'route_catalog skipped-rewrite serial=%{public}d', serial);
+      }
+      return;
+    }
     this.routeCatalogPublishInFlight = true;
     writeRouteCatalog(this.context.filesDir, managementUrl, catalog, requestId, Date.now())
       .then((): void => {
         this.routeCatalogPublishInFlight = false;
+        this.routeCatalogLastSerial = serial;
+        this.routeCatalogLastManagementUrl = managementUrl;
+        this.routeCatalogLastWriteMs = nowMs;
       })
       .catch((error: Error): void => {
         this.routeCatalogPublishInFlight = false;

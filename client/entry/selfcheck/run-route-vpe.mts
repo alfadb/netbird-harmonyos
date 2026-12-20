@@ -269,6 +269,10 @@ function drain(): Promise<void> {
   return new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 0); });
 }
 
+function wait(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void): void => { setTimeout(resolve, ms); });
+}
+
 function makeAbility(mod: Record<string, unknown>, requestId: string = REQUEST_ID):
   Record<string, unknown> {
   const ability = new (mod['default'] as new () => Record<string, unknown>)();
@@ -642,6 +646,107 @@ try {
       fileOf(CATALOG_PATH) !== undefined &&
       ability['routeCatalogPublishInFlight'] === false,
       JSON.stringify({ file: fileOf(CATALOG_PATH) }));
+  }
+
+  // ---- C6: serial-scoped route catalog rewrite dedup + 60 s fallback --------
+  resetWorld();
+  {
+    const ability = makeAbility(mod);
+    ability['managementUrl'] = MGMT;
+    ability['watcherTimer'] = 4242;
+    ability['requestId'] = 'req-dedup-a';
+    G['__NB_ROUTES'] = HA_CATALOG;
+    publish(ability);
+    await drain();
+    await drain();
+    const first = fileOf(CATALOG_PATH);
+    check('C6a the first catalog publish writes the document',
+      first !== undefined, JSON.stringify({ first: first }));
+    ability['requestId'] = 'req-dedup-b';
+    G['__NB_ROUTES'] = { ...HA_CATALOG, networks: [] }; // same serial 302
+    publish(ability);
+    await drain();
+    await drain();
+    check('C6b the same serial within 60 s is skipped (file untouched)',
+      fileOf(CATALOG_PATH) === first);
+    check('C6c the skip is logged with the serial',
+      logs().some((l: string): boolean =>
+        l.indexOf('route_catalog skipped-rewrite serial=302') >= 0),
+      logs().join(' ~ '));
+    ability['routeCatalogLastWriteMs'] = Date.now() - 59000;
+    publish(ability);
+    await drain();
+    await drain();
+    check('C6d 59 s after the last write is still skipped',
+      fileOf(CATALOG_PATH) === first);
+    ability['routeCatalogLastWriteMs'] = Date.now() - 60000;
+    publish(ability);
+    await drain();
+    await drain();
+    const fallback = fileOf(CATALOG_PATH);
+    check('C6e the 60 s fallback rewrites even with the same serial',
+      fallback !== undefined && fallback !== first,
+      JSON.stringify({ fallback: fallback }));
+    ability['requestId'] = 'req-dedup-c';
+    G['__NB_ROUTES'] = { ...HA_CATALOG, serial: 303 };
+    publish(ability);
+    await drain();
+    await drain();
+    const changed = fileOf(CATALOG_PATH);
+    const changedDoc = changed === undefined
+      ? undefined : JSON.parse(changed) as Record<string, unknown>;
+    const changedCatalog = changedDoc === undefined
+      ? undefined : changedDoc['catalog'] as Record<string, unknown>;
+    check('C6f a new serial rewrites immediately',
+      changed !== undefined && changed !== fallback &&
+      changedCatalog !== undefined && changedCatalog['serial'] === 303,
+      JSON.stringify({ changed: changed }));
+  }
+
+  // ---- E: single-pending edge-wake coalescing -------------------------------
+  resetWorld();
+  {
+    const ability = makeAbility(mod);
+    ability['watcherTimer'] = 4242;
+    let publishes = 0;
+    let firstAt = 0;
+    ability['publishStatusForUi'] = (): void => {
+      publishes++;
+      if (firstAt === 0) { firstAt = Date.now(); }
+    };
+    const t0 = Date.now();
+    (ability['statusEdgeWake'] as () => void)();
+    (ability['statusEdgeWake'] as () => void)();
+    (ability['statusEdgeWake'] as () => void)();
+    const immediate = publishes;
+    await wait(350);
+    check('E1 three rapid status edges collapse into ONE delayed publish',
+      immediate === 0 && publishes === 1,
+      JSON.stringify({ immediate: immediate, publishes: publishes }));
+    check('E2 the coalesced edge publish lands inside the 250 ms window',
+      firstAt > 0 && firstAt - t0 >= 200 && firstAt - t0 <= 400,
+      String(firstAt - t0));
+    (ability['statusEdgeWake'] as () => void)();
+    await wait(350);
+    check('E3 a later edge after the window publishes again', publishes === 2,
+      String(publishes));
+  }
+  resetWorld();
+  {
+    const ability = makeAbility(mod);
+    ability['watcherTimer'] = 4242;
+    let publishes = 0;
+    ability['publishStatusForUi'] = (): void => { publishes++; };
+    (ability['statusEdgeWake'] as () => void)();
+    check('E4 a pending edge timer exists after the wake',
+      (ability['statusEdgePublishTimer'] as number) >= 0,
+      String(ability['statusEdgePublishTimer']));
+    (ability['stopStatusAndNetcfgWatcher'] as () => void)();
+    check('E5 teardown clears the pending edge timer',
+      ability['statusEdgePublishTimer'] === -1);
+    await wait(350);
+    check('E6 no publish fires after teardown', publishes === 0,
+      String(publishes));
   }
 
   // ---- P: source pins on the byte-identical extension -----------------------

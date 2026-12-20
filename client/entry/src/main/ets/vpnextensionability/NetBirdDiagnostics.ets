@@ -89,7 +89,7 @@
 //   THE SAME DETAIL TICK — ONE MORE SEPARATE RECORD, event=mem_vm, immediately
 //   after mem_detail (the attribution half: "whose memory is the anonymous
 //   RSS?"). Its readings are SYNCHRONOUS calls, taken in the same single-flight
-//   detail branch, so no timer is added and the 1 s cadence is untouched:
+//   detail branch, so no timer is added and the role cadence is untouched:
 //     hidebug.getAppVMMemoryInfo()          -> vm_total_heap_kb, vm_array_kb (KB)
 //     hidebug.getNativeHeapSize()           -> native_heap_kb       (bytes ->
 //     hidebug.getNativeHeapAllocatedSize()  -> native_heap_alloc_kb  KiB by exact
@@ -283,8 +283,8 @@ class DiagRuntime {
   // and stop() bump so a delayed reading is never reused by a later run.
   // sampleIndex counts mem_sample ATTEMPTS in the CURRENT run (reset by
   // start()); the every-MEM_DETAIL_INTERVAL detail tick is derived from it.
-  // The tick PERIOD comes from sampleIntervalFor(role) (ui 10 s, vpn 1 s); the
-  // detail cadence stays per tick, so ui details every 100 s, vpn every 10 s.
+  // The tick PERIOD comes from sampleIntervalFor(role) (ui 10 s, vpn 5 s); the
+  // detail cadence stays per tick, so ui details every 100 s, vpn every 50 s.
   private sampling: boolean = false;
   private generation: number = 0;
   private sampleIndex: number = 0;

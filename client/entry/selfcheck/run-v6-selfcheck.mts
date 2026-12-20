@@ -226,6 +226,9 @@ try {
   writeFileSync(join(dir, 'NetBirdIpv6Store.ts'), STORE_SRC);
   writeFileSync(join(dir, 'NetBirdVpnConfig.ts'), VPNCONFIG_SRC);
   writeFileSync(join(dir, 'ConnectorReal.ts'), CONNECTOR_SRC);
+  // 0.0.65: the real connector value-imports the status policy for its reader gate.
+  writeFileSync(join(dir, 'NetBirdStatusPolicy.ts'),
+    readFileSync(join(ets, 'NetBirdStatusPolicy.ets')));
 
   (globalThis as unknown as { __NB_V6: TestState }).__NB_V6 = freshState();
   const state: TestState = (globalThis as unknown as { __NB_V6: TestState }).__NB_V6;

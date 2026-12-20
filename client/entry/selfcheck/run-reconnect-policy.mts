@@ -194,7 +194,7 @@ try {
       policy.RECONNECT_REASON_CONNECT_FAILURE);
 
   // -- criterion (7): the process must be CONFIRMED dead ----------------------
-  // A null status document only says "nothing has been published for ~10 s": the
+  // A null status document only says "nothing has been published for ~25 s": the
   // system suspends the background extension for up to ~94 s while it keeps
   // running and the marker keeps saying open. Starting the extension again on
   // top of it must be impossible, so the UI's own APP_KILLED for the `:vpn`
@@ -1092,11 +1092,18 @@ try {
     '\n// ---------------------------------------------------------------------------').replace('export ', '');
   const readStatus = new Function('env', 'with (env) { ' + stripTypeScriptTypes(readerTs) +
     '; return readPublishedStatus; }')({ Date: { now: () => clock }, STATUS_POLL_MS: 5000,
+    STATUS_MAX_AGE_MS: statusPolicy.STATUS_MAX_AGE_MS,
     fs: { accessSync: () => true, readTextSync: () => stored } });
   check('REAL UI reader accepts the new numeric pid field', readStatus('/fixture').pid === NEW_PID);
   const legacyDoc = JSON.parse(stored); delete legacyDoc.pid; stored = JSON.stringify(legacyDoc);
   check('REAL UI reader continues parsing a legacy document with no pid',
     readStatus('/fixture').state === 'connected' && readStatus('/fixture').pid === undefined);
+  clock = T0 + 1000 + 18000;
+  check('REAL UI reader accepts a document at the 18 s heartbeat age',
+    readStatus('/fixture')?.state === 'connected');
+  clock = T0 + 1000 + 25001;
+  check('REAL UI reader expires beyond the 25 s reader gate',
+    readStatus('/fixture') === null);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
@@ -1136,7 +1143,7 @@ check('the decision is taken inside the poll\'s "no fresh document" branch',
   nullBranch.indexOf('this.runAutoReconnect(requestInFlight, docStaleMs);') >= 0);
 // 0.0.20 判据②放宽: with a kill event naming the marker's pid the page no longer
 // waits for the document to age out — it hands the decision the same "there is no
-// usable document" fact it would have had ~10 s later. Criterion (7) inside the
+// usable document" fact it would have had ~25 s later. Criterion (7) inside the
 // policy is what still demands that proof, so this can only ever be answered "go"
 // for a process that really is gone.
 check('a document covered by the dead proof is treated as absent for every consumer',

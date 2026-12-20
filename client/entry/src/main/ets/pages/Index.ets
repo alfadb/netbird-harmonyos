@@ -27,7 +27,7 @@ import { currentPublishedStatus, shouldReapplyPublishedStatus, statusDocumentSta
 // and therefore the ONE thing that opens the foreground gate there; the record
 // then says trigger=background. (b) the kill event naming the marker's pid is
 // treated as "the document is worthless" (criterion ② relaxed), so the reconnect
-// does not have to wait ~10 s for the document to age out.
+// does not have to wait 25 s for the document to age out.
 import { ReconnectDecision, ReconnectInput, ReconnectPolicyState,
   RECONNECT_ACTION_LIMIT, RECONNECT_ACTION_RECONNECT, RECONNECT_ACTION_VERIFY_FAILED,
   RECONNECT_MARKER_OPEN, RECONNECT_MAX_ATTEMPTS, RECONNECT_REASON_MARKER_OPEN,
@@ -1724,13 +1724,13 @@ struct PaneEmptyState {
 @Entry
 @Component
 struct Index {
-  // ---- live status (published document, fresh within 10 s) ----
+  // ---- live status (published document, fresh within 25 s) ----
   @State published: PublishedStatus | null = null;
   // 0.0.34 peer-status lag fix (§5 F3): the identity
   // (NetBirdStatusPolicy.statusDocumentStamp) of the document `published` was
   // last derived from. The 1 s tick compares it before doing ANY re-derivation
   // or re-assignment, so a tick that finds the same document (the common case:
-  // the extension publishes on edges + a 5 s heartbeat) costs one file read and
+  // the extension publishes on edges + an 18 s heartbeat) costs one file read and
   // nothing else.
   private appliedStatusStamp: string = '';
   // 0.0.34 peer-status lag fix (REPORT §3.5, read-side埋点): the last document
@@ -2246,7 +2246,7 @@ struct Index {
   //   (a) whenever a tick really RE-DERIVES the page (`derived=true`, carrying
   //       the document's write stamp, the core's edge revision and the age the
   //       document already had at that instant) — this rate is the writer's own
-  //       (core edges + the 5 s heartbeat), because an unchanged document is
+  //       (core edges + the 18 s heartbeat), because an unchanged document is
   //       skipped above; and
   //   (b) once per episode in which the read yields NO live document
   //       (`derived=false`; the stamp/age then describe the last document the
@@ -2325,7 +2325,7 @@ struct Index {
     // The connector runs in the VpnExtension process: read the document that
     // process publishes into the shared filesDir (a NAPI call here would read
     // an empty slot and show a dead "disconnected" state). A document older
-    // than two publish ticks counts as NOT running (B.3) — the page then
+    // than the 25 s reader gate counts as NOT running (B.3) — the page then
     // shows 未连接 instead of passing off a stale snapshot as live state.
     // The gate takes this tick's own instant (`nowMs`, already read above for
     // the keep-alive gap), so the freshness verdict and the `ui_status_read`
@@ -2335,7 +2335,7 @@ struct Index {
     this.refreshReconnectAttemptMarker();
     // 0.0.20 判据②放宽: a kill event naming the pid that wrote the open marker
     // proves the extension is gone, so there is nothing left to wait for — the
-    // document simply has not aged out of its freshness window yet (~10 s). When
+    // document simply has not aged out of its freshness window yet (~25 s). When
     // that proof exists the document is treated as ABSENT for every consumer
     // below (the tunnel really is down, the keep-alive sees no live tunnel, the
     // reconnect branch is entered). The decision itself is untouched: criterion
@@ -2414,7 +2414,7 @@ struct Index {
       // 2026-10-08 扩展被系统回收后的自动重连: this branch is criterion "the status
       // document is not fresh" — NOT "the VPN really is not there": the system
       // suspends the background extension for up to ~94 s with no status write and
-      // no log line, and the document expires to null after ~10 s of that. The
+      // no log line, and the document expires to null after ~25 s of that. The
       // decision, including the "the process really is gone" proof (criterion ⑦),
       // is the pure policy's. 0.0.59: the same call also carries how long no live
       // document has been seen — the ONLY death evidence left when no APP_KILLED
@@ -2463,7 +2463,7 @@ struct Index {
     // 0.0.34 peer-status lag fix (REPORT §3.5 + §6.8): the page really
     // re-derived this document — one `ui_status_read` record carrying the stamp
     // it applied and how old that document already was at this instant. The
-    // rate is the writer's own (edges + the 5 s heartbeat), because the skip
+    // rate is the writer's own (edges + the 18 s heartbeat), because the skip
     // branch above returns for every unchanged tick.
     this.diagStatusReadApplied(live, nowMs);
     this.lastLiveState = live.state;

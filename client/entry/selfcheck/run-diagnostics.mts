@@ -58,14 +58,14 @@ try {
   check('line/value/name bounds',
     m.MAX_LINE_CHARS === 512 && m.MAX_VALUE_CHARS === 48 && m.MAX_EVENT_NAME_CHARS === 40);
   check('queue capacity and the per-role sample intervals',
-    m.QUEUE_CAPACITY === 256 && m.SAMPLE_INTERVAL_MS === 1000 &&
+    m.QUEUE_CAPACITY === 256 && m.SAMPLE_INTERVAL_MS === 5000 &&
     m.UI_SAMPLE_INTERVAL_MS === 10000);
-  check('sampleIntervalFor picks the interval by role (ui 10 s, vpn 1 s)',
-    m.sampleIntervalFor('vpn') === 1000 && m.sampleIntervalFor('ui') === 10000 &&
+  check('sampleIntervalFor picks the interval by role (ui 10 s, vpn 5 s)',
+    m.sampleIntervalFor('vpn') === 5000 && m.sampleIntervalFor('ui') === 10000 &&
     m.sampleIntervalFor('vpn') === m.SAMPLE_INTERVAL_MS &&
     m.sampleIntervalFor('ui') === m.UI_SAMPLE_INTERVAL_MS);
-  check('the detail cadence stays counted in SAMPLES, so ui details every 100 s',
-    m.SAMPLE_INTERVAL_MS * m.MEM_DETAIL_INTERVAL === 10000 &&
+  check('the detail cadence stays counted in SAMPLES, so vpn details every 50 s and ui every 100 s',
+    m.SAMPLE_INTERVAL_MS * m.MEM_DETAIL_INTERVAL === 50000 &&
     m.UI_SAMPLE_INTERVAL_MS * m.MEM_DETAIL_INTERVAL === 100000);
   check('the detail cadence is fixed at every 10th sample',
     m.MEM_DETAIL_INTERVAL === 10 && m.isDetailSample(10) === true &&
@@ -1365,8 +1365,8 @@ try {
   check('vpn role: records go to the supplied sink',
     sinkLines.length === 2 && sinkLines[0].includes('role=vpn event=diag_start') &&
     sinkLines[1].includes('event=mem_sample'), sinkLines.join(' ~ '));
-  check('vpn role: the ONE sampling interval keeps the 1 s period',
-    timers.length === beforeD + 1 && timers[beforeD].ms === 1000 &&
+  check('vpn role: the ONE sampling interval is 5 s (the resource block is no longer 1 Hz)',
+    timers.length === beforeD + 1 && timers[beforeD].ms === 5000 &&
     timers[beforeD].live === true);
   check('vpn role: no log file is written for the vpn process',
     !files.has(join(dirD, 'netbird-ui.log')) && !files.has(join(dirD, 'netbird-vpn.log')));

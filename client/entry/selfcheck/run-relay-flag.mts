@@ -81,6 +81,9 @@ writeFileSync(fixture, readFileSync(REAL)); // byte-identical copy of the real m
 // erases.
 writeFileSync(join(fixtureDir, 'NetBirdEndpointExclusion.ts'),
   readFileSync(join(REAL_DIR, 'NetBirdEndpointExclusion.ets')));
+// 0.0.65: the real connector value-imports the status policy for its reader gate.
+writeFileSync(join(fixtureDir, 'NetBirdStatusPolicy.ts'),
+  readFileSync(join(REAL_DIR, 'NetBirdStatusPolicy.ets')));
 writeFileSync(join(fixtureDir, 'NetBirdEndpointExclusion.dep.ts'),
   'export * from \'./NetBirdEndpointExclusion.ts\';\n' +
   'export const DnsDerivationInput = undefined;\n' +

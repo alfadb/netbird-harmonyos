@@ -73,5 +73,10 @@ export function resolve(specifier, context, next) {
     const dir = new URL('.', context.parentURL);
     return { url: new URL('NetBirdEndpointExclusion.dep.ts', dir).href, shortCircuit: true };
   }
+  if (specifier === './NetBirdStatusPolicy' && context.parentURL !== undefined) {
+    // 0.0.65: the connector's reader gate imports the pure status policy.
+    const dir = new URL('.', context.parentURL);
+    return { url: new URL('NetBirdStatusPolicy.ts', dir).href, shortCircuit: true };
+  }
   return next(specifier, context);
 }

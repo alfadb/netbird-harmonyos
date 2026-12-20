@@ -71,7 +71,7 @@
 //     after mem_detail: the ArkTS-VM / native-malloc / GC attribution readings
 //     that answer "whose memory is the anonymous RSS?". They are SYNCHRONOUS
 //     calls made inside the same single-flight runSample() detail branch (no
-//     timer is added; the 1 s cadence is untouched):
+//     timer is added; the role cadence is untouched):
 //       hidebug.getAppVMMemoryInfo()         -> vm_total_heap_kb (totalHeap) and
 //                                               vm_array_kb (allArraySize), KB —
 //                                               the ArkTS heap total and every
@@ -208,13 +208,13 @@ export const MAX_LINE_CHARS: number = 512; // incl. the trailing newline
 export const MAX_VALUE_CHARS: number = 48;
 export const MAX_EVENT_NAME_CHARS: number = 40;
 export const QUEUE_CAPACITY: number = 256;
-export const SAMPLE_INTERVAL_MS: number = 1000; // vpn role
+export const SAMPLE_INTERVAL_MS: number = 5000; // vpn role
 // 2026-10-11 (0.0.21): the UI process samples every 10 s, NOT every 1 s. The UI
 // log is 8 MiB x 16 (it was 1 MiB x 4) and its dominant writer is one
 // mem_sample (~280-320 B) per tick, so the shared 1 s cadence filled the then
 // 4 MiB in ~5 h; 10 s keeps the same format, fields and bounds while stretching
-// the window past a day. The vpn
-// process keeps 1 s — its per-second series is what the recycle analysis reads.
+// the window past a day. The vpn process now samples every 5 s (ARKTS-CHURN 4:
+// the /proc resource block was the dominant 1 Hz allocator).
 export const UI_SAMPLE_INTERVAL_MS: number = 10000; // ui role
 // Every Nth mem_sample is followed by ONE mem_detail record (see the header:
 // a separate line, because the PSS + Rust-heap field set does not fit
@@ -222,7 +222,7 @@ export const UI_SAMPLE_INTERVAL_MS: number = 10000; // ui role
 // tick dropped by the single-flight guard does not advance it. The cadence is
 // counted in SAMPLES, not seconds, so it is unchanged per role — only the
 // wall-clock period it implies moves with the role's interval: ui emits
-// mem_detail/mem_vm every 10 ticks (100 s), vpn every 10 ticks (10 s).
+// mem_detail/mem_vm every 10 ticks (100 s), vpn every 10 ticks (50 s).
 export const MEM_DETAIL_INTERVAL: number = 10;
 
 // ---------------------------------------------------------------------------
@@ -231,8 +231,8 @@ export const MEM_DETAIL_INTERVAL: number = 10;
 
 // The period of the ONE sampling timer a run owns (there is still exactly one
 // setInterval per run — this only picks its delay). The ui role is the log
-// space hog, so it gets the slow cadence; vpn keeps 1 s. Anything that is not
-// the ui role keeps the historical 1 s (an unknown role is rejected by start()
+// space hog, so it gets the slowest cadence; vpn keeps 5 s. Anything that is
+// not the ui role keeps the vpn cadence (an unknown role is rejected by start()
 // anyway).
 export function sampleIntervalFor(role: DiagRole): number {
   return role === 'ui' ? UI_SAMPLE_INTERVAL_MS : SAMPLE_INTERVAL_MS;
@@ -966,7 +966,7 @@ export function buildNativeMemFields(pssKb: string | null, privateDirtyKb: strin
 // A third record, right after mem_detail: the attribution readings for the
 // anonymous RSS. All legs are SYNCHRONOUS platform calls made inside the SAME
 // single-flight runSample() detail branch (see the runtime header) — no timer
-// is added and the 1 s cadence does not change. See the core header for why
+// is added and the role cadence does not change. See the core header for why
 // these nine keys do not fit on the mem_detail line, and for the three
 // memory-limit keys (hidebug.getAppMemoryLimit) that ride this record and the
 // once-per-start diag_start record.

@@ -23,6 +23,9 @@ import { DnsDerivationInput, DnsDerivationResult, DnsNetProbe, DnsPlatformNetAdd
 // (./NetBirdV6SelfCheck, zero imports) owns the shape, so the platform seam
 // below and the verdict logic cannot drift; erased at runtime.
 import type { V6NetmgrReadback, V6NetmgrRoute } from './NetBirdV6SelfCheck';
+// 0.0.65: the reader's freshness gate is shared with the writer's policy
+// (STATUS_MAX_AGE_MS, 25 s with the 18 s heartbeat) — one owner, no drift.
+import { STATUS_MAX_AGE_MS } from './NetBirdStatusPolicy';
 
 // N3-6: ArkTS-side wrapper around the synchronous connector_* NAPI exports
 // of libnetbird_core.so (JSON string in / JSON string out; no callbacks).
@@ -1247,9 +1250,10 @@ export function readPublishedStatus(filesDir: string): PublishedStatus | null {
     if (doc.updated_at_ms === undefined || doc.updated_at_ms === null) {
       return null;
     }
-    // Same staleness rule as NetBirdStatusPolicy (two extension publish
-    // ticks): a document the extension stopped refreshing is not live state.
-    if (Date.now() - doc.updated_at_ms > STATUS_POLL_MS * 2) {
+    // Same staleness rule as NetBirdStatusPolicy (the 25 s reader gate the
+    // 18 s heartbeat keeps armed): a document the extension stopped
+    // refreshing is not live state.
+    if (Date.now() - doc.updated_at_ms > STATUS_MAX_AGE_MS) {
       return null;
     }
     return doc;
