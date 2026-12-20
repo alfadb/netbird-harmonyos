@@ -104,7 +104,7 @@ try {
   const T0 = 1800000000000;
   const base = {
     nowMs: T0, enabled: true, vpnActive: true, intentOn: false, userStopRecent: false,
-    loggedOut: false, startInFlight: false,
+    loggedOut: false, startInFlight: false, taskSuspended: false,
     vpnInactiveSinceMs: 0, reconnectGaveUp: false
   };
   const input = (overrides: object): object => Object.assign({}, base, overrides);
@@ -126,6 +126,46 @@ try {
     first.state.revision === 0);
   check('a task already held is never asked for twice',
     decided(p.keepAliveWithTask(fresh(), true), {}).reason === p.KEEP_ALIVE_REASON_TASK_PRESENT);
+  // 0.0.64: a held task the platform marked SUSPENDED is still held (never ask
+  // for a second one) but it is NOT effective; the pure policy answers NONE with
+  // its own token so a device log can tell it apart from task-present.
+  const heldForSuspend = p.keepAliveWithTask(fresh(), true);
+  const suspendedHeld = decided(heldForSuspend, { taskSuspended: true });
+  check('a SUSPENDED platform task is never a second request and says task-suspended',
+    suspendedHeld.action === p.KEEP_ALIVE_ACTION_NONE &&
+    suspendedHeld.reason === p.KEEP_ALIVE_REASON_TASK_SUSPENDED &&
+    p.KEEP_ALIVE_REASON_TASK_SUSPENDED === 'task-suspended' &&
+    suspendedHeld.state.taskPresent === true && suspendedHeld.state.startInFlight === false);
+  check('the suspended token does not outrank the user\u2019s own instruments',
+    decided(heldForSuspend, { taskSuspended: true, enabled: false }).reason ===
+      p.KEEP_ALIVE_REASON_DISABLED &&
+    decided(heldForSuspend, { taskSuspended: true, userStopRecent: true }).reason ===
+      p.KEEP_ALIVE_REASON_USER_STOP &&
+    decided(heldForSuspend, { taskSuspended: true, loggedOut: true }).reason ===
+      p.KEEP_ALIVE_REASON_LOGOUT);
+  check('a suspended task is not requested even if the mirror lost the task',
+    decided(fresh(), { taskSuspended: true }).action === p.KEEP_ALIVE_ACTION_NONE &&
+    decided(fresh(), { taskSuspended: true }).reason === p.KEEP_ALIVE_REASON_TASK_SUSPENDED);
+  // ... and only a platform CANCEL ends this task; then the EXISTING 30 s
+  // backoff and 5-attempt budget govern the next request, exactly as before.
+  const cancelledHeld = p.keepAliveOnCancelled(heldForSuspend,
+    p.KEEP_ALIVE_CANCEL_SYSTEM, 0, T0);
+  check('a system cancel clears the task and the existing backoff still governs the next request',
+    cancelledHeld.taskPresent === false && cancelledHeld.cancelCount === 1 &&
+    decided(cancelledHeld, { nowMs: T0 + 29999, taskSuspended: false }).reason ===
+      p.KEEP_ALIVE_REASON_BACKOFF &&
+    decided(cancelledHeld, { nowMs: T0 + 30000, taskSuspended: false }).action ===
+      p.KEEP_ALIVE_ACTION_START &&
+    cancelledHeld.cancelCount === 1);
+  let exhaustedSuspend = p.keepAliveWithTask(fresh(), true);
+  for (let i = 0; i < p.KEEP_ALIVE_MAX_ATTEMPTS; i++) {
+    exhaustedSuspend = p.keepAliveOnCancelled(exhaustedSuspend,
+      p.KEEP_ALIVE_CANCEL_SYSTEM, 0, T0 + i);
+  }
+  check('the suspended path does not add a second budget: five cancels still end it',
+    exhaustedSuspend.cancelCount === p.KEEP_ALIVE_MAX_ATTEMPTS &&
+    decided(exhaustedSuspend, { nowMs: T0 + 10000000, taskSuspended: false }).reason ===
+      p.KEEP_ALIVE_REASON_ATTEMPT_LIMIT);
   check('the mirror keeps the state honest in both directions',
     p.keepAliveWithTask(fresh(), true).taskPresent === true &&
     p.keepAliveWithTask(p.keepAliveWithTask(fresh(), true), false).taskPresent === false);
@@ -834,6 +874,35 @@ check('the active handler records the id it was given and fires the resume signa
   activeBody.indexOf('const taskId: number = info.id;') >= 0 &&
   activeBody.indexOf("recordTaskCallback(KEEP_ALIVE_STAGE_ACTIVE, 'platform-active', taskId, false, 0);") >= 0 &&
   activeBody.indexOf('notifyKeepAliveResume(KEEP_ALIVE_RESUME_ACTIVE);') >= 0);
+// 0.0.64: the suspend boolean is mirrored (isTaskSuspended / isTaskEffective) and
+// is cleared by the active callback, a cancel, our own release, and a successful
+// start/claim. The two callback lines keep their old shape and append effective=.
+const cancelBody = sliceFrom(SERVICE_TEXT, 'function onContinuousTaskCancel(',
+  'function recordTaskCallback(');
+check('the adapter mirrors the platform suspend state and exposes the read-only facts',
+  SERVICE_TEXT.indexOf('suspended: boolean;') >= 0 &&
+  SERVICE_TEXT.indexOf('export function isTaskSuspended(): boolean {') >= 0 &&
+  SERVICE_TEXT.indexOf('export function isTaskEffective(): boolean {') >= 0 &&
+  SERVICE_TEXT.indexOf('return service.hasTask && !service.suspended;') >= 0 &&
+  SERVICE_TEXT.indexOf('service.suspended = suspended;') >= 0);
+check('every path that ends or (re)creates the task clears the suspended mirror',
+  cancelBody.indexOf('service.suspended = false;') >= 0 &&
+  activeBody.indexOf('service.suspended = false;') >= 0 &&
+  sliceFrom(SERVICE_TEXT, 'async function releaseTask(',
+    'export async function stopKeepAlive(').indexOf('service.suspended = false;') >= 0 &&
+  sliceFrom(SERVICE_TEXT, 'async function claimExistingTask(',
+    'function requestedBackgroundMode(').indexOf('service.suspended = false;') >= 0 &&
+  sliceFrom(SERVICE_TEXT, 'export async function startKeepAlive(',
+    'export async function refreshKeepAlive(').indexOf('service.suspended = false;') >= 0);
+check('the suspend/resume lines keep their format and append effective=0|1',
+  suspendBody.indexOf('UI_BG_TASK_SUSPEND|id=%{public}d|state=%{public}d|reason=%{public}s|msgChars=%{public}d') >= 0 &&
+  suspendBody.indexOf("'|effective=%{public}d',") >= 0 &&
+  suspendBody.indexOf('isTaskEffective() ? 1 : 0') >= 0 &&
+  activeBody.indexOf("'UI_BG_TASK_ACTIVE|id=%{public}d|effective=%{public}d',") >= 0 &&
+  activeBody.indexOf('isTaskEffective() ? 1 : 0') >= 0);
+check('the page hands the suspended fact to the keep-alive policy',
+  sliceFrom(PAGE, 'private syncKeepAlive(status: PublishedStatus | null): void {',
+    'private stopKeepAliveNow(reason: string): void {').indexOf('taskSuspended: isTaskSuspended()') >= 0);
 check('the resume channel is one fail-soft listener owned by the page',
   SERVICE_TEXT.indexOf('export type KeepAliveResumeListener = (reason: string) => void;') >= 0 &&
   SERVICE_TEXT.indexOf('export function setKeepAliveResumeListener(') >= 0 &&
@@ -1060,9 +1129,9 @@ check('module.json5 asks for the continuous-task permission, inside requestPermi
   MODULE_JSON5.indexOf("name: 'ohos.permission.KEEP_BACKGROUND_RUNNING'") >= 0 &&
   MODULE_JSON5.indexOf('requestPermissions') <
     MODULE_JSON5.indexOf("name: 'ohos.permission.KEEP_BACKGROUND_RUNNING'"));
-check('the version is 64 / 0.0.64 in both profiles',
-  /versionCode: 64/.test(BUILD_PROFILE) && /versionName: '0\.0\.64'/.test(BUILD_PROFILE) &&
-  /versionCode: 64/.test(APP_JSON5) && /versionName: '0\.0\.64'/.test(APP_JSON5) &&
+check('the version is 65 / 0.0.65 in both profiles',
+  /versionCode: 65/.test(BUILD_PROFILE) && /versionName: '0\.0\.65'/.test(BUILD_PROFILE) &&
+  /versionCode: 65/.test(APP_JSON5) && /versionName: '0\.0\.65'/.test(APP_JSON5) &&
   BUILD_PROFILE.indexOf("'0.0.28'") < 0 && APP_JSON5.indexOf("'0.0.28'") < 0);
 
 // ---- D. the platform callbacks and the resume signal (0.0.21) --------------
