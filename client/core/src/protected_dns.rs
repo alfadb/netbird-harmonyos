@@ -38,6 +38,18 @@ const REPROTECT_WAIT: Duration = Duration::from_millis(250);
 /// mistaken for the chain's "the resolver was silent" `dns:timeout`.
 const RESEND_WAIT: Duration = Duration::from_millis(250);
 
+/// B1: chain-level protected rebuild gate. A chain may rebuild at most this
+/// many times after a path-unrecoverable failure (EPERM/ENETUNREACH/…), never
+/// once per server. The global 15 s episode throttle lives in
+/// [`SocketSupply::invalidate_protected_path`].
+const MAX_PROTECTED_REBUILDS: usize = 2;
+
+/// B1: delay before rebuild #1 and #2 (a short, bounded backoff so a path that
+/// is coming back is not hammered and the chain stays inside the shell's poll
+/// budget).
+const REBUILD_BACKOFF_FIRST: Duration = Duration::from_millis(150);
+const REBUILD_BACKOFF_SECOND: Duration = Duration::from_millis(400);
+
 /// N2(b) ceiling on the OS/system-resolver fallback. `getaddrinfo` is a
 /// blocking libc call on a thread of the runtime's blocking pool; the lookup
 /// must never outlive the shell's own poll budget for it (the extension polls
@@ -110,6 +122,14 @@ fn syscall_error(call: &str, error: io::Error) -> io::Error {
         return io::Error::other(format!(
             "dns:{call}-failed errno=1 (Operation not permitted (os error 1))"));
     }
+    #[cfg(test)]
+    if let Some(errno) = FORCE_ERRNO.with(|force| {
+        let code = force.get();
+        if code != 0 { Some(code) } else { None }
+    }) {
+        return io::Error::other(format!(
+            "dns:{call}-failed errno={errno} (forced path refusal (os error {errno}))"));
+    }
     let errno = match error.raw_os_error() {
         Some(code) => code.to_string(),
         None => "none".to_string(),
@@ -127,6 +147,9 @@ fn syscall_error(call: &str, error: io::Error) -> io::Error {
 #[cfg(test)]
 thread_local! {
     static FORCE_EPERM: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// B1 test seam: relabel syscall failures with an arbitrary errno (101
+    /// ENETUNREACH / 113 EHOSTUNREACH / 19 ENODEV) the same way FORCE_EPERM does.
+    static FORCE_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 // R1 test seam: a host UDP send to a bound local socket cannot be refused with
@@ -210,8 +233,42 @@ fn is_transient(error: &io::Error) -> bool {
 /// else that [`is_transient`] accepts is still retried once, and the chain
 /// after stage 1 is untouched (the fail-closed rule is about which stages may
 /// answer, not about how the refused protected leg is counted).
-fn is_permission_denied(error: &io::Error) -> bool {
+fn is_eperm(error: &io::Error) -> bool {
     error.to_string().contains("errno=1 (")
+}
+
+/// B1: is this refusal a PATH-level unrecoverable error? EPERM (1),
+/// ENETUNREACH (101), EHOSTUNREACH (113), ENODEV (19). These say "this
+/// protected path/socket generation cannot send", so the chain invalidates the
+/// protected path and retries on a new generation (bounded) instead of
+/// re-sending on the same generation. Other transient refusals (EINVAL, …) keep
+/// the historical stage-2 single retry.
+fn is_path_unrecoverable(error: &io::Error) -> bool {
+    let text = error.to_string();
+    ["errno=1 (", "errno=101 (", "errno=113 (", "errno=19 ("]
+        .iter()
+        .any(|token| text.contains(token))
+}
+
+/// Compatibility alias kept for existing callers/tests (B1 widened the check
+/// from EPERM-only to the path-unrecoverable class above).
+#[allow(dead_code)]
+fn is_permission_denied(error: &io::Error) -> bool {
+    is_path_unrecoverable(error)
+}
+
+/// B1: the reason token carried by `socket-supply: protected-invalidated`.
+fn path_failure_reason(error: &io::Error) -> &'static str {
+    let text = error.to_string();
+    if text.contains("errno=101 (") {
+        "enetunreach"
+    } else if text.contains("errno=113 (") {
+        "ehostunreach"
+    } else if text.contains("errno=19 (") {
+        "enodev"
+    } else {
+        "eperm"
+    }
 }
 
 /// The `retry-skipped` evidence line is emitted ONCE per process: an EPERM
@@ -455,6 +512,15 @@ impl EpermSummary {
     }
 
     pub(crate) fn refused_eperm(&self) -> bool { self.attempts > 0 }
+
+    /// B1: fold another protected pass's EPERM facts into this chain-wide
+    /// summary (the state line reports the whole chain's refused range).
+    pub(crate) fn merge(&mut self, other: Self) {
+        if other.attempts == 0 { return; }
+        if self.attempts == 0 { self.first_id = other.first_id; }
+        self.attempts += other.attempts;
+        self.last_id = other.last_id;
+    }
 }
 
 /// R2 (design §4.2/§5.2 #5): ONE first-class state record per chain that judged
@@ -485,6 +551,21 @@ pub fn eperm_state_line(
 #[derive(Default)]
 struct ReprotectGate {
     used: bool,
+}
+
+/// B1: the per-CHAIN rebuild gate — at most [`MAX_PROTECTED_REBUILDS`] rebuild
+/// attempts, never one per server.
+#[derive(Default)]
+struct RebuildGate {
+    used: usize,
+}
+
+impl RebuildGate {
+    fn next(&mut self) -> Option<usize> {
+        if self.used >= MAX_PROTECTED_REBUILDS { return None; }
+        self.used += 1;
+        Some(self.used)
+    }
 }
 
 /// R1: the ONE reprotect experiment of one refused attempt, collected inside the
@@ -619,6 +700,7 @@ pub(crate) async fn resolve_chain_traced(
             // any "unusable" verdict (including one from a previous chain) is
             // spent.
             supply.clear_unusable("protected-answer");
+            supply.note_protected_answer();
             supply.remember_address(host, ip);
             return (Ok(ip), lines);
         }
@@ -630,19 +712,71 @@ pub(crate) async fn resolve_chain_traced(
     // failure of the chain (N3's per-syscall token).
     let mut protected_error = last.to_string();
 
-    // R2 (design §4.2): the pass refused with EPERM ⇒ "the protected path is
-    // unusable", recorded ONCE as a state (not just the per-attempt evidence),
-    // latched on the supply (which also refuses NEW DNS requests for the probe
-    // window and cancels in-flight ones) and reported as the one state line.
-    // A chain that saw no EPERM itself (e.g. it was already fast-rejected)
-    // records nothing here — the state is still whatever the supply holds.
-    if stage_one_eperms.refused_eperm() {
-        note_protected_path_unusable(supply, &mut lines, host, &stage_one_eperms,
+    // B1: a path-unrecoverable refusal (EPERM / ENETUNREACH / EHOSTUNREACH /
+    // ENODEV) says the current protected socket generation cannot send. Before
+    // latching the path unusable, invalidate it and retry on a NEW generation
+    // (new supply request → new fd → the shell's new protect), at most N=2
+    // times per chain — never once per server. Only when those rebuilds still
+    // fail do the existing R2 verdict and B1's failure bookkeeping run.
+    let mut chain_eperms = stage_one_eperms;
+    if stage_one_eperms.refused_eperm() || is_path_unrecoverable(&last) {
+        let mut rebuild_gate = RebuildGate::default();
+        let mut chain_owns_epoch = false;
+        while let Some(attempt) = rebuild_gate.next() {
+            let reason = if is_path_unrecoverable(&last) {
+                path_failure_reason(&last)
+            } else {
+                "eperm"
+            };
+            let invalidated = supply.invalidate_protected_path(reason);
+            if !invalidated && !chain_owns_epoch {
+                // Another chain already opened the one rebuild episode of the
+                // current 15 s window: do not start a second one.
+                break;
+            }
+            chain_owns_epoch = true;
+            let backoff = if attempt == 1 { REBUILD_BACKOFF_FIRST } else { REBUILD_BACKOFF_SECOND };
+            tokio::time::sleep(backoff).await;
+            // Stages 3/4 are the rebuild passes; stage 1/2 remain the primary
+            // pass and the transient retry.
+            let stage = 2 + attempt as u8;
+            let rebuild = resolve_on_servers_traced(host, supply, servers, stage, &mut eperms,
+                &mut reprotect_gate, &mut r1_lines).await;
+            let pass_eperms = EpermSummary::of(&eperms);
+            chain_eperms.merge(pass_eperms);
+            push_eperm_lines(&mut lines, host, &mut eperms);
+            lines.append(&mut r1_lines);
+            match rebuild {
+                Ok(ip) => {
+                    supply.clear_unusable("protected-answer");
+                    supply.note_protected_answer();
+                    supply.remember_address(host, ip);
+                    lines.push(format!(
+                        "protected-dns: fallback host={host} source=protected-rebuild attempt={attempt} ip={ip} elapsed_ms={}",
+                        elapsed(&started)));
+                    return (Ok(ip), lines);
+                }
+                Err(error) => {
+                    lines.push(format!(
+                        "protected-dns: fallback host={host} source=protected-rebuild attempt={attempt} result={error} elapsed_ms={}",
+                        elapsed(&started)));
+                    protected_error = error.to_string();
+                    last = error;
+                    if !is_path_unrecoverable(&last) { break; }
+                }
+            }
+        }
+        // R2 (design §4.2): still unusable after the bounded rebuilds (or the
+        // global throttle) ⇒ record the ONE state line, latch the supply (it
+        // refuses NEW DNS requests for the probe window and cancels in-flight
+        // ones) and advance B1's consecutive-failed-chain counter.
+        note_protected_path_unusable(supply, &mut lines, host, &chain_eperms,
             &protected_error, elapsed(&started));
+        supply.note_rebuild_failed();
     }
 
     // Stage 2 (N2a) — one retry, transient failures only, never for EPERM.
-    if is_transient(&last) && !is_permission_denied(&last) {
+    if is_transient(&last) && !is_path_unrecoverable(&last) {
         let retry =
             resolve_on_servers_traced(host, supply, servers, 2, &mut eperms, &mut reprotect_gate, &mut r1_lines)
                 .await;
@@ -652,6 +786,7 @@ pub(crate) async fn resolve_chain_traced(
         match retry {
             Ok(ip) => {
                 supply.clear_unusable("protected-answer");
+                supply.note_protected_answer();
                 supply.remember_address(host, ip);
                 lines.push(format!(
                     "protected-dns: fallback host={host} source=protected-retry ip={ip} elapsed_ms={}",
@@ -687,7 +822,7 @@ pub(crate) async fn resolve_chain_traced(
     // LATER server failed differently or another stage answered. Only the
     // once-per-process skip line stays gated exactly as before; the
     // retry/degrade decision is unchanged.
-    if is_transient(&last) && is_permission_denied(&last) && retry_skip_line_once() {
+    if is_transient(&last) && is_path_unrecoverable(&last) && retry_skip_line_once() {
         lines.push(format!(
             "protected-dns: retry-skipped host={host} reason={last} elapsed_ms={} generation={}",
             elapsed(&started),
@@ -929,7 +1064,7 @@ async fn resolve_on_servers_traced(
                 // EPERM no-retry rule is untouched: a failed/timed-out experiment
                 // falls straight through to the unchanged stage 3 -> 4.
                 let eperm_token = send_error.as_ref()
-                    .filter(|error| is_permission_denied(error))
+                    .filter(|error| is_eperm(error))
                     .map(|error| error.to_string());
                 if let Some(trigger) = eperm_token {
                     if !gate.used {
@@ -1002,7 +1137,7 @@ async fn resolve_on_servers_traced(
                 if let Some(attempt) = &reprotect_attempt {
                     eperm.push(eperm_attempt(stage, index + 1, addr, request_id, request_fd, supply,
                         attempt.trigger.clone()));
-                } else if is_permission_denied(&err) {
+                } else if is_eperm(&err) {
                     eperm.push(eperm_attempt(stage, index + 1, addr, request_id, request_fd, supply,
                         err.to_string()));
                 }
@@ -1298,6 +1433,12 @@ mod tests {
         FORCE_EPERM.with(|force| force.set(on));
     }
 
+    /// B1: relabel syscall failures with `errno` (101/113/19) for the path-class
+    /// tests; 0 restores the real syscall error.
+    fn force_errno(errno: i32) {
+        FORCE_ERRNO.with(|force| force.set(errno));
+    }
+
     /// Serve protected requests until `stop` is set, returning how many were
     /// served. Unlike the fixed-count providers, this can ASSERT the attempt
     /// count without hanging when the code under test — correctly — asks for
@@ -1321,8 +1462,9 @@ mod tests {
         }
     }
 
-    /// 0.0.50: EPERM on the FIRST attempt is not retried — the supply is
-    /// requested exactly ONCE — and the chain still falls through to the OS
+    /// B1: EPERM on the first attempt still does NOT get the stage-2 transient
+    /// retry, but it now spends the chain's bounded protected rebuilds (N=2,
+    /// each on a new supply request/fd); the chain then falls through to the OS
     /// resolver, which answers.
     #[tokio::test]
     async fn eperm_first_attempt_is_not_retried_and_os_resolver_still_answers() {
@@ -1334,9 +1476,14 @@ mod tests {
         let (outcome, lines) =
             resolve_chain_traced("os-fallback.test", &supply, &[unreached()], os_resolves_the_test_host).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 1, "EPERM must not be retried (one supply request)");
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two protected rebuilds");
         assert_eq!(outcome.unwrap(), Ipv4Addr::new(198, 51, 100, 7));
         assert!(lines.iter().all(|l| !l.contains("source=protected-retry")), "{lines:?}");
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("source=protected-rebuild attempt=")).count(),
+            2,
+            "both chain-level rebuilds report themselves: {lines:?}"
+        );
         assert!(lines.iter().any(|l| l.contains("source=os-resolver ip=198.51.100.7")), "{lines:?}");
         // 3-D: the EPERM path also carries the structured evidence record.
         assert!(
@@ -1368,13 +1515,13 @@ mod tests {
         let (outcome, lines) =
             resolve_chain_traced("eperm-gen.test", &supply, &servers, os_failing).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 2, "each server is tried once, EPERM is never retried");
+        assert_eq!(provider.await.unwrap(), 6, "3 protected passes × 2 servers (stage 1 + 2 rebuilds)");
         assert!(outcome.is_err(), "no stage can answer");
         let records: Vec<&String> = lines
             .iter()
             .filter(|l| l.contains("protected-dns: eperm "))
             .collect();
-        assert_eq!(records.len(), 2, "one record per refused server attempt: {lines:?}");
+        assert_eq!(records.len(), 6, "one record per refused server attempt across all passes: {lines:?}");
         assert!(
             records[0].contains("host=eperm-gen.test stage=1 attempt=1 server=")
                 && records[0].contains("errno=1 generation=1"),
@@ -1386,6 +1533,12 @@ mod tests {
                 && records[1].contains("generation=1"),
             "{}",
             records[1]
+        );
+        assert!(
+            records[2].contains("stage=3 attempt=1 server=")
+                && records[4].contains("stage=4 attempt=1 server="),
+            "the rebuild passes are recorded as stages 3/4: {:?}",
+            &records[2..6]
         );
         // R0: each record binds the supply request id and the CORE-OWNED dup fd
         // of the attempt that was refused (both real: the supply served the
@@ -1448,7 +1601,7 @@ mod tests {
         let (outcome, lines) =
             resolve_chain_traced("eperm-meta.test", &supply, &[unreached()], os_failing).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 1, "EPERM is never retried");
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two protected rebuilds");
         assert!(outcome.is_err(), "no stage can answer");
         let record = lines
             .iter()
@@ -1477,7 +1630,7 @@ mod tests {
         let (outcome, lines) =
             resolve_chain_traced("cached.test", &cached, &[unreached()], os_failing).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 1, "EPERM must not be retried (one supply request)");
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two protected rebuilds");
         assert_eq!(outcome.unwrap(), Ipv4Addr::new(203, 0, 113, 9));
         assert!(lines.iter().any(|l| l.contains("source=last-known-good ip=203.0.113.9")), "{lines:?}");
 
@@ -1486,7 +1639,7 @@ mod tests {
         let provider = tokio::spawn(serve_until_stopped(dead.clone(), stop.clone(), unix_dgram_fd));
         let (outcome, lines) = resolve_chain_traced("dead.test", &dead, &[unreached()], os_failing).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 1, "EPERM must not be retried (one supply request)");
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two protected rebuilds");
         let error = outcome.unwrap_err().to_string();
         assert!(error.starts_with("dns:fallbacks-exhausted"), "{error}");
         assert!(error.contains("protected=dns:connect-failed errno=1 ("), "{error}");
@@ -1728,7 +1881,7 @@ mod tests {
         let (outcome, lines) =
             resolve_chain_traced("os-fallback.test", &supply, &[unreached()], os_resolves_the_test_host).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 1, "the EPERM chain still asks for exactly one socket");
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two protected rebuilds");
         assert_eq!(outcome.unwrap(), Ipv4Addr::new(198, 51, 100, 7));
         assert_eq!(served.load(Ordering::SeqCst), 1);
         let reprotect = r1_lines(&lines, "reprotect");
@@ -1738,7 +1891,7 @@ mod tests {
         assert_eq!(resend.len(), 1, "{lines:?}");
         assert!(resend[0].contains("result=dns:connect-failed errno=1 ("), "{}", resend[0]);
         let eperm = r1_lines(&lines, "eperm");
-        assert_eq!(eperm.len(), 1, "{lines:?}");
+        assert_eq!(eperm.len(), 3, "stage 1 plus both rebuild passes: {lines:?}");
         assert!(lines.iter().any(|line| line.contains("source=os-resolver ip=198.51.100.7")), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("source=protected-retry")), "{lines:?}");
         force_eperm(false);
@@ -1760,12 +1913,12 @@ mod tests {
         let servers = [unreached(), SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 99), DNS_PORT)];
         let (outcome, lines) = resolve_chain_traced("once-per-chain.test", &supply, &servers, os_failing).await;
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 2, "each server is still tried once");
+        assert_eq!(provider.await.unwrap(), 6, "3 protected passes × 2 servers (stage 1 + 2 rebuilds)");
         assert!(outcome.is_err());
         assert_eq!(served.load(Ordering::SeqCst), 1, "ONE experiment for the whole chain: {lines:?}");
         assert_eq!(r1_lines(&lines, "reprotect").len(), 1, "{lines:?}");
         assert_eq!(r1_lines(&lines, "resend").len(), 1, "{lines:?}");
-        assert_eq!(r1_lines(&lines, "eperm").len(), 2, "both refusals keep their evidence: {lines:?}");
+        assert_eq!(r1_lines(&lines, "eperm").len(), 6, "both refusals keep their evidence: {lines:?}");
         force_eperm(false);
     }
 
@@ -1791,7 +1944,7 @@ mod tests {
         assert!(reprotect[0].ends_with("result=timeout"), "{}", reprotect[0]);
         assert_ne!(token(reprotect[0], "reprotect_id="), "0", "the record names the request");
         assert!(r1_lines(&lines, "resend").is_empty(), "no answer ⇒ no re-send: {lines:?}");
-        assert_eq!(r1_lines(&lines, "eperm").len(), 1, "{lines:?}");
+        assert_eq!(r1_lines(&lines, "eperm").len(), 3, "{lines:?}");
         force_eperm(false);
     }
 
@@ -1817,7 +1970,7 @@ mod tests {
         assert!(reprotect[0].ends_with("reprotect_id=0 elapsed_ms=0 result=unavailable"),
             "{}", reprotect[0]);
         assert!(r1_lines(&lines, "resend").is_empty(), "{lines:?}");
-        assert_eq!(r1_lines(&lines, "eperm").len(), 1, "{lines:?}");
+        assert_eq!(r1_lines(&lines, "eperm").len(), 3, "{lines:?}");
         force_eperm(false);
     }
 
@@ -1848,20 +2001,24 @@ mod tests {
             resolve_chain_traced("unusable.test", &supply, &servers, os_hanging_1200ms).await;
         let elapsed = started.elapsed();
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(provider.await.unwrap(), 2, "each server is still tried once");
+        assert_eq!(provider.await.unwrap(), 6, "3 protected passes × 2 servers (stage 1 + 2 rebuilds)");
         assert!(outcome.is_err(), "no stage can answer");
         assert!(
             supply.protected_path_unusable(),
             "an EPERM of this chain must latch the 'protected path unusable' state: {lines:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(900),
-            "the OS stage must be bounded at 500 ms after EPERM, the chain took {elapsed:?}"
+            elapsed < Duration::from_millis(1600),
+            "two rebuild backoffs (150+400 ms) plus the bounded 500 ms OS stage, the chain took {elapsed:?}"
         );
-        assert_eq!(r1_lines(&lines, "eperm").len(), 2, "{lines:?}");
+        assert!(supply.rebuild_failed(), "the chain exhausted its protected rebuilds");
+        assert_eq!(supply.protected_path_unusable(), true);
+        assert_eq!(supply.rebuild_failure_chains(), 1);
+        assert_eq!(supply.protect_epoch(), 1, "the second rebuild stayed in the chain's episode");
+        assert_eq!(r1_lines(&lines, "eperm").len(), 6, "{lines:?}");
         let state = r1_lines(&lines, "eperm-state");
         assert_eq!(state.len(), 1, "one state record per chain, not per server: {lines:?}");
-        assert!(state[0].contains("host=unusable.test state=unusable attempts=2"), "{}", state[0]);
+        assert!(state[0].contains("host=unusable.test state=unusable attempts=6"), "{}", state[0]);
         assert!(
             token(state[0], "first_id=").parse::<u64>().map(|id| id > 0).unwrap_or(false)
                 && token(state[0], "last_id=").parse::<u64>().map(|id| id > 0).unwrap_or(false),
@@ -1940,6 +2097,170 @@ mod tests {
             "a protected answer is liveness evidence and clears the R2 state: {lines:?}"
         );
         assert!(!supply.path_state().refuse_dns);
+    }
+
+    /// B1: a protected rebuild that succeeds on the new generation returns the
+    /// answer, clears the R2 latch and resets the failure bookkeeping.
+    #[tokio::test]
+    async fn a_rebuild_on_a_new_generation_recovers_and_clears_the_state() {
+        let _guard = crate::n2_stimulus::test_guard();
+        force_eperm(true);
+        let server = AsyncUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = match server.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a, _ => unreachable!()
+        };
+        let supply = Arc::new(SocketSupply::new());
+        let provider = tokio::spawn({
+            let supply = supply.clone();
+            async move {
+                let mut served = 0usize;
+                loop {
+                    if let Some((id, purpose)) = supply.poll_request() {
+                        assert_eq!(purpose, Purpose::Dns);
+                        let fd = if served == 0 {
+                            unix_dgram_fd()
+                        } else {
+                            let raw = unsafe {
+                                crate::sys::socket(crate::sys::AF_INET, crate::sys::SOCK_DGRAM, 0)
+                            };
+                            assert!(raw >= 0);
+                            unsafe { OwnedFd::from_raw_fd(raw) }
+                        };
+                        assert!(supply.reply(id, fd.as_raw_fd(), "protected").contains("true"));
+                        served += 1;
+                        if served == 2 { return served; }
+                        continue;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&answer(&buf[..n], [203, 0, 113, 44]), peer).await.unwrap();
+        });
+        let (outcome, lines) =
+            resolve_chain_traced("rebuild.test", &supply, &[address], os_failing).await;
+        assert_eq!(provider.await.unwrap(), 2, "stage 1 refused, rebuild #1 answered");
+        responder.await.unwrap();
+        assert_eq!(outcome.unwrap(), Ipv4Addr::new(203, 0, 113, 44), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("source=protected-rebuild attempt=1 ip=203.0.113.44")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains("eperm-state")), "{lines:?}");
+        assert_eq!(supply.protect_epoch(), 1, "one fresh protected generation");
+        assert!(!supply.protected_path_unusable(), "a protected answer clears the latch");
+        assert!(!supply.rebuild_failed(), "success clears rebuild_failed");
+        assert_eq!(supply.rebuild_failure_chains(), 0);
+        force_eperm(false);
+    }
+
+    /// B1/D3: three consecutive chains whose rebuilds fail raise `escalate` to
+    /// 3; a later protected answer resets both the flag and the counter.
+    #[tokio::test]
+    async fn consecutive_rebuild_failures_escalate_and_reset_on_success() {
+        let _guard = crate::n2_stimulus::test_guard();
+        force_eperm(true);
+        let supply = Arc::new(SocketSupply::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let provider = tokio::spawn(serve_until_stopped(supply.clone(), stop.clone(), unix_dgram_fd));
+        let (outcome, _) =
+            resolve_chain_traced("fail.test", &supply, &[unreached()], os_failing).await;
+        assert!(outcome.is_err());
+        assert_eq!(supply.protect_epoch(), 1);
+        assert_eq!(supply.rebuild_failure_chains(), 1);
+        for expected in [2u64, 3u64] {
+            // The R2 probe window would refuse the next chain for 30 s.
+            supply.set_unusable_probe_window(Duration::ZERO);
+            let (outcome, _) =
+                resolve_chain_traced("fail.test", &supply, &[unreached()], os_failing).await;
+            assert!(outcome.is_err());
+            assert_eq!(
+                supply.rebuild_failure_chains(), expected,
+                "a chain inside the 15 s episode still counts (its rebuild is throttled)"
+            );
+            assert_eq!(supply.protect_epoch(), 1, "the throttle does not bump the epoch");
+        }
+        assert!(supply.rebuild_failed());
+        assert_eq!(supply.path_state().escalate, 3);
+        assert!(supply.path_state().rebuild_failed);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(provider.await.unwrap(), 5, "chain 1: 3 sockets; chains 2/3 throttled to 1 each");
+
+        // A later protected answer resets both the flag and the chain counter.
+        force_eperm(false);
+        supply.set_unusable_probe_window(Duration::ZERO);
+        let server = AsyncUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = match server.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a, _ => unreachable!()
+        };
+        let provider = tokio::spawn(supply_requests(supply.clone(), 1, true));
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&answer(&buf[..n], [203, 0, 113, 45]), peer).await.unwrap();
+        });
+        let (outcome, lines) =
+            resolve_chain_traced("ok.test", &supply, &[address], os_failing).await;
+        provider.await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(outcome.unwrap(), Ipv4Addr::new(203, 0, 113, 45), "{lines:?}");
+        assert!(!supply.rebuild_failed());
+        assert_eq!(supply.rebuild_failure_chains(), 0);
+        assert_eq!(supply.path_state().escalate, 0);
+        assert!(!supply.protected_path_unusable());
+    }
+
+    /// B1: ENETUNREACH (errno 101) takes the same protected rebuild path, but
+    /// the EPERM-only evidence stream stays EPERM-only.
+    #[tokio::test]
+    async fn a_path_unrecoverable_enetunreach_takes_the_rebuild_path() {
+        let _guard = crate::n2_stimulus::test_guard();
+        force_errno(101);
+        let supply = Arc::new(SocketSupply::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let provider = tokio::spawn(serve_until_stopped(supply.clone(), stop.clone(), unix_dgram_fd));
+        let (outcome, lines) =
+            resolve_chain_traced("unreach.test", &supply, &[unreached()], os_failing).await;
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(provider.await.unwrap(), 3, "stage 1 + the two rebuilds");
+        assert!(outcome.is_err());
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("source=protected-rebuild")).count(), 2,
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("protected-dns: eperm ")),
+            "the EPERM evidence stream stays EPERM-only: {lines:?}"
+        );
+        let state = r1_lines(&lines, "eperm-state");
+        assert_eq!(state.len(), 1, "{lines:?}");
+        assert!(state[0].contains("attempts=0"), "{}", state[0]);
+        assert!(state[0].contains("result=dns:connect-failed errno=101 ("), "{}", state[0]);
+        assert!(supply.protected_path_unusable());
+        assert!(supply.rebuild_failed());
+        assert_eq!(supply.rebuild_failure_chains(), 1);
+        assert_eq!(supply.protect_epoch(), 1);
+        force_errno(0);
+    }
+
+    #[test]
+    fn the_path_unrecoverable_class_covers_the_four_errnos() {
+        let _guard = crate::n2_stimulus::test_guard();
+        for (errno, reason) in [(1, "eperm"), (101, "enetunreach"), (113, "ehostunreach"), (19, "enodev")] {
+            let error = io::Error::other(format!(
+                "dns:send-failed errno={errno} (forced (os error {errno}))"));
+            assert!(is_path_unrecoverable(&error), "errno {errno}");
+            assert!(is_permission_denied(&error), "the compatibility alias covers errno {errno}");
+            assert_eq!(path_failure_reason(&error), reason);
+        }
+        for errno in [10, 11, 13] {
+            let error = io::Error::other(format!(
+                "dns:send-failed errno={errno} (other (os error {errno}))"));
+            assert!(!is_path_unrecoverable(&error), "errno {errno} is not path-level");
+        }
     }
 
     /// R2: the fast-refusal token is terminal for the chain — retrying it would

@@ -217,6 +217,34 @@ try {
   check('availability is a SEPARATE entry from the physical-network change seam',
     [...ability.matchAll(/connectorNetworkAvailable\(/g)].length === 1 &&
     [...ability.matchAll(/connectorPhysicalNetworkChanged\(/g)].length === 1);
+
+  // -------------------------------------------------------------------------
+  // B1/B2: the shell consumes the core's protected-path epoch/escalate and
+  // refreshes the physical DNS list at the network edge (before the core is
+  // told) — never an empty list, never the VPN's own local DNS.
+  // -------------------------------------------------------------------------
+  const connectorSrc = readFileSync(join(here, '..', 'src', 'main', 'ets',
+    'vpnextensionability', 'NetBirdConnector.ets'), 'utf8');
+  check('B2 SocketPathState parses the new protected-path fields',
+    connectorSrc.includes('protect_epoch?: number;') &&
+    connectorSrc.includes('rebuild_failed?: number | boolean;') &&
+    connectorSrc.includes('escalate?: number;') &&
+    ability.includes("pathState.protect_epoch") &&
+    ability.includes('state.escalate'));
+  check('B2 the network-change seam accepts and forwards dns_servers',
+    connectorSrc.includes('export function connectorPhysicalNetworkChanged(connectAddr: string,') &&
+    connectorSrc.includes("address['dns_servers'] = dnsServers;") &&
+    ability.includes('connectorPhysicalNetworkChanged(this.managementDialAddr, dnsServers)'));
+  check('B2 the switch edge refreshes DNS before notifying the core; the epoch/escalate wiring is shipped',
+    ability.indexOf('const refreshedDns: string[] =') > 0 &&
+    ability.indexOf('const refreshedDns: string[] =') <
+      ability.indexOf('this.notifyCoreNetworkChanged(refreshedDns);') &&
+    ability.includes('private refreshPhysicalDnsForNet(netId: number): string[] {') &&
+    ability.includes('private refreshPhysicalDnsSnapshot(): void {') &&
+    ability.includes('this.physicalDnsSignature = signature;') &&
+    ability.includes('socket-supply: shell-reprotect epoch=${String(coreEpoch)} net=${String(livePhysicalNetId)}') &&
+    ability.includes("if (this.connectorStateNow === 'connected') { return; }") &&
+    ability.includes('socket-supply: escalate restart escalate=${String(escalate)} reason=protected-rebuild-exhausted'));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

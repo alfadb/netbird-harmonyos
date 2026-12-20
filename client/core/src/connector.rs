@@ -128,7 +128,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -8836,7 +8836,20 @@ impl ConnectorHandle {
     /// `netevents` and never touches the OS resolver (REPORT.md §4.2). The
     /// address parameter still updates the management dial target when the
     /// shell HAS resolved one.
-    pub fn physical_network_changed(&self, management_addr: Option<SocketAddr>) -> Result<(), &'static str> {
+    ///
+    /// B2: the shell's switch edge now carries the NEW physical network's
+    /// non-empty resolver list (`dns_servers`); it replaces the old list
+    /// atomically HERE, before the recovery starts. An empty or absent list
+    /// still leaves the existing list untouched (the F3 invariant), so a
+    /// switch that could not read the new DNS servers can never wipe the
+    /// working one. Only the physical list is written: the VPN's own
+    /// `local_dns` / `VPN_LOCAL_DNS_CONFIG` path is a different field and is
+    /// never touched here.
+    pub fn physical_network_changed(
+        &self,
+        management_addr: Option<SocketAddr>,
+        dns_servers: Option<Vec<Ipv4Addr>>,
+    ) -> Result<(), &'static str> {
         if !self.is_running() { return Err("connector-stopped"); }
         dns_lookups().lock_poison().clear();
         if let Some(addr) = management_addr {
@@ -8844,6 +8857,11 @@ impl ConnectorHandle {
         }
         if let Some(source) = &self.socket_source {
             if let Some(supply) = source.socket_supply() {
+                if let Some(servers) = dns_servers {
+                    if !servers.is_empty() {
+                        supply.set_dns_servers(servers);
+                    }
+                }
                 supply.cancel_pending_for_network_change();
             }
             source.clear_pending();
@@ -10199,20 +10217,85 @@ pub fn connector_management_address_update_json(addr_json: &str) -> String {
     }
 }
 
-pub fn connector_physical_network_changed_json(addr_json: &str) -> String {
-    let addr = if addr_json == "\"\"" {
-        None
-    } else {
-        match parse_connect_addr(addr_json) {
-            Ok(addr) => Some(addr),
-            Err(_) => return format!("{{{},{}}}", jbool("ok", false), jstr("error", "socket-addr-invalid")),
+/// B2: parse the network-change argument. The pre-B2 forms stay valid:
+/// `""` (no address), a bare JSON string `"ip:port"`, and
+/// `{"connect_addr":"ip:port"}`. The shell's switch edge sends
+/// `{"connect_addr":"ip:port"|"", "dns_servers":["a","b"]}`; the list is a
+/// replacement only when the caller supplies one (empty = keep the old list).
+fn parse_physical_network_changed_args(
+    json: &str,
+) -> Result<(Option<SocketAddr>, Option<Vec<Ipv4Addr>>), ConfigError> {
+    if json == "\"\"" {
+        return Ok((None, None));
+    }
+    let doc = config::parse_document(json)?;
+    match doc {
+        Json::Str(value) => {
+            if value.is_empty() {
+                return Ok((None, None));
+            }
+            let addr = value.parse::<SocketAddr>().map_err(|_| ConfigError::Field {
+                field: "connect_addr",
+                reason: "expected ip:port".into(),
+            })?;
+            Ok((Some(addr), None))
         }
+        Json::Obj(entries) => {
+            let mut addr: Option<SocketAddr> = None;
+            let mut dns: Option<Vec<Ipv4Addr>> = None;
+            for (key, val) in &entries {
+                match key.as_str() {
+                    "connect_addr" => match val {
+                        Json::Str(value) => {
+                            if !value.is_empty() {
+                                addr = Some(value.parse::<SocketAddr>().map_err(|_| ConfigError::Field {
+                                    field: "connect_addr",
+                                    reason: "expected ip:port".into(),
+                                })?);
+                            }
+                        }
+                        _ => {
+                            return Err(ConfigError::Field {
+                                field: "connect_addr",
+                                reason: "expected a string".into(),
+                            })
+                        }
+                    },
+                    "dns_servers" => {
+                        let Json::Arr(items) = val else {
+                            return Err(ConfigError::Field {
+                                field: "dns_servers",
+                                reason: "expected an array".into(),
+                            })
+                        };
+                        let addresses: Vec<Ipv4Addr> = items.iter().filter_map(|item| match item {
+                            Json::Str(ip) => ip.parse::<Ipv4Addr>().ok(),
+                            _ => None,
+                        }).collect();
+                        dns = Some(addresses);
+                    }
+                    _ => {}
+                }
+            }
+            Ok((addr, dns))
+        }
+        _ => Err(ConfigError::Field {
+            field: "(root)",
+            reason: "expected a string or JSON object".into(),
+        }),
+    }
+}
+
+pub fn connector_physical_network_changed_json(addr_json: &str) -> String {
+    let (addr, dns_servers) = match parse_physical_network_changed_args(addr_json) {
+        Ok(parsed) => parsed,
+        Err(_) => return format!("{{{},{}}}", jbool("ok", false), jstr("error", "socket-addr-invalid")),
     };
     let slot = connector_slot();
     let Some(handle) = slot.as_ref() else {
         return format!("{{{},{}}}", jbool("ok", false), jstr("error", "no-connector"));
     };
-    match handle.physical_network_changed(addr) {
+    match handle.physical_network_changed(addr, dns_servers) {
         Ok(()) => format!("{{{}}}", jbool("ok", true)),
         Err(error) => format!("{{{},{}}}", jbool("ok", false), jstr("error", error)),
     }

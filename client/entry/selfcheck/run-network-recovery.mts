@@ -58,7 +58,7 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector',
   // 0.0.54 data-plane watchdog: the pure policy the REAL extension imports by
   // value; group L drives it through the real watcher tick.
   'NetBirdDataPlanePolicy',
-  'NetBirdUiModel', 'NetBirdRecreatePolicy', 'NetBirdDiagnosticsCore',
+  'NetBirdUiModel', 'NetBirdRecreatePolicy', 'NetBirdDiagnosticsCore', 'NetBirdDiagTestExit',
   'NetBirdN2Stimulus', 'NetBirdN2AEvent', 'NetBirdN2Sandwich',
   'NetBirdN2ControlRequest', 'NetBirdN2CdPlan', 'NetBirdN2Ring'];
 const SHIM_TYPES: Record<string, string[]> = {
@@ -615,7 +615,7 @@ try {
     argRaw !== 'undefined', argRaw);
   check('F2 the empty-address call is gone from the shell (one seam, always addressed)',
     !extText.includes("connectorPhysicalNetworkChanged('')") &&
-    extText.includes('connectorPhysicalNetworkChanged(this.managementDialAddr)') &&
+    extText.includes('connectorPhysicalNetworkChanged(this.managementDialAddr, dnsServers)') &&
     (extText.match(/connectorPhysicalNetworkChanged\(/g) ?? []).length === 1);
   check('F3 the address is remembered at the start leg and refreshed by the recovery',
     extText.includes('this.managementDialAddr = connectAddr;') &&
@@ -1544,6 +1544,218 @@ try {
       extText.indexOf('private async recoveryAwait<T>'),
     JSON.stringify({ dedupe: extText.indexOf('if (this.recoveryDedupeApplies(nowMs) && !flowingNow) {'),
       active: extText.indexOf('this.networkRecoveryActive = true;') }));
+
+  // -------------------------------------------------------------------------
+  // P. B1/B2: protected-path epoch → shell re-protect; the escalate gate; and
+  // the problem-B physical DNS refresh (switch edge / no-edge snapshot / cache
+  // invalidation / empty list kept).
+  // -------------------------------------------------------------------------
+  const connectorMod = await import(
+    pathToFileURL(join(dir, 'NetBirdConnector.shim.ts')).href) as Record<string, unknown>;
+  const physicalDnsOf = connectorMod['physicalDefaultDnsServers'] as
+    ((netId?: number) => string[]) | undefined;
+  check('P0 the staged connector exposes the real physical DNS reader',
+    typeof physicalDnsOf === 'function');
+  const seedPhysicalDns = (dnsByNet: Record<number, string[]>, defaultId: number,
+    allIds: number[], vpnId?: number): void => {
+    const caps: Record<string, unknown> = {};
+    const props: Record<string, unknown> = {};
+    for (const id of allIds) {
+      const vpn: boolean = id === vpnId;
+      caps[id] = { networkCap: vpn ? [12] : [15], bearerTypes: vpn ? [4] : [1] };
+      const list: string[] = dnsByNet[id] ?? [];
+      props[id] = {
+        dnses: list.map((address: string): Record<string, unknown> =>
+          ({ address: address, family: 1 })),
+        linkAddresses: [{ address: { address: '192.168.50.10', family: 1 } }]
+      };
+    }
+    seedNetCtx({ __NB_NET_DEFAULT_ID: defaultId, __NB_NET_ALL_IDS: allIds,
+      __NB_NET_CAPS_BY_ID: caps, __NB_NET_PROPS_BY_ID: props });
+  };
+
+  // P1/P2: a core protect_epoch change clears the shell's stale failed-protect
+  // verdict and protects on the LIVE physical net (cached networkNetId=101,
+  // live=202). Same epoch keeps the old gate semantics (P3).
+  seedPhysicalDns({ 202: ['192.0.2.20'] }, 202, [202]);
+  G['__NB_PATH_STATE'] = { unusable: false, refuse_dns: false, reason: '',
+    generation: 0, age_ms: 0, protect_epoch: 1, rebuild_failed: 0, escalate: 0 };
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  G['__NB_PROTECTED'] = 0;
+  resetSupply();
+  resetLog();
+  G['__NB_SUPPLY_DNS_LAST'] = undefined;
+  const epochAb = recoveryAbility(mod, 101, FakeConnection);
+  epochAb['lastProtectFailed'] = true;
+  await (epochAb['fulfillSocketRequest'] as (r: unknown) => Promise<void>)(
+    { id: 'b2-epoch', kind: 'udp', purpose: 'dns' });
+  const epochLog = linesWith('socket-supply: shell-reprotect');
+  const epochReply = (G['__NB_SUPPLY_REPLY_LAST'] ?? {}) as Record<string, unknown>;
+  check('P1 a protect_epoch change clears the stale verdict and protects on the LIVE net, not cached 101',
+    epochLog.length === 1 && epochLog[0] === 'socket-supply: shell-reprotect epoch=1 net=202' &&
+    epochReply['result'] === 'protected' && Number(epochReply['netId']) === 202 &&
+    Number(G['__NB_PROTECTED'] ?? 0) === 1 && epochAb['lastProtectFailed'] === false,
+    JSON.stringify({ log: epochLog, reply: epochReply, protects: G['__NB_PROTECTED'] }));
+  check('P2 the shell feeds the core the live physical net\'s DNS list at that request',
+    String(G['__NB_SUPPLY_DNS_LAST'] ?? '') === '["192.0.2.20"]' &&
+    Number(G['__NB_SUPPLY_DNS'] ?? 0) === 1,
+    JSON.stringify({ last: G['__NB_SUPPLY_DNS_LAST'], count: G['__NB_SUPPLY_DNS'] }));
+  resetLog();
+  resetSupply();
+  G['__NB_PROTECTED'] = 0;
+  epochAb['lastProtectFailed'] = true;
+  await (epochAb['fulfillSocketRequest'] as (r: unknown) => Promise<void>)(
+    { id: 'b2-same-epoch', kind: 'udp', purpose: 'dns' });
+  const sameLog = linesWith('socket-supply: shell-reprotect');
+  const sameReply = (G['__NB_SUPPLY_REPLY_LAST'] ?? {}) as Record<string, unknown>;
+  check('P3 the SAME epoch does not clear lastProtectFailed (the existing DNS gate still refuses)',
+    sameLog.length === 0 && sameReply['result'] === 'protected-path-unusable' &&
+    Number(G['__NB_PROTECTED'] ?? 0) === 0,
+    JSON.stringify({ log: sameLog, reply: sameReply }));
+
+  // P4–P7: the switch edge refreshes + carries the NEW physical list, the
+  // VPN_NETWORK_EVENT contract is unchanged, and the stale DNS cache is gone.
+  seedPhysicalDns({ 101: ['192.0.2.10'] }, 101, [101]);
+  if (physicalDnsOf !== undefined) {
+    check('P4 the no-arg reader primes the OLD network cache (101)',
+      JSON.stringify(physicalDnsOf()) === '["192.0.2.10"]', JSON.stringify(physicalDnsOf()));
+  }
+  seedPhysicalDns({ 101: ['192.0.2.10'], 202: ['192.0.2.20'] }, 202, [202]);
+  resetSupply();
+  resetLog();
+  G['__NB_PHYSICAL_CHANGED'] = 0;
+  G['__NB_PHYSICAL_CHANGED_ARG'] = undefined;
+  G['__NB_SUPPLY_DNS_LAST'] = undefined;
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  const switched = recoveryAbility(mod, 101, FakeConnection);
+  switched['networkRecoveryReady'] = false; // no async recovery: isolate the edge write
+  (switched['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netAvailable', 202, 202);
+  const changedArg = String(G['__NB_PHYSICAL_CHANGED_ARG'] ?? '');
+  check('P5 the switch edge feeds the NEW list and carries it on the core change notification',
+    String(G['__NB_SUPPLY_DNS_LAST'] ?? '') === '["192.0.2.20"]' &&
+    Number(G['__NB_SUPPLY_DNS'] ?? 0) === 1 &&
+    changedArg.indexOf('"dns_servers":["192.0.2.20"]') >= 0 &&
+    changedArg.indexOf('"connect_addr"') >= 0,
+    JSON.stringify({ last: G['__NB_SUPPLY_DNS_LAST'], arg: changedArg }));
+  check('P6 the VPN_NETWORK_EVENT contract is unchanged by the DNS refresh',
+    lastLine('VPN_NETWORK_EVENT|').indexOf('|event=netAvailable|netId=202|') >= 0 &&
+    lastLine('VPN_NETWORK_EVENT|').indexOf('|switched=true|action=redial') > 0,
+    lastLine('VPN_NETWORK_EVENT|'));
+  if (physicalDnsOf !== undefined) {
+    seedPhysicalDns({ 101: ['192.0.2.10'], 202: ['192.0.2.20'], 900: [] },
+      900, [101, 202, 900], 900);
+    check('P7 the switch invalidated the old DNS cache: the no-arg reader returns 202, not 101',
+      JSON.stringify(physicalDnsOf()) === '["192.0.2.20"]', JSON.stringify(physicalDnsOf()));
+  }
+
+  // P8: an empty new list keeps the old list (D2) — no feed, no dns_servers field.
+  seedPhysicalDns({ 101: ['192.0.2.10'], 303: [] }, 303, [101, 303]);
+  resetSupply();
+  G['__NB_SUPPLY_DNS_LAST'] = '["192.0.2.20"]';
+  G['__NB_PHYSICAL_CHANGED_ARG'] = undefined;
+  (switched['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netAvailable', 303, 303);
+  const emptyArg = String(G['__NB_PHYSICAL_CHANGED_ARG'] ?? '');
+  check('P8 an empty new DNS list is NOT fed and the old list is kept (D2)',
+    Number(G['__NB_SUPPLY_DNS'] ?? 0) === 0 &&
+    String(G['__NB_SUPPLY_DNS_LAST'] ?? '') === '["192.0.2.20"]' &&
+    emptyArg.indexOf('"dns_servers"') < 0,
+    JSON.stringify({ count: G['__NB_SUPPLY_DNS'], last: G['__NB_SUPPLY_DNS_LAST'], arg: emptyArg }));
+
+  // P9: no netId edge, but the physical DNS list changed → feed + re-arm.
+  seedPhysicalDns({ 404: ['192.0.2.40'] }, 404, [404]);
+  const snap = recoveryAbility(mod, 404, FakeConnection);
+  snap['physicalDnsSignature'] = '192.0.2.10';
+  snap['networkDirty'] = false;
+  snap['recoveryRetryArmed'] = false;
+  resetSupply();
+  resetLog();
+  (snap['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
+    'netAvailable', 404, 404);
+  check('P9 without a switch edge a CHANGED physical DNS list is fed and re-arms the existing recovery',
+    String(G['__NB_SUPPLY_DNS_LAST'] ?? '') === '["192.0.2.40"]' &&
+    Number(G['__NB_SUPPLY_DNS'] ?? 0) === 1 &&
+    snap['networkDirty'] === true && snap['recoveryRetryArmed'] === true &&
+    lastLine('VPN_NETWORK_EVENT|').indexOf('|switched=false|action=unchanged') > 0,
+    JSON.stringify({ last: G['__NB_SUPPLY_DNS_LAST'], dirty: snap['networkDirty'],
+      line: lastLine('VPN_NETWORK_EVENT|') }));
+
+  // P10–P14: the escalate gate — >=3, NOT connected, at most once per 10 min;
+  // a connected tunnel is never restarted.
+  G['__NB_PATH_STATE'] = { unusable: true, refuse_dns: false,
+    reason: 'protected-path-unusable', generation: 0, age_ms: 100,
+    protect_epoch: 1, rebuild_failed: 1, escalate: 3 };
+  G['__NB_DNS_POLL'] = { ok: true, pending: false, ip: '203.0.113.7' };
+  G['__NB_STATUS'] = { running: true, state: 'reconnecting', peer_count: 0,
+    route_count: 0, reconnects: 0, terminal: false,
+    wg: { device_up: false, ready: false } };
+  resetLog();
+  resetDiagEvents();
+  resetSupply();
+  const esc = recoveryAbility(mod, 101, FakeConnection);
+  esc['connectorStartConfigJson'] = ''; // restart is entered, refused before any await
+  const escTick = watcherTick(esc);
+  escTick();
+  await sleepMs(80);
+  const escLogs = linesWith('socket-supply: escalate restart');
+  check('P10 escalate>=3 on a NOT-connected connector triggers ONE connector restart and logs it',
+    escLogs.length === 1 &&
+    escLogs[0] === 'socket-supply: escalate restart escalate=3 reason=protected-rebuild-exhausted' &&
+    Number(esc['lastEscalateRestartMs']) > 0 &&
+    recoverySkipRecorded('restart-not-started'),
+    JSON.stringify({ logs: escLogs, ms: esc['lastEscalateRestartMs'],
+      skip: recoverySkipRecorded('restart-not-started') }));
+  const msAfterFirst = Number(esc['lastEscalateRestartMs']);
+  resetLog();
+  resetDiagEvents();
+  escTick();
+  await sleepMs(50);
+  check('P11 the 10-minute floor suppresses the second restart attempt',
+    linesWith('socket-supply: escalate restart').length === 0 &&
+    Number(esc['lastEscalateRestartMs']) === msAfterFirst,
+    JSON.stringify({ logs: linesWith('socket-supply: escalate restart') }));
+  esc['lastEscalateRestartMs'] = Date.now() - 610000;
+  resetLog();
+  resetDiagEvents();
+  escTick();
+  await sleepMs(50);
+  check('P12 after the 10-minute floor it escalates again',
+    linesWith('socket-supply: escalate restart').length === 1,
+    JSON.stringify({ logs: linesWith('socket-supply: escalate restart') }));
+
+  G['__NB_PATH_STATE'] = { unusable: true, refuse_dns: false,
+    reason: 'protected-path-unusable', generation: 0, age_ms: 100,
+    protect_epoch: 1, rebuild_failed: 1, escalate: 2 };
+  G['__NB_STATUS'] = { running: true, state: 'reconnecting', peer_count: 0,
+    route_count: 0, reconnects: 0, terminal: false,
+    wg: { device_up: false, ready: false } };
+  resetLog();
+  const low = recoveryAbility(mod, 101, FakeConnection);
+  low['connectorStartConfigJson'] = '';
+  watcherTick(low)();
+  await sleepMs(50);
+  check('P13 escalate < 3 does not restart',
+    linesWith('socket-supply: escalate restart').length === 0 &&
+    Number(low['lastEscalateRestartMs']) === 0,
+    JSON.stringify({ logs: linesWith('socket-supply: escalate restart') }));
+
+  G['__NB_PATH_STATE'] = { unusable: true, refuse_dns: false,
+    reason: 'protected-path-unusable', generation: 0, age_ms: 100,
+    protect_epoch: 1, rebuild_failed: 1, escalate: 3 };
+  G['__NB_STATUS'] = WATCHER_STATUS; // state=connected
+  resetLog();
+  resetDiagEvents();
+  const conn = recoveryAbility(mod, 101, FakeConnection);
+  conn['connectorStartConfigJson'] = '';
+  watcherTick(conn)();
+  await sleepMs(80);
+  check('P14 an already-CONNECTED connector is never restarted by escalate (D3)',
+    linesWith('socket-supply: escalate restart').length === 0 &&
+    Number(conn['lastEscalateRestartMs']) === 0 &&
+    !recoverySkipRecorded('restart-not-started'),
+    JSON.stringify({ logs: linesWith('socket-supply: escalate restart'),
+      ms: conn['lastEscalateRestartMs'] }));
 } catch (error) {
   failedCount++;
   console.log(`FAIL harness — ${(error as Error).message}`);

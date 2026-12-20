@@ -21,7 +21,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,11 @@ pub const SUPPLY_UNUSABLE_TOKEN: &str = "socket-supply-unusable";
 /// 30 s is deliberately the same scale as the data-plane watchdog's stale
 /// window, so a recovered path is re-probed on that same order.
 const UNUSABLE_PROBE_WINDOW: Duration = Duration::from_secs(30);
+
+/// B1: the minimum global interval between two protected-path invalidations.
+/// A chain may spend its own bounded rebuild gate inside one episode, but the
+/// NEXT chain (or any caller) inside this window cannot start another episode.
+const PROTECTED_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The process-wide enqueue notification (the shell's wake). `None` = nobody is
 /// listening, which is the honest state of every host test and of the window
@@ -213,21 +218,34 @@ pub struct PathState {
     pub reason: &'static str,
     pub generation: u64,
     pub age_ms: u128,
+    /// B1: the protected-path generation, advanced ONLY by
+    /// [`SocketSupply::invalidate_protected_path`] (orthogonal to
+    /// `generation`, which still counts physical-network changes only).
+    pub protect_epoch: u64,
+    /// B1: at least one chain ended with its N protected rebuilds failed.
+    pub rebuild_failed: bool,
+    /// B1: consecutive chains whose protected rebuilds failed; >= 3 is the
+    /// shell's "escalate to one connector-level reconnect" signal.
+    pub escalate: u64,
 }
 
 impl PathState {
     /// The not-unusable document: what the shell must read when nothing has gone
     /// wrong (and what a pre-R2 core's missing export degrades to).
     pub fn usable() -> Self {
-        Self { unusable: false, refuse_dns: false, reason: "", generation: 0, age_ms: 0 }
+        Self {
+            unusable: false, refuse_dns: false, reason: "", generation: 0, age_ms: 0,
+            protect_epoch: 0, rebuild_failed: false, escalate: 0,
+        }
     }
 
     /// The wire document of the R2 NAPI export. Flat, additive and stable — the
     /// shell parses these five keys by name.
     pub fn json(&self) -> String {
         format!(
-            "{{\"unusable\":{},\"refuse_dns\":{},\"reason\":\"{}\",\"generation\":{},\"age_ms\":{}}}",
-            self.unusable, self.refuse_dns, self.reason, self.generation, self.age_ms
+            "{{\"unusable\":{},\"refuse_dns\":{},\"reason\":\"{}\",\"generation\":{},\"age_ms\":{},\"protect_epoch\":{},\"rebuild_failed\":{},\"escalate\":{}}}",
+            self.unusable, self.refuse_dns, self.reason, self.generation, self.age_ms,
+            self.protect_epoch, u8::from(self.rebuild_failed), self.escalate
         )
     }
 }
@@ -374,6 +392,31 @@ fn prune_reprotect(state: &mut ReprotectState) {
     queue.retain(|id| pending.contains_key(id));
 }
 
+/// B1: the global protected-path invalidation gate (`protect_epoch` bumps).
+#[derive(Debug)]
+struct InvalidateGate {
+    last: Option<Instant>,
+    min_interval: Duration,
+}
+
+impl Default for InvalidateGate {
+    fn default() -> Self {
+        Self { last: None, min_interval: PROTECTED_REBUILD_MIN_INTERVAL }
+    }
+}
+
+impl InvalidateGate {
+    fn allowed(&mut self, now: Instant) -> bool {
+        match self.last {
+            Some(last) if now.duration_since(last) < self.min_interval => false,
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct SocketSupply {
     state: Mutex<State>,
@@ -385,6 +428,16 @@ pub struct SocketSupply {
     /// was bound to a generation change; NEVER read by a decision — the EPERM
     /// no-retry rule and the whole fallback chain are untouched.
     network_generation: AtomicU64,
+    /// B1: the protected-path generation. Advanced ONLY by
+    /// [`Self::invalidate_protected_path`]; never by network change or
+    /// `mark_unusable`. Exposed to the shell through [`PathState::json`].
+    protect_epoch: AtomicU64,
+    /// B1: `true` after a chain exhausted its protected rebuilds.
+    rebuild_failed: AtomicBool,
+    /// B1: consecutive chains that exhausted their protected rebuilds.
+    rebuild_fail_chains: AtomicU64,
+    /// B1: global rate limiter of protected-path invalidation (15 s).
+    invalidate_gate: Mutex<InvalidateGate>,
     /// N2(c) (0.0.34, protected-DNS outage REPORT.md §5): the LAST address this
     /// supply successfully resolved for a host. It belongs to the supply — the
     /// resolution context — rather than to the process, so it dies with the
@@ -460,6 +513,23 @@ impl SocketSupply {
         self.network_generation.load(Ordering::Relaxed)
     }
 
+    /// B1: the protected-path generation (advanced only by
+    /// [`Self::invalidate_protected_path`]). Never advanced by
+    /// [`Self::cancel_pending_for_network_change`] or [`Self::mark_unusable`].
+    pub fn protect_epoch(&self) -> u64 {
+        self.protect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// B1: did at least one chain exhaust its protected rebuilds?
+    pub fn rebuild_failed(&self) -> bool {
+        self.rebuild_failed.load(Ordering::Relaxed)
+    }
+
+    /// B1: consecutive chains that exhausted their protected rebuilds.
+    pub fn rebuild_failure_chains(&self) -> u64 {
+        self.rebuild_fail_chains.load(Ordering::Relaxed)
+    }
+
     /// R0 (ets half): the shell-reported [`SupplyMeta`] of the reply that
     /// handed out request `id` — the SAME group the `socket-supply: result`
     /// line printed for it, so a `protected-dns: eperm` record can state the
@@ -526,6 +596,48 @@ impl SocketSupply {
         }
     }
 
+    /// B1: invalidate the CURRENT protected path and move to a new
+    /// `protect_epoch` so the next protected attempt is served under a fresh
+    /// generation (new supply request, new fd, the shell's new protect).
+    ///
+    /// - increments `protect_epoch` ONLY (never `generation`);
+    /// - clears the R2 unusable latch (`clear_unusable`);
+    /// - cancels in-flight **DNS** requests only (management/signal/relay are
+    ///   untouched, same scope as [`Self::mark_unusable`]);
+    /// - global rate limit: at most one episode per
+    ///   [`PROTECTED_REBUILD_MIN_INTERVAL`] (15 s). Returns `false` when
+    ///   throttled, in which case NOTHING changed and no line was emitted;
+    ///   a chain that already owns the current episode keeps it.
+    pub fn invalidate_protected_path(&self, reason: &'static str) -> bool {
+        let allowed = {
+            let mut gate = self.invalidate_gate.lock().expect("socket supply invalidate gate");
+            gate.allowed(Instant::now())
+        };
+        if !allowed { return false; }
+        let epoch = self.protect_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.clear_unusable(reason);
+        self.cancel_pending_dns();
+        hilog::emit(&format!(
+            "socket-supply: protected-invalidated reason={reason} generation={} epoch={epoch}",
+            self.generation()));
+        true
+    }
+
+    /// B1: a protected answer proves the path usable again — the rebuild-failed
+    /// flag and the consecutive failed-chain counter are both spent.
+    pub fn note_protected_answer(&self) {
+        self.rebuild_failed.store(false, Ordering::Relaxed);
+        self.rebuild_fail_chains.store(0, Ordering::Relaxed);
+    }
+
+    /// B1: one chain exhausted its N protected rebuilds. Sets
+    /// `rebuild_failed` and returns the new consecutive failed-chain count
+    /// (`>= 3` is the shell's escalate signal).
+    pub fn note_rebuild_failed(&self) -> u64 {
+        self.rebuild_failed.store(true, Ordering::Relaxed);
+        self.rebuild_fail_chains.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// R2: is the protected path currently known-unusable (the latch)? This is
     /// what bounds the OS-resolver stage; it stays set across the refusal window
     /// until the path answers or the shell reports a recovery.
@@ -548,7 +660,13 @@ impl SocketSupply {
     pub fn path_state(&self) -> PathState {
         let unusable = self.unusable.lock().expect("socket supply unusable");
         let Some(state) = &*unusable else {
-            return PathState { generation: self.generation(), ..PathState::usable() };
+            return PathState {
+                generation: self.generation(),
+                protect_epoch: self.protect_epoch(),
+                rebuild_failed: self.rebuild_failed(),
+                escalate: self.rebuild_failure_chains(),
+                ..PathState::usable()
+            };
         };
         PathState {
             unusable: true,
@@ -556,6 +674,9 @@ impl SocketSupply {
             reason: state.reason,
             generation: state.generation,
             age_ms: state.since.elapsed().as_millis(),
+            protect_epoch: self.protect_epoch(),
+            rebuild_failed: self.rebuild_failed(),
+            escalate: self.rebuild_failure_chains(),
         }
     }
 
@@ -571,6 +692,14 @@ impl SocketSupply {
         if let Some(state) = self.unusable.lock().expect("socket supply unusable").as_mut() {
             state.window = window;
         }
+    }
+
+    /// B1 test seam: shorten the global rebuild-episode throttle so the chain's
+    /// N=2 rebuild gate and the 150/400 ms backoff are testable without a 15 s
+    /// wait. Production never calls it.
+    #[cfg(test)]
+    pub fn set_protected_rebuild_interval(&self, interval: Duration) {
+        self.invalidate_gate.lock().expect("socket supply invalidate gate").min_interval = interval;
     }
 
     /// R2: cancel the DNS requests that are still waiting for their protect
@@ -820,6 +949,12 @@ impl SocketSupply {
         // "protected path unusable" state is cleared here — R2 adds no second
         // recovery path of its own.
         self.clear_unusable("physical-network-changed");
+        // B1: a new physical network resets the consecutive-failure bookkeeping
+        // and opens a fresh rebuild episode (a switch is exactly when a rebuild
+        // should be allowed again). `protect_epoch` itself stays monotonic.
+        self.rebuild_failed.store(false, Ordering::Relaxed);
+        self.rebuild_fail_chains.store(0, Ordering::Relaxed);
+        self.invalidate_gate.lock().expect("socket supply invalidate gate").last = None;
         let mut state = self.state.lock().expect("socket supply");
         state.queue.clear();
         for (_, pending) in state.pending.drain() {
@@ -929,6 +1064,14 @@ pub fn path_state_json() -> String {
     slot().lock().expect("socket supply slot").as_ref()
         .map(|supply| supply.path_state_json())
         .unwrap_or_else(|| PathState::usable().json())
+}
+
+/// B2: read-only snapshot of the installed supply's protected-DNS server list.
+/// A host-test/observability helper (no NAPI export); `None` = no supply
+/// installed, `Some(vec![])` = installed but currently empty.
+pub fn installed_dns_servers() -> Option<Vec<Ipv4Addr>> {
+    slot().lock().expect("socket supply slot").as_ref()
+        .map(|supply| supply.dns_servers())
 }
 
 pub fn reply_json(id: &str, fd: i32, result: &str) -> String {
@@ -1279,5 +1422,104 @@ mod r2_tests {
         assert_eq!(supply.reply(id, -1, PROTECTED_PATH_UNUSABLE), "{\"ok\":false}");
         let refused = dial.await.expect("dial task").expect_err("the supply is refused");
         assert_eq!(refused.token(), SUPPLY_UNUSABLE_TOKEN);
+    }
+
+    /// B1: invalidation advances ONLY `protect_epoch`, cancels in-flight DNS
+    /// requests only, and leaves the network generation untouched.
+    #[tokio::test]
+    async fn invalidate_protected_path_advances_the_epoch_and_cancels_dns_only() {
+        let supply = Arc::new(SocketSupply::new());
+        let dns = tokio::spawn({
+            let supply = supply.clone();
+            async move { supply.request_with_id(Purpose::Dns).await }
+        });
+        let management = tokio::spawn({
+            let supply = supply.clone();
+            async move { supply.request_with_id(Purpose::Management).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while supply.counts_try() != Some((2, 2)) {
+            assert!(Instant::now() < deadline, "both requests must be pending");
+            tokio::task::yield_now().await;
+        }
+        assert!(supply.invalidate_protected_path("eperm"));
+        assert_eq!(supply.protect_epoch(), 1);
+        assert_eq!(supply.generation(), 0, "invalidation never advances network_generation");
+        let cancelled = tokio::time::timeout(Duration::from_millis(300), dns)
+            .await
+            .expect("the in-flight DNS request is cancelled at once")
+            .expect("dns task");
+        assert_eq!(cancelled.expect_err("the DNS request is cancelled").token(), SUPPLY_UNUSABLE_TOKEN);
+
+        let (id, purpose) = next_request(&supply).await;
+        assert_eq!(purpose, Purpose::Management);
+        let fd = datagram_fd();
+        assert!(supply.reply(id, fd.as_raw_fd(), "protected").contains("true"));
+        let delivered = management.await.expect("management task").expect("management is still supplied");
+        drop(delivered);
+    }
+
+    /// B1: invalidation clears the R2 latch; the global 15 s gate throttles a
+    /// second call inside the window (nothing changes), and the test seam can
+    /// reopen it.
+    #[test]
+    fn invalidate_clears_the_latch_and_the_15s_gate_throttles() {
+        let supply = SocketSupply::new();
+        supply.mark_unusable(PROTECTED_PATH_UNUSABLE);
+        assert!(supply.invalidate_protected_path("eperm"));
+        assert!(!supply.protected_path_unusable(), "the latch is cleared");
+        assert_eq!(supply.protect_epoch(), 1);
+        assert!(!supply.invalidate_protected_path("eperm"), "the global 15 s gate throttles");
+        assert_eq!(supply.protect_epoch(), 1, "a throttled call changes nothing");
+        supply.set_protected_rebuild_interval(Duration::ZERO);
+        assert!(supply.invalidate_protected_path("enetunreach"));
+        assert_eq!(supply.protect_epoch(), 2);
+        assert_eq!(supply.generation(), 0, "protect_epoch and network generation stay independent");
+    }
+
+    /// B1: rebuild_failed / escalate bookkeeping; a protected answer or a
+    /// reported network change spends both.
+    #[test]
+    fn rebuild_failure_counter_escalates_and_is_spent() {
+        let supply = SocketSupply::new();
+        assert_eq!(supply.note_rebuild_failed(), 1);
+        assert!(supply.rebuild_failed());
+        assert_eq!(supply.path_state().escalate, 1);
+        assert_eq!(supply.note_rebuild_failed(), 2);
+        assert_eq!(supply.note_rebuild_failed(), 3);
+        let state = supply.path_state();
+        assert!(state.rebuild_failed);
+        assert_eq!(state.escalate, 3);
+        supply.note_protected_answer();
+        assert!(!supply.rebuild_failed());
+        assert_eq!(supply.rebuild_failure_chains(), 0);
+        assert_eq!(supply.note_rebuild_failed(), 1);
+        supply.cancel_pending_for_network_change();
+        assert!(!supply.rebuild_failed());
+        assert_eq!(supply.rebuild_failure_chains(), 0);
+        assert_eq!(supply.protect_epoch(), 0, "a network change never bumps protect_epoch");
+    }
+
+    /// B1: the wire document keeps every old field in place and appends the
+    /// three new ones at the tail.
+    #[test]
+    fn path_state_json_appends_the_b1_fields_after_the_old_ones() {
+        let supply = SocketSupply::new();
+        assert_eq!(
+            supply.path_state_json(),
+            "{\"unusable\":false,\"refuse_dns\":false,\"reason\":\"\",\"generation\":0,\"age_ms\":0,\
+             \"protect_epoch\":0,\"rebuild_failed\":0,\"escalate\":0}"
+        );
+        supply.mark_unusable(PROTECTED_PATH_UNUSABLE);
+        supply.note_rebuild_failed();
+        let json = supply.path_state_json();
+        assert!(
+            json.starts_with(
+                "{\"unusable\":true,\"refuse_dns\":true,\"reason\":\"protected-path-unusable\",\
+                 \"generation\":0,\"age_ms\":"
+            ),
+            "{json}"
+        );
+        assert!(json.ends_with("\"protect_epoch\":0,\"rebuild_failed\":1,\"escalate\":1}"), "{json}");
     }
 }

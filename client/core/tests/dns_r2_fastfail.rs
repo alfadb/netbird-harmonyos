@@ -148,7 +148,8 @@ fn the_idle_path_state_document_is_the_shells_not_unusable_answer() {
     assert_eq!(state.generation, 0);
     assert_eq!(
         supply.path_state_json(),
-        "{\"unusable\":false,\"refuse_dns\":false,\"reason\":\"\",\"generation\":0,\"age_ms\":0}"
+        "{\"unusable\":false,\"refuse_dns\":false,\"reason\":\"\",\"generation\":0,\"age_ms\":0,\
+         \"protect_epoch\":0,\"rebuild_failed\":0,\"escalate\":0}"
     );
 }
 
@@ -190,6 +191,7 @@ fn an_eperm_latches_the_path_unusable_without_advancing_the_generation() {
     assert_eq!(state.reason, PROTECTED_PATH_UNUSABLE);
     assert_eq!(state.generation, generation, "marking must not advance the epoch");
     assert_eq!(supply.generation(), generation);
+    assert_eq!(state.protect_epoch, 0, "marking must not advance the protected epoch either");
     assert!(state.age_ms < 1000, "age is measured from the refusal: {}", state.age_ms);
     let json = supply.path_state_json();
     assert!(json.contains("\"unusable\":true"), "{json}");
@@ -220,7 +222,8 @@ fn the_installed_supplys_document_is_what_the_shell_reads() {
     shutdown();
     assert_eq!(
         path_state_json(),
-        "{\"unusable\":false,\"refuse_dns\":false,\"reason\":\"\",\"generation\":0,\"age_ms\":0}",
+        "{\"unusable\":false,\"refuse_dns\":false,\"reason\":\"\",\"generation\":0,\"age_ms\":0,\
+         \"protect_epoch\":0,\"rebuild_failed\":0,\"escalate\":0}",
         "no supply installed is a known not-unusable answer, never an error"
     );
     let supply = Arc::new(SocketSupply::new());

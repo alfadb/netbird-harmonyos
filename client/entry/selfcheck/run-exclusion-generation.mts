@@ -304,6 +304,9 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector',
   // the modules above, and the write itself is driven through the REAL method
   // by the stop-marker group near the end of this suite.
   'NetBirdDiagnosticsCore',
+  // 2026-12-20 controlled test-exit hook (TEST ONLY): the pure request/decision
+  // module the REAL extension imports; zero imports and no erased types.
+  'NetBirdDiagTestExit',
   // N2 T5a (2026-09-28): the stimulus pure module the REAL extension imports;
   // its two erased interfaces are re-declared by its shim below.
   'NetBirdN2Stimulus',
@@ -1723,6 +1726,10 @@ try {
     for (const key of SUPPLY_KEYS) { total += supplyOf(key); }
     return total;
   };
+  // B2: the switch edge refreshes the physical DNS LIST (not a production
+  // socket), so the gate invariant is judged on the socket seams. The one
+  // allowed edge write is asserted where the switch is driven.
+  const socketSupplyTotal = (): number => supplyTotal() - supplyOf('__NB_SUPPLY_DNS');
   const supplyLine = (): string => JSON.stringify({
     dns: supplyOf('__NB_SUPPLY_DNS'), resolve: supplyOf('__NB_SUPPLY_DNS_RESOLVE'),
     wgOpen: supplyOf('__NB_SUPPLY_WG_OPEN'), wgFeed: supplyOf('__NB_SUPPLY_WG_FEED'),
@@ -5903,8 +5910,9 @@ try {
     ((G['__NB_CD_SWITCH_LAST'] ?? {}) as Record<string, unknown>)['generation'] === 5,
     JSON.stringify({ gate: [dGate['n2CdGateState'], dGate['n2CdGateEpoch'],
       dGate['networkEpoch']], sw: G['__NB_CD_SWITCH_LAST'] }));
-  check('N26 the gate opens NO core supply at the switch instant',
-    supplyTotal() === 0 && linesWith('VPN_NETWORK_RECOVERED|').length === 0 &&
+  check('N26 the gate opens NO socket supply at the switch instant (the B2 DNS list refresh is the one allowed edge write)',
+    socketSupplyTotal() === 0 && supplyOf('__NB_SUPPLY_DNS') === 1 &&
+    linesWith('VPN_NETWORK_RECOVERED|').length === 0 &&
     dGate['networkRecoveryActive'] === true,
     JSON.stringify({ supply: supplyLine(), recovered: linesWith('VPN_NETWORK_RECOVERED|') }));
   check('N26 the core\'s own old-connection cleanup still runs synchronously (it is not deferred)',
@@ -5923,7 +5931,7 @@ try {
     CD_ORDER() === JSON.stringify(['identity', 'physical-changed', 'control:cd-D-M-1-pre']),
     JSON.stringify({ control: G['__NB_CONTROL_LAST'], order: CD_ORDER() }));
   check('N26 the core\'s standing pre HIT alone releases NOTHING (no step=recover yet)',
-    dGate['n2CdGateState'] === 'blocked' && supplyTotal() === 0 &&
+    dGate['n2CdGateState'] === 'blocked' && socketSupplyTotal() === 0 &&
     linesWith('VPN_NETWORK_RECOVERED|').length === 0,
     JSON.stringify({ gate: dGate['n2CdGateState'], supply: supplyLine() }));
 
@@ -6022,7 +6030,7 @@ try {
     dHeld['n2CdActive'] === '' && dHeld['n2CdGateState'] === 'held' &&
     lastLine('N2_CD_SANDWICH_SHELL|').indexOf('|phase=switch|marker=none|result=unsat|' +
       'reason=switch-before-preparation-complete|') > 0 &&
-    supplyTotal() === 0,
+    socketSupplyTotal() === 0,
     JSON.stringify({ gate: dHeld['n2CdGateState'], active: dHeld['n2CdActive'],
       line: lastLine('N2_CD_SANDWICH_SHELL|'), supply: supplyLine() }));
 
@@ -6043,7 +6051,7 @@ try {
   await sleepMs(150);
   check('N27 the terminal UNSAT does NOT self-release: a later switch and a direct recovery ' +
     'entry leave the gate HELD and supply nothing',
-    dHeld['n2CdGateState'] === 'held' && supplyTotal() === 0 &&
+    dHeld['n2CdGateState'] === 'held' && socketSupplyTotal() === 0 &&
     linesWith('VPN_NETWORK_RECOVERED|').length === 0 &&
     (dHeld['n2CdProductionBlocked'] as () => boolean)() === true,
     JSON.stringify({ gate: dHeld['n2CdGateState'], supply: supplyLine(),
@@ -6111,7 +6119,7 @@ try {
   await drainProbe();
   check('N29 the C plan\'s formal switch arms the gate and blocks the re-feed',
     recGate['n2CdGateState'] === 'blocked' && recGate['networkDirty'] === true &&
-    supplyTotal() === 0,
+    socketSupplyTotal() === 0,
     JSON.stringify({ gate: recGate['n2CdGateState'], dirty: recGate['networkDirty'],
       supply: supplyLine() }));
 

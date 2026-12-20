@@ -134,7 +134,7 @@ fn a_network_change_without_an_address_keeps_the_protected_dns_list() {
         connector_physical_network_changed_json, connector_protected_dns_start_json,
         connector_start_with_socket_json, connector_stop_json,
     };
-    use netbird_core::socket_supply::set_dns_servers_json;
+    use netbird_core::socket_supply::{installed_dns_servers, set_dns_servers_json};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local dial target");
     let dial = listener.local_addr().expect("local addr");
@@ -183,6 +183,51 @@ fn a_network_change_without_an_address_keeps_the_protected_dns_list() {
     assert!(with_addr.contains("\"ok\":true"), "{with_addr}");
     let still = connector_protected_dns_start_json("api.example.test");
     assert!(still.contains("\"ok\":true"), "{still}");
+
+    // B2: a switch edge that carries the NEW physical network's non-empty
+    // resolver list REPLACES the old list atomically (the shell sends this
+    // before any recovery can abort). An empty address is fine: the list alone
+    // is a valid switch payload.
+    let replaced = connector_physical_network_changed_json(
+        "{\"connect_addr\":\"\",\"dns_servers\":[\"203.0.113.10\",\"203.0.113.11\"]}");
+    assert!(replaced.contains("\"ok\":true"), "{replaced}");
+    assert_eq!(
+        installed_dns_servers(),
+        Some(vec![
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.11".parse().unwrap()
+        ]),
+        "a non-empty dns_servers replaces the old list"
+    );
+
+    // B2/F3 (D2): an EMPTY dns_servers in the new payload keeps the old list.
+    let empty = connector_physical_network_changed_json(
+        "{\"connect_addr\":\"\",\"dns_servers\":[]}");
+    assert!(empty.contains("\"ok\":true"), "{empty}");
+    assert_eq!(
+        installed_dns_servers(),
+        Some(vec![
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.11".parse().unwrap()
+        ]),
+        "an empty dns_servers must not wipe the working list"
+    );
+
+    // B2/F3: an address-less change AFTER the replacement keeps the new list
+    // (a recovery that aborts cannot lose it), and the legacy bare-address
+    // string form still works without touching it.
+    let kept = connector_physical_network_changed_json("\"\"");
+    assert!(kept.contains("\"ok\":true"), "{kept}");
+    let bare = connector_physical_network_changed_json(&format!("\"{dial}\""));
+    assert!(bare.contains("\"ok\":true"), "{bare}");
+    assert_eq!(
+        installed_dns_servers(),
+        Some(vec![
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.11".parse().unwrap()
+        ]),
+        "the replacement survives later address-less/legacy changes"
+    );
 
     // An EXPLICIT empty re-feed is still honoured: the wipe is a shell
     // decision (an empty `physicalDefaultDnsServers`), not a side effect.

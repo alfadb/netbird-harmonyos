@@ -798,10 +798,20 @@ export function connectorStartWithSocket(fd: number, configJson: string,
 // N3-7: feed a fresh protected socket (open + protect first) so reconnect
 // dials can re-protect. Fail-closed without resupply: dials error, they
 // never fall back to an unprotected direct connection.
-export function connectorPhysicalNetworkChanged(connectAddr: string): SocketFeedResult {
+export function connectorPhysicalNetworkChanged(connectAddr: string,
+  dnsServers: string[] = []): SocketFeedResult {
+  // B2: the switch edge carries the NEW physical network's non-empty resolver
+  // list; `""` + no list keeps the legacy empty-change call.
+  if (connectAddr.length === 0 && dnsServers.length === 0) {
+    return JSON.parse(core.connector_physical_network_changed(
+      JSON.stringify(''))) as SocketFeedResult;
+  }
   const address: Record<string, Object> = { 'connect_addr': connectAddr };
+  if (dnsServers.length > 0) {
+    address['dns_servers'] = dnsServers;
+  }
   return JSON.parse(core.connector_physical_network_changed(
-    connectAddr.length === 0 ? JSON.stringify('') : JSON.stringify(address))) as SocketFeedResult;
+    JSON.stringify(address))) as SocketFeedResult;
 }
 
 export function connectorManagementAddressUpdate(connectAddr: string): SocketFeedResult {
@@ -971,6 +981,12 @@ export interface SocketPathState {
   reason?: string;
   generation?: number;
   age_ms?: number;
+  // B1/B2: the independent protected-path epoch (advanced only by the core's
+  // `invalidate_protected_path`), the rebuild-failed flag, and the consecutive
+  // failed-chain count the shell escalates on (`>= 3`).
+  protect_epoch?: number;
+  rebuild_failed?: number | boolean;
+  escalate?: number;
 }
 
 export function socketSupplyPathState(): SocketPathState {

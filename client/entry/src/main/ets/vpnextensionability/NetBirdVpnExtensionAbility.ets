@@ -222,8 +222,14 @@ import type { DiagFields } from './NetBirdDiagnostics';
 // marker LINE come from the PURE core — never re-spelled here. Value-only
 // import: the core imports nothing, and the host fixtures stage it
 // byte-identically next to the extension.
-import { buildMarker, markerBasename, recordPath, MARKER_STATE_STOPPING }
-  from './NetBirdDiagnosticsCore';
+import { buildMarker, markerBasename, recordPath, parseMarker, MARKER_STATE_OPEN,
+  MARKER_STATE_STOPPING } from './NetBirdDiagnosticsCore';
+// 2026-12-20 controlled test-exit hook (TEST ONLY): the pure request parser and
+// decision. The extension's existing <=1 s mailbox tick reads the request file;
+// without one it performs a single accessSync and returns.
+import { decideTestExit, parseTestExitRequest, TEST_EXIT_ACTION_FIRE,
+  TEST_EXIT_ACTION_WAIT, TEST_EXIT_REQUEST_FILE } from './NetBirdDiagTestExit';
+import type { TestExitDecision, TestExitRequest } from './NetBirdDiagTestExit';
 import { start as startSystemEvents, stop as stopSystemEvents } from './NetBirdSystemEvents';
 // 2026-10-07 per-NetID route selection (decision B). The VPE is the ONLY reader
 // of the stored selection at start and the ONLY writer of the public catalog
@@ -338,6 +344,11 @@ const LAN_ROAM_STABLE_MS: number = 2500;
 // storm (the capture already dropped 0.72 % of its lines and every dropped line
 // is lost evidence, REPORT.md §1).
 const PHYSICAL_RECOVERY_RETRY_MIN_MS: number = 15000;
+// B1/B2 (D3): the core's `escalate` counts consecutive chains whose protected
+// rebuilds failed. At >= 3, and only while the connector is NOT connected, the
+// shell may restart the core connector in-process — at most once per 10 min.
+const ESCALATE_MIN_FAILED_CHAINS: number = 3;
+const ESCALATE_RESTART_MIN_MS: number = 600000;
 // 0.0.50 A (10-18/19 capture Q2/Q3): ONE physical-recovery attempt stalled past
 // its own abort — 89.0 min in Q2 (the attempt sat after the mux was armed while
 // `networkRecoveryActive` stayed true, so all 5 s retries returned silently) and
@@ -534,6 +545,10 @@ const SOCKET_SUPPLY_SAFETY_NET_MS: number = 5000;
 // store one stat, never a re-read. The retained mailbox means the only cost of a
 // slower tick is ≤0.5 s before an apply starts, plus the page's own 2 s.
 const ROUTE_APPLY_MAILBOX_MS: number = 500;
+// 2026-12-20 test-only controlled exit: after the firing line is written (hilog
+// + the native phone-log tee) the process waits at most this long before
+// process.exit(137), so the line is flushed without an onDestroy/teardown path.
+const TEST_EXIT_FLUSH_WAIT_MS: number = 300;
 
 // §3.6.1 step ④: after the core withdrew the capability (and its new Sync
 // dropped `address_v6`/`v6_gen`), the shell rebuilds the platform generation
@@ -1151,6 +1166,15 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // management dial is enough to re-open the DNS path). Consumed ONLY by the
   // DNS-only gate through `protectedPathLive`, never by the all-purpose rules.
   private lastProtectFailed: boolean = false;
+  // B1/B2: the core protected-path epoch this shell last acted on. A change
+  // (after `socket-supply: protected-invalidated`) clears the stale liveness
+  // verdict and protects on the LIVE physical network, not the cached netId.
+  private lastProtectEpoch: number = 0;
+  // B2: the last physical-DNS list signature fed to the core, so a network
+  // event with no netId edge can still detect a changed resolver list.
+  private physicalDnsSignature: string = '';
+  // B1/B2: the last escalate-triggered connector restart (10-minute floor).
+  private lastEscalateRestartMs: number = 0;
   // N1(ii): the last connector state the poll reported. The health gate needs
   // "the tunnel is broken and needs recovery", so only `reconnecting`/`failed`
   // arm it: `connecting` is a normal (possibly slow) startup and `disconnected`
@@ -1248,6 +1272,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // lost: the retained document is read again by a later tick, i.e. the newest
   // queued id is processed after the current recreate.
   private routeRequestBusy: boolean = false;
+  // 2026-12-20 test-only controlled exit: once the hook fires it must exit
+  // exactly once; the request file is deleted before the bounded flush wait.
+  private testExitFiring: boolean = false;
   // Log-dedup for an unreadable apply request (no id exists to answer): the
   // class is logged ONCE per class change instead of once per 100 ms tick.
   // '' = the last read succeeded.
@@ -2003,13 +2030,25 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       `physicalNetId=${netId}|switched=${String(switched)}|action=${action}`;
     hilog.info(DOMAIN, TAG, '%{public}s', eventLine);
     this.n2RingAppend(eventLine);
+    // B2: refresh the physical network's resolver list at the switch /
+    // capability edge, BEFORE the core is told about the change (and before
+    // any recovery that could abort). Only a non-empty list is fed; an empty
+    // one keeps the core's working list (D2).
+    const refreshedDns: string[] = (switched || capabilityChanged) && !this.destroyRequested
+      ? this.refreshPhysicalDnsForNet(netId)
+      : [];
     if (!switched && capabilityChanged && this.createSettled) {
       // Upstream's NetworkSwitchNotifier: report the change edge to the core
       // (`goClient.notifyNetworkChange()`); no epoch bump, no recovery, no
       // latch — the core owns what happens next.
-      this.notifyCoreNetworkChanged();
+      this.notifyCoreNetworkChanged(refreshedDns);
     }
-    if (!switched) { return; }
+    if (!switched) {
+      // B2 (issue B): no netId edge — a changed physical DNS list alone still
+      // refreshes the core and re-arms the existing recovery.
+      this.refreshPhysicalDnsSnapshot();
+      return;
+    }
     this.networkNetId = netId;
     this.networkDirty = true;
     // N1(i): a measured switch arms the retry for as long as the recovery has
@@ -2040,7 +2079,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // that wait). The gate itself is armed SYNCHRONOUSLY inside n2CdOnSwitch,
     // before the identity capture and before the switch report.
     const gated: boolean = netId !== 0 && this.n2CdOnSwitch(netId);
-    this.notifyCoreNetworkChanged();
+    this.notifyCoreNetworkChanged(refreshedDns);
     // The pre control is owed on the NEW network, and the core's own
     // old-connection cleanup above must have happened first: a control sent
     // before it could still leave on the OLD registration. Nothing else is
@@ -2076,8 +2115,44 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // already dialing, and the recovery corrects it within the same leg. The core
   // change of the same commit makes the empty case harmless too, so correctness
   // never depends on which of the two addresses is available.
-  private notifyCoreNetworkChanged(): void {
-    connectorPhysicalNetworkChanged(this.managementDialAddr);
+  private notifyCoreNetworkChanged(dnsServers: string[] = []): void {
+    connectorPhysicalNetworkChanged(this.managementDialAddr, dnsServers);
+  }
+
+  // B2: read the physical network's DNS servers WITHOUT the stale no-arg cache
+  // fallback, feed the core only a NON-EMPTY list, and remember the signature.
+  // An empty list keeps the core's existing list (D2).
+  private refreshPhysicalDnsForNet(netId: number): string[] {
+    forgetPhysicalDefaultDns();
+    if (netId === 0) { return []; }
+    const servers: string[] = physicalDefaultDnsServers(netId);
+    if (servers.length === 0) { return []; }
+    const updated: SocketFeedResult = socketSupplyDnsServers(servers);
+    if (updated.ok) { this.physicalDnsSignature = servers.join(','); }
+    return servers;
+  }
+
+  // B2 (issue B): no switch edge, but the physical resolver list changed —
+  // feed the core and re-arm the existing recovery instead of waiting for a
+  // netId transition that never came.
+  private refreshPhysicalDnsSnapshot(): void {
+    if (this.destroyRequested || !this.createSettled || !this.networkRecoveryReady) { return; }
+    const liveNetId: number = physicalDefaultNetId();
+    if (liveNetId === 0) { return; }
+    const servers: string[] = physicalDefaultDnsServers(liveNetId);
+    if (servers.length === 0) { return; }
+    const signature: string = servers.join(',');
+    if (signature === this.physicalDnsSignature) { return; }
+    const updated: SocketFeedResult = socketSupplyDnsServers(servers);
+    if (!updated.ok) { return; }
+    // The first baseline records what the core already has; only a genuine
+    // change after that re-arms the recovery.
+    const changed: boolean = this.physicalDnsSignature.length > 0;
+    this.physicalDnsSignature = signature;
+    if (changed) {
+      this.networkDirty = true;
+      this.recoveryRetryArmed = true;
+    }
   }
 
   // 场景B roaming fix (LAN-ROUTE-ROAMING-ANALYSIS.md §4 step 2): after a
@@ -2304,6 +2379,36 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     }
     this.recoveryRetryAtMs = now;
     this.recoverPhysicalNetwork().catch((error: Error): void => {
+      this.n2NetworkRecoveryFail(error);
+    });
+  }
+
+  // B1/B2 (D3): consume the core's `escalate` — consecutive chains whose
+  // protected rebuilds failed. Only a connector that is NOT connected may be
+  // restarted in-process (never tear down a flowing tunnel), at most once per
+  // 10 minutes. The decision never degrades to an unprotected DNS path.
+  private maybeEscalateProtectedRebuild(): void {
+    if (this.destroyRequested) { return; }
+    let state: SocketPathState;
+    try {
+      state = socketSupplyPathState();
+    } catch (error) {
+      return;
+    }
+    const escalate: number = typeof state.escalate === 'number' ? state.escalate : 0;
+    if (escalate < ESCALATE_MIN_FAILED_CHAINS) { return; }
+    if (this.connectorStateNow === 'connected') { return; }
+    const now: number = Date.now();
+    if (this.lastEscalateRestartMs > 0 &&
+      now - this.lastEscalateRestartMs < ESCALATE_RESTART_MIN_MS) {
+      return;
+    }
+    this.lastEscalateRestartMs = now;
+    const line: string =
+      `socket-supply: escalate restart escalate=${String(escalate)} reason=protected-rebuild-exhausted`;
+    hilog.warn(DOMAIN, TAG, '%{public}s', line);
+    this.n2RingAppend(line);
+    this.restartConnectorForDataPlane().catch((error: Error): void => {
       this.n2NetworkRecoveryFail(error);
     });
   }
@@ -2862,6 +2967,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     const endpoint: ManagementEndpoint = this.managementEndpoint;
     const netId: number = this.networkNetId;
     const epoch: number = this.networkEpoch;
+    // B2: the fresh connector owns an EMPTY DNS list; force the next DNS
+    // supply to write the live physical list once (change-only afterwards).
+    this.physicalDnsSignature = '';
     // 1. idempotent core stop. The shell's VPN connection and TUN fd outlive it
     // (only the core session is torn down); every stop path avoids a management
     // Logout, so this never deregisters the peer.
@@ -6345,6 +6453,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         // health gate of `retryPhysicalNetworkRecovery` (next tick reads it) —
         // one function call, no new timer, no second core call.
         this.noteConnectorHealth(status);
+        // B1/B2: the same status read is the gate for the core's escalate
+        // signal (only a connector that is NOT connected may be restarted).
+        this.maybeEscalateProtectedRebuild();
         // 0.0.54 data-plane watchdog part 2: the SAME status document decides
         // whether the data plane behind `connected` is really usable (signal
         // registered, WG sessions). A stale run lasting 30 s starts the
@@ -7584,7 +7695,94 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       // S4 (D2): the IPv6 switch doorbell rides the SAME tick — one extra
       // retained-document read, no second timer.
       this.maybePollV6SwitchRequest();
+      // 2026-12-20 test-only controlled exit: ONE accessSync when no request
+      // file exists; no new timer and no work in the normal flow.
+      this.maybeFireDiagTestExit();
     }, ROUTE_APPLY_MAILBOX_MS);
+  }
+
+  // 2026-12-20 controlled test-exit hook (TEST ONLY). Rides the EXISTING 500 ms
+  // route-apply mailbox tick; no timer of its own. Without the request file this
+  // is ONE accessSync and a return. With a request it applies the pure decision:
+  //   wait            at_ms not reached — leave the file alone
+  //   ignore          malformed/stale/pid-mismatch/not-connected — log + delete
+  //   fire            log `vpn_diag test-exit firing ...`, delete the request and
+  //                   process.exit(137) AFTER a bounded flush wait — NO onDestroy,
+  //                   NO teardown, NO marker change (the marker stays `open`).
+  // This is the controlled simulation of the system killing the extension.
+  private maybeFireDiagTestExit(): void {
+    if (this.testExitFiring) {
+      return;
+    }
+    let filesDir: string = '';
+    try {
+      filesDir = this.context.filesDir;
+    } catch (error) {
+      return;
+    }
+    if (filesDir.length === 0) {
+      return;
+    }
+    const path: string = `${filesDir}/${TEST_EXIT_REQUEST_FILE}`;
+    let present: boolean = false;
+    try {
+      present = fs.accessSync(path);
+    } catch (error) {
+      return;
+    }
+    if (!present) {
+      return;
+    }
+    let text: string = '';
+    try {
+      text = fs.readTextSync(path);
+    } catch (error) {
+      text = '';
+    }
+    const request: TestExitRequest | null = parseTestExitRequest(text);
+    let markerOpen: boolean = false;
+    if (request !== null) {
+      try {
+        const markerPath: string = recordPath(filesDir, markerBasename('vpn'));
+        if (markerPath.length > 0 && fs.accessSync(markerPath)) {
+          const marker = parseMarker(fs.readTextSync(markerPath));
+          markerOpen = marker !== null && marker.state === MARKER_STATE_OPEN;
+        }
+      } catch (error) {
+        markerOpen = false;
+      }
+    }
+    const decision: TestExitDecision = decideTestExit(request, Date.now(), process.pid,
+      markerOpen, this.connectorStateNow === 'connected');
+    if (decision.action === TEST_EXIT_ACTION_WAIT) {
+      return;
+    }
+    if (decision.action === TEST_EXIT_ACTION_FIRE && request !== null) {
+      this.testExitFiring = true;
+      const line: string = `vpn_diag test-exit firing pid=${process.pid}` +
+        ` at_ms=${request.at_ms}`;
+      hilog.info(DOMAIN, TAG, '%{public}s', line);
+      // The same line through the existing diagnostics sink (the native phone-log
+      // tee, i.e. netbird-vpn.log); the bounded wait below gives it time to land.
+      this.diagSink(line);
+      try {
+        fs.unlinkSync(path);
+      } catch (error) {
+        // the process is about to exit; the deleted request is best effort
+      }
+      setTimeout((): void => {
+        process.exit(137);
+      }, TEST_EXIT_FLUSH_WAIT_MS);
+      return;
+    }
+    const ignored: string = `vpn_diag test-exit ignored reason=${decision.reason}`;
+    hilog.info(DOMAIN, TAG, '%{public}s', ignored);
+    this.diagSink(ignored);
+    try {
+      fs.unlinkSync(path);
+    } catch (error) {
+      // best effort: a failed delete leaves the file for the next tick
+    }
   }
 
   // R2 (design `analysis-20261026-dns-structural` §4.2): "is the protected path
@@ -7638,6 +7836,32 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     try {
       const isDns: boolean = request.purpose === 'dns' &&
         (request.kind === 'udp' || request.kind === 'tcp');
+      // B1/B2: the live physical default network (DNS protects on THIS, never
+      // on the cached `networkNetId` the switch edge may not have updated).
+      const livePhysicalNetId: number = isDns ? physicalDefaultNetId() : this.networkNetId;
+      if (isDns) {
+        // A new core protected epoch means the previous protect mark and the
+        // shell's own failed-protect verdict are stale: clear the verdict and
+        // re-protect on the live physical network. The same epoch keeps the
+        // existing semantics untouched.
+        let coreEpoch: number = this.lastProtectEpoch;
+        try {
+          const pathState: SocketPathState = socketSupplyPathState();
+          if (typeof pathState.protect_epoch === 'number') {
+            coreEpoch = pathState.protect_epoch;
+          }
+        } catch (error) {
+          coreEpoch = this.lastProtectEpoch;
+        }
+        if (coreEpoch !== this.lastProtectEpoch) {
+          this.lastProtectEpoch = coreEpoch;
+          this.lastProtectFailed = false;
+          const reprotectLine: string =
+            `socket-supply: shell-reprotect epoch=${String(coreEpoch)} net=${String(livePhysicalNetId)}`;
+          hilog.info(DOMAIN, TAG, '%{public}s', reprotectLine);
+          this.n2RingAppend(reprotectLine);
+        }
+      }
       // F1 (v0.0.27 outage REPORT.md §5): the gate is INSTANTANEOUS. It asks the
       // platform for the physical default network at THIS request instead of
       // reading the remembered `networkDirty` switch latch — the latch stayed
@@ -7663,7 +7887,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         return;
       }
       if (isDns) {
-        const servers: string[] = physicalDefaultDnsServers(this.networkNetId || undefined);
+        // B2: read the LIVE physical default network's resolvers (not the
+        // cached `networkNetId`) and write the core's list only when it changed.
+        const servers: string[] = livePhysicalNetId === 0 ? [] :
+          physicalDefaultDnsServers(livePhysicalNetId);
         // Test the list FIRST: feeding an empty list wiped the core's working
         // resolver list before the request was refused (report §2.3 / §5 F3),
         // which made every later protected lookup fail instantly and silently.
@@ -7674,10 +7901,14 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
           reason = 'no-physical-dns';
           return;
         }
-        const updated: SocketFeedResult = socketSupplyDnsServers(servers);
-        if (!updated.ok) {
-          reason = 'no-physical-dns';
-          return;
+        const signature: string = servers.join(',');
+        if (signature !== this.physicalDnsSignature) {
+          const updated: SocketFeedResult = socketSupplyDnsServers(servers);
+          if (!updated.ok) {
+            reason = 'no-physical-dns';
+            return;
+          }
+          this.physicalDnsSignature = signature;
         }
       }
       const opened: NativeTcpSocketOpen = request.kind === 'udp' ? iceSocketOpen() : mgmtSocketOpen();
@@ -7686,7 +7917,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         reason = 'socket-open';
         return;
       }
-      const netIdAtProtect: number = this.networkNetId;
+      const netIdAtProtect: number = isDns ? livePhysicalNetId : this.networkNetId;
       metaNetId = netIdAtProtect;
       metaProtectGeneration = epoch;
       const protectStartedMs: number = Date.now();
@@ -7716,7 +7947,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       if (protectedOk && isDns && request.kind === 'udp' && epoch !== this.networkEpoch) {
         // R0: the REPROTECT is the protect whose mark is handed over, so the
         // reported identity/timing are re-read at THIS call.
-        metaNetId = this.networkNetId;
+        metaNetId = physicalDefaultNetId();
         metaProtectGeneration = this.networkEpoch;
         const reprotectStartedMs: number = Date.now();
         protectedOk = await this.protectSocketWithBox(connection, fd, 'D', request.id);
