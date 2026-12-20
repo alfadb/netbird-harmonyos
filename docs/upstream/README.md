@@ -72,3 +72,66 @@
 **三个结构同构缺陷**（本仓与上游修复前同构，按 analysis 口径属建议跟进，级别三席有分歧）：signal 注册等待期不发探针（#8380，特定扣头代理下注册卡死）；relay 写路径无超时（#8675，真正的缺口是 `reader_loop` 的 `write_owned`，不是入队阻塞，后果是自愈变慢 + 任务/socket 泄漏）；Sync 路径把 `PermissionDenied` 归成永久 auth 而非 needs-login（过期用户因此看到「Setup Key 无效」且没有登录入口）。
 
 **行为差距**（不是缺陷）：HA 选路没有延迟维度、DNS 组内没有总预算、foreign relay 命中终态对象不判 Dead、`mux` 原地换代（「已注册会话成孤儿」的结论已被复核推翻）、management 解码上限 4 MiB vs 上游 16 MiB（本分支已另行修到 16 MiB），以及证书姿态 / exit 接线 / `sysHardwareUUID` 三项「不做也不破」的可选能力。逐条的实现顺序、验收与回退见 `review-dsf` 的 §7。
+
+## 2026-12-20：v0.84.0 → v0.85.2（含官方 Android / iOS 新版本）
+
+pin 停在 `v0.84.0` 之后，上游又前进了 4 个正式版（`v0.84.1`、`v0.85.0`、`v0.85.1`、`v0.85.2`；相邻区间提交并集 54 个，`v0.84.0..v0.85.2` 52 个），同时官方移动端发布了 Android `v0.6.4` / `v0.6.5`（`v0.6.3` 只有 git tag）和 iOS `v0.4.2`–`v0.4.6`。本轮把这两条线一起调研：六份分析文档（控制面、数据面与 DNS、移动端功能对照、移动端 core 条目归属、遗留 5 条、本仓现状清单）、一份原始数据底账和一份入向 v6 的独立评审记录。上一轮遗留的「官方移动端新 tag 未抓」在本轮补上。原始克隆与 `*.tsv` 仍在 `artifacts/upstream-eval-2026-12-20/`，按根 `.gitignore` 不入库。
+
+### 文件
+
+| 文件 | 性质 | 用途 |
+| --- | --- | --- |
+| [upstream-summary.md](2026-12-20-v0.85.2/upstream-summary.md) | 原始数据 | 区间事实底账：5 个正式 tag（另列 2 个 canary 轻量 tag）的 commit/分支/祖先关系、52 与 54 个提交的差额、4 份 proto diff、go.mod、commit-touch、官方移动端内嵌 core 定位；只陈述「上游改了什么」 |
+| [analysis-control-plane.md](2026-12-20-v0.85.2/analysis-control-plane.md) | 分析（控制面） | legacy NetworkMap 是否仍在、被删的旧 map 路径逐条核对、ML-KEM 控制面、Signal / management 提交；54 个提交全量清扫 |
+| [analysis-dataplane-dns.md](2026-12-20-v0.85.2/analysis-dataplane-dns.md) | 分析（数据面/DNS） | DNS 四条、安全类三条、无 v6 overlay 时的 allowed-IP / 入向 v6、PSK、TURN、ML-KEM 数据面后果 |
+| [mobile-feature-mapping.md](2026-12-20-v0.85.2/mobile-feature-mapping.md) | 分析（移动端功能） | Android `v0.6.2..v0.6.5` 与 iOS `v0.4.1..v0.4.6` 的应用层变化逐条对照本仓（A1–A11、I1–I17、C1–C30） |
+| [mobile-core-items-triage.md](2026-12-20-v0.85.2/mobile-core-items-triage.md) | 分析（移动端 core 归属） | 把 30 条内嵌 core 条目分到本轮新增（7）与上一轮已评估（23），并逐条给出上轮裁决与落地 |
+| [leftovers-eval.md](2026-12-20-v0.85.2/leftovers-eval.md) | 分析（遗留复查） | 遗留 5 条：`#7716` 的 ICE 修复实际只在未合并分支、`#7546` / `#8098` 本仓已等价、Rosenpass 弃用提示与 About core 版本 |
+| [our-client-inventory-0.0.64.md](2026-12-20-v0.85.2/our-client-inventory-0.0.64.md) | 盘点 | 本仓 0.0.64 的上游接触面、0.0.60–0.0.64 落地、明确不做项、壳层用户可见功能清单 |
+| [review-v6-inbound-drop.md](2026-12-20-v0.85.2/review-v6-inbound-drop.md) | 独立评审 | 入向 v6 拒收（后来提交为 `7707f8b`）的盲审记录：裁决、正确性、误伤面、日志洪泛、计数、测试、文档与上游差异 |
+
+### 结论摘要
+
+**头号风险核实：legacy 全量图没有被删。** `v0.85.0` 发布说明的「Removed the legacy network map code paths」删的是测试对照包 `legacynmap` / nmaptest legacy mode、controller 的 account fallback，以及已无生产调用的旧方法（`d8a304a5`、`f242c932`、`e6aa5a9d`、`e2d2ca47`、`7bcafef5`、`21ad5d67`）；`v0.85.2` 对 `syncMessageVersion=0` 的对端仍下发 legacy 全量 `NetworkMap`（初始 Sync `management/internals/shared/grpc/server.go:996-1028`、流式增量 `management/internals/controllers/network_map/controller/controller.go:243-276`）。**不变量：本仓收 legacy 图只剩「恒发 `syncMessageVersion=0`」一道门。** 上一节写的「版本门 + 空 capabilities 双重门」已被当轮评审否定——capability 门（`SupportsComponentNetworkMap`）在 v0.84.0 就只有测试调用、不在生产路径；v0.85.2 连调用点也删到只剩定义（`management/server/peer/peer.go:251-257`）。不要把空 capabilities 当第二道保险。
+
+**无条件必跟进 0 条。** 默认配置的 v0.85.2 服务端与对端下，本仓不会因本区间变更断链、报错或明显行为错误。
+
+**条件必跟进 2 条。** 上一轮的 peer-auth flag day 仍在（signal 与 relay 各有一个开关，打开后本仓同时失去两者；本区间未改变其触发方式）；本轮新增 ML-KEM strict（`1cbd780b`）：账号设置 `PQMLKEMMode=strict` 或对端 `--pq-mlkem-strict` / `NB_PQ_MLKEM_STRICT` 时，strict 对端会对本仓装随机哨兵预共享密钥，WireGuard 握手失败、数据面不通；permissive 会回退经典 WireGuard，默认 off 不受影响。
+
+**建议跟进 3 条。** 坏 DNS 上游移到组尾（`a417181c`，本仓从不降级）、无 v6 overlay 地址时丢弃入向 IPv6（`0569cf14` #8454）、壳层隧道诊断日志增强（iOS `v0.4.2` #262）。前两条已在本分支落地，第三条仍开放。
+
+**行为差距（可选）若干。** 本地未按 v6 开关门控 v6 allowed-IP（`88c1ab20` #8453，默认管理端已过滤）；远端 ICE 重启换会话时旧 direct endpoint 不在同一拍退役（`#7716` 唯一剩余差距）；关于页 / 诊断面是否展示 core 版本与上游对齐信息（`#239` / `#241`，属产品决定）。其余提交不适用（服务端内部、桌面 UI/daemon、Windows/SSH、官方移动端平台项等）。
+
+**安全类三条本仓无同类缺陷。** STUN 长度校验（`b5be2c0a` #8793）：本仓两套 STUN 解码器在读端口/地址前都检查属性长度与 family，畸形输入返回 `None`/解析错误并有测试；设备过滤缓冲区复用（`94490580` #8441）：本仓 TUN 每轮用独立栈缓冲读一帧并同步处理，没有调用方批量 slice 原地移动；Signal 公钥校验（`e420d96f` #8857）：本仓 signal 身份即 32 字节 WireGuard 公钥，按标准 base64 输出规范 44 字符，满足新校验。本区间真正落到本仓的一条安全修复是入向 v6（`7707f8b`）。
+
+**ML-KEM 运维口径。** 上游 ML-KEM 是实验性、可选项、默认关；strict 用随机哨兵预共享密钥「失败关闭」，本仓没有预共享密钥，数据面因此不通，但管理面与 Signal 不受影响。本仓未实现 ML-KEM（不广告 `PeerCapabilityPQMLKEM`，management 也不会下发非零 floor）；运维口径是**不要在自己的管理端或账号上打开 strict**，未做真机联测。
+
+### 本轮落地
+
+以下改动都在 `feat/upstream-0.85-followup` 分支。
+
+- `6d258f6` 抬 pin 到 `v0.85.2`：两份 proto 换逐字副本、更新 `UPSTREAM_COMMIT` 与来源声明。抬 pin 不等于支持 peer-auth 或 ML-KEM。
+- `7707f8b` 关闭态拒收入向 IPv6 并分账（对齐 #8454），含独立评审记录。
+- `3eb000f` 失败的 DNS 上游降到组尾（对齐 #8813）：按组成员列表隔离记录降级、跨快照重建保留、本地 `Supply` 失败不降级。
+
+### 官方移动端对照
+
+功能对照共 58 条：1 条建议跟进（隧道诊断日志增强，本轮未做，仍是开放项）、6 条已对等、18 条平台不适用、3 条待核、30 条落在内嵌 core。core 条目 30 条里只有 7 条是本轮新增，23 条是上一轮已评估的：7 条已在 0.0.60 / 0.0.61 落地，13 条明确不做，3 条「上轮未覆盖」已在本轮评估——`#7546`、`#8098` 本仓已结构性等价，`#7716` 仅剩一个可选差距。
+
+**基线认识更新。** 官方移动端已经追上 core（Android `v0.6.5` 内嵌 `1cbd780b` = `v0.85.0` 的提交；iOS `v0.4.6` 相对 `v0.85.2` 少 8 多 4），「官方移动端落后到不能当参照」不再是现状；但内嵌的是各自的分叉提交，判断行为仍要按实际 core commit 比对，不能用 App 版本号反推。
+
+### 阅读约定与勘误
+
+1. **写作基线**。六份分析文档写作时主仓是 HEAD `bd98899`（0.0.64，pin `v0.84.0`），文中的「当前 / 本仓」指那一版；之后抬 pin 与入向 v6 改动已让部分行号和现状变化，读时以现码为准。
+2. **临时位置与原始数据**。文中的 `artifacts/…` 与 `WT` 是会话临时位置，原始数据不入库；上游行号取各自 tag 的 blob，会漂移。本批文档写作时的上游结论基于独立克隆，不代表当前 main。
+3. **勘误**。`mobile-core-items-triage.md` 把 `#7716` 的 ICE 过期 / 已退役 endpoint 修复记为「上轮未覆盖、移动端已带上」；以 `leftovers-eval.md` 的更正为准——那些 ICE 提交只在未合并分支上，不在任何发布版、也不在任何官方移动端 core pin 的祖先链里（main 的 `7d0f1596` 只改 iOS 监听器）。
+4. **后续进展**。分析文档里标「建议跟进」的条目，其本轮后续以本节的「本轮落地」为准；本轮没有三席盲审，只有入向 v6 这一项的独立评审。
+
+### 仍开放（本轮不做，需另行决定）
+
+- 壳层隧道诊断日志增强（iOS `v0.4.2` #262）。
+- 入向不按 allowed-ips 做源校验（v4 / v6 皆是既有结构差异，是否立项待定）。
+- `docs/n2-ipv6-overlay-amendment-proposal.md:191` 仍留着「从未启用不走这里」的旧陈述（视为历史提案，是否更新由人工定）。
+- P9 遗留的 banner proto 行号（见 `2026-11-30-v0.84.0/our-client-inventory.md:520`）。
+- 远端 ICE 重启时退役旧 direct endpoint（可选、低价值）。
+- 诊断面暴露上游对齐短 hash（可选）。
