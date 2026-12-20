@@ -161,6 +161,11 @@ interface BusinessFailure extends Error {
 interface KeepAliveServiceState {
   context: common.UIAbilityContext | undefined;
   hasTask: boolean;
+  // 0.0.64: the platform marked the held task SUSPENDED (continuousTaskSuspend
+  // with suspendState=true): it still exists, but it is not effective while the
+  // app is in the background. Cleared by the platform's active callback, by a
+  // cancel, by a successful start/claim and by our own release.
+  suspended: boolean;
   notificationId: number;
   continuousTaskId: number;
   // 0.0.34: the background mode the held task really carries ('' = no task). It is
@@ -190,6 +195,7 @@ interface KeepAliveServiceState {
 const service: KeepAliveServiceState = {
   context: undefined,
   hasTask: false,
+  suspended: false,
   notificationId: -1,
   continuousTaskId: -1,
   taskMode: '',
@@ -255,6 +261,7 @@ function onContinuousTaskCancel(info: backgroundTaskManager.ContinuousTaskCancel
   }
   const detailed: number = info.detailedReason === undefined ? 0 : info.detailedReason;
   service.hasTask = false;
+  service.suspended = false;
   service.notificationId = -1;
   service.continuousTaskId = -1;
   service.taskMode = '';
@@ -318,6 +325,7 @@ function onContinuousTaskSuspend(info: backgroundTaskManager.ContinuousTaskSuspe
   // enum does not contain (a device delivered -1 in the 0.0.20 run) is the
   // platform's own number and is recorded exactly as delivered.
   const suspended: boolean = info.suspendState === true;
+  service.suspended = suspended;
   const reason: number = info.suspendReason;
   const reasonText: string = Number.isFinite(reason) ? String(reason) : 'na';
   // The message is free-form platform text and is NEVER copied into a record;
@@ -335,13 +343,18 @@ function onContinuousTaskSuspend(info: backgroundTaskManager.ContinuousTaskSuspe
         taskId, messageChars, sanitizeSuspendMessage(text));
     }
   }
-  // Diagnostics only: a suspension changes no decision (the task still exists,
-  // and the page's own status document is what says whether the tunnel is up).
+  // The record stays diagnostic, but the boolean above is also the platform's
+  // state: the page reads it through isTaskSuspended()/isTaskEffective(), so a
+  // suspended task is never treated as "the process can run" and is never
+  // requested a second time (the platform activates it on foreground or cancels
+  // it after repeated consistency failures).
   recordTaskCallback(suspended ? KEEP_ALIVE_STAGE_SUSPEND : KEEP_ALIVE_STAGE_ACTIVE,
     reasonText, taskId, suspended, messageChars);
   hilog.info(DOMAIN, TAG,
-    'UI_BG_TASK_SUSPEND|id=%{public}d|state=%{public}d|reason=%{public}s|msgChars=%{public}d',
-    taskId, suspended ? 1 : 0, reasonText, messageChars);
+    'UI_BG_TASK_SUSPEND|id=%{public}d|state=%{public}d|reason=%{public}s|msgChars=%{public}d' +
+    '|effective=%{public}d',
+    taskId, suspended ? 1 : 0, reasonText, messageChars,
+    isTaskEffective() ? 1 : 0);
   if (!suspended) {
     // suspendState=false is the platform saying this task runs again, i.e. the
     // process has just come back: the page re-reads the tunnel document NOW
@@ -355,10 +368,13 @@ function onContinuousTaskActive(info: backgroundTaskManager.ContinuousTaskActive
   if (!isOurTask(taskId)) {
     return;
   }
+  // The platform says this task runs again: the suspension (if any) is over.
+  service.suspended = false;
   // ContinuousTaskActiveInfo carries ONE field (`id`, API 20+): the record says
   // exactly that, plus `state=0` (the same "not suspended" fact as a number).
   recordTaskCallback(KEEP_ALIVE_STAGE_ACTIVE, 'platform-active', taskId, false, 0);
-  hilog.info(DOMAIN, TAG, 'UI_BG_TASK_ACTIVE|id=%{public}d', taskId);
+  hilog.info(DOMAIN, TAG, 'UI_BG_TASK_ACTIVE|id=%{public}d|effective=%{public}d',
+    taskId, isTaskEffective() ? 1 : 0);
   // 0.0.21: this is the platform's own "the task is running again" — the
   // strongest resume signal there is, so the page re-reads on the spot.
   notifyKeepAliveResume(KEEP_ALIVE_RESUME_ACTIVE);
@@ -428,6 +444,18 @@ export function keepAliveTaskPresent(): boolean {
   return service.hasTask;
 }
 
+// 0.0.64: read-only platform state. A task that exists but was marked SUSPENDED
+// by the system is NOT effective: the platform freezes this app in the
+// background while that state holds, so neither the keep-alive decision nor the
+// auto-reconnect may treat it as "the process can run".
+export function isTaskSuspended(): boolean {
+  return service.suspended;
+}
+
+export function isTaskEffective(): boolean {
+  return service.hasTask && !service.suspended;
+}
+
 // Drain the buffered platform cancellations (consume-once).
 export function takeKeepAliveCancels(): KeepAliveCancelEvent[] {
   const buffered: KeepAliveCancelEvent[] = service.cancels;
@@ -446,6 +474,7 @@ async function claimExistingTask(context: common.UIAbilityContext): Promise<bool
         continue;
       }
       service.hasTask = true;
+      service.suspended = false;
       service.notificationId = task.notificationId;
       service.continuousTaskId = task.continuousTaskId;
       // 0.0.34: an ADOPTED task's own type decides the notification surface too —
@@ -632,6 +661,7 @@ export async function startKeepAlive(context: common.UIAbilityContext, revision:
     const task: backgroundTaskManager.ContinuousTaskNotification =
       await backgroundTaskManager.startBackgroundRunning(context, [mode], agent);
     service.hasTask = true;
+    service.suspended = false;
     service.notificationId = task.notificationId;
     service.continuousTaskId = task.continuousTaskId === undefined ? -1 : task.continuousTaskId;
     service.taskMode = mode;
@@ -705,6 +735,7 @@ async function releaseTask(context: common.UIAbilityContext): Promise<boolean> {
   try {
     await backgroundTaskManager.stopBackgroundRunning(context);
     service.hasTask = false;
+    service.suspended = false;
     service.notificationId = -1;
     service.continuousTaskId = -1;
     service.taskMode = '';

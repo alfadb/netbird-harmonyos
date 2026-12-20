@@ -63,6 +63,17 @@
 // marker — is unchanged, so the relaxation cannot start a VPN on a live-or-
 // suspended extension.
 //
+// 0.0.64 (BACKGROUND WITHOUT AN EFFECTIVE TASK). The platform can mark the held
+// task SUSPENDED (continuousTaskSuspend); the task still exists but the app is
+// frozen when backgrounded, so "task present" is no longer "the process can run".
+// The foreground gate (2) is therefore removed outright: a background tick that
+// has a dead extension to answer (a matching APP_KILLED, or the 180 s stale /
+// kill-record-absent path, or the 300 s mismatch path) may make the SAME single
+// attempt as a foreground tick, subject to the SAME user guards, 60 s interval
+// and 3-attempt budget. `keepAliveSuspended` rides along only so the decision
+// record can say keep=effective|suspended|none (see reconnectKeepToken); it
+// never authorizes a reconnect by itself and the death evidence is unchanged.
+//
 // 0.0.20 (CRITERION (2) RELAXED). A kill event naming the marker's pid is proof
 // the process is gone, so the caller no longer has to wait for the status document
 // to age out (~10 s) before asking. The page treats a document covered by that
@@ -114,8 +125,9 @@
 // REASONS (the closed set a decision can carry; the page writes the token into
 // one safe diagnostic record and never re-invents it):
 //   marker-open         the action was taken, this attempt is attempt N
-//   not-foreground      the page is not visible right now AND no keep-alive task
-//                       is held (with one held, this reason is unreachable)
+//   not-foreground      legacy token from before 0.0.64; background ticks are
+//                       now decided by the death/verification gates below and
+//                       the page no longer emits this reason
 //   marker-clean        the extension reached its stop callback (user stop/logout)
 //   marker-stopping     the extension entered onDestroy and wrote `stopping`
 //                       synchronously, but the process ended before the final
@@ -202,12 +214,37 @@ export const RECONNECT_RESULT_FAILED: string = 'failed';
 
 // The page poll normally runs while the page is in the foreground; this is the
 // `trigger` token those records carry. 0.0.20 adds the background one: the poll
-// kept running there because the borrowed keep-alive task is held, which is also
-// the ONLY way past the foreground gate.
+// kept running there because the borrowed keep-alive task is held. 0.0.64: a
+// background tick is no longer refused solely because no EFFECTIVE task is held
+// (a task the platform marked suspended does not keep the process running); the
+// death evidence and every other gate below still decide, exactly as for a
+// foreground tick.
 export const RECONNECT_TRIGGER_FOREGROUND: string = 'foreground';
 export const RECONNECT_TRIGGER_BACKGROUND: string = 'background';
 
+// 0.0.64: what the keep-alive task means at the moment of the decision. The
+// page records this token on every auto-reconnect record so a device log can
+// tell "the task is effective" from "the platform suspended it" and from "there
+// is no task at all". Effective wins: a suspended task is never effective.
+export const RECONNECT_KEEP_EFFECTIVE: string = 'effective';
+export const RECONNECT_KEEP_SUSPENDED: string = 'suspended';
+export const RECONNECT_KEEP_NONE: string = 'none';
+
+export function reconnectKeepToken(keepAliveActive: boolean,
+  keepAliveSuspended: boolean): string {
+  if (keepAliveActive) {
+    return RECONNECT_KEEP_EFFECTIVE;
+  }
+  if (keepAliveSuspended) {
+    return RECONNECT_KEEP_SUSPENDED;
+  }
+  return RECONNECT_KEEP_NONE;
+}
+
 export const RECONNECT_REASON_MARKER_OPEN: string = 'marker-open';
+// Legacy token from before 0.0.64: background ticks without an effective task
+// are now decided by the marker/user/cool-down/death gates, so the page no longer
+// emits this reason. Kept so older logs and the closed token set stay readable.
 export const RECONNECT_REASON_NOT_FOREGROUND: string = 'not-foreground';
 export const RECONNECT_REASON_MARKER_CLEAN: string = 'marker-clean';
 // 0.0.17: `stopping` — the onDestroy entry recorded an orderly stop whose final
@@ -257,12 +294,19 @@ export interface ReconnectPolicyState {
 export interface ReconnectInput {
   nowMs: number;
   foreground: boolean;
-  // 0.0.20: a keep-alive continuous task is held right now (the borrowed
-  // DATA_TRANSFER task of NetBirdKeepAlivePolicy, mirrored into the page's policy
-  // state). It is why the 2 s poll keeps running in the background; with it the
-  // foreground gate is relaxed and the record's trigger becomes 'background'.
-  // Every other gate still applies, criterion (7) above all.
+  // 0.0.20: a keep-alive continuous task is held and EFFECTIVE right now (the
+  // borrowed DATA_TRANSFER task of NetBirdKeepAlivePolicy, mirrored into the
+  // page's policy state). It is why the 2 s poll keeps running in the background;
+  // with it the record's trigger becomes 'background'. 0.0.64: it is no longer
+  // the ONLY thing that allows a background attempt — a background tick with no
+  // effective task may still reconnect when the extension is proven dead, and
+  // every gate below, criterion (7) above all, still applies.
   keepAliveActive: boolean;
+  // 0.0.64: the platform marked the held keep-alive task SUSPENDED (the task
+  // still exists, but the app is frozen while backgrounded). Carried as a plain
+  // fact for the keep=... token on the decision record; it does NOT itself
+  // authorize or forbid a reconnect — the death evidence does.
+  keepAliveSuspended: boolean;
   // '' when the marker is absent, empty, corrupt or carries an unknown state.
   markerState: string;
   // The marker's own timestamp in ms; 0 when it is absent/unparseable.
@@ -283,6 +327,9 @@ export interface ReconnectInput {
   // event arrived in this process. Passed in as a plain fact: this module never
   // talks to the platform.
   killedVpnPid: number | null;
+  // The kill record's own occurrence time in ms (0 = the event carried none or
+  // the record is absent): a record older than the marker cannot name its writer.
+  killedVpnAtMs: number;
   // 0.0.59: how long ago the last LIVE status document was seen; 0 = no such
   // evidence in this process (a live document was never observed here). The stale
   // branches use it to treat a long-unupdated extension as dead — the branch with
@@ -432,9 +479,9 @@ function reconnectStale(reason: string, trigger: string, input: ReconnectInput,
 
 export function decideReconnect(state: ReconnectPolicyState,
   input: ReconnectInput): ReconnectDecision {
-  // Where the tick that answered ran. A page that is not visible can only get
-  // here with a keep-alive task held (gate 2 below), which is exactly the
-  // background trigger.
+  // Where the tick that answered ran. The trigger token describes the moment,
+  // not a permission: since 0.0.64 a background tick without an effective
+  // keep-alive task is decided by the same gates as a foreground one.
   const trigger: string = input.foreground
     ? RECONNECT_TRIGGER_FOREGROUND : RECONNECT_TRIGGER_BACKGROUND;
   // (1) Settle the PREVIOUS attempt first: RECONNECT_VERIFY_MS without an active
@@ -447,16 +494,18 @@ export function decideReconnect(state: ReconnectPolicyState,
       RECONNECT_REASON_VERIFY_TIMEOUT, trigger, state.attempts,
       reconnectState(state.attempts, state.lastAttemptAtMs, 0, state.activeSinceMs));
   }
-  // (2) The trigger is the page poll, and the poll is a foreground timer; the
-  //     explicit flag (onPageShow / onPageHide) turns a tick that still slipped
-  //     through while the process was frozen into a no-op instead of a doomed
-  //     background VPN start. 0.0.20: a HELD keep-alive task is the exception —
-  //     it is why the process is still running and the tick still fires, so the
-  //     gate opens for the background exactly as far as the task reaches. Every
-  //     gate below, criterion (7) above all, still has to pass.
-  if (!input.foreground && !input.keepAliveActive) {
-    return skipped(RECONNECT_REASON_NOT_FOREGROUND, trigger, state);
-  }
+  // (2) 0.0.64: NO foreground gate here any more. A background tick without an
+  //     effective keep-alive task used to be refused outright because the poll
+  //     was assumed not to run while the process was frozen — but a task the
+  //     platform marked SUSPENDED does not keep the process running, and the
+  //     page used to report that suspended task as keepAliveActive=true, so this
+  //     gate was answering "the process can run" with a fact that no longer
+  //     meant it. The tick that is asking IS evidence the process is running
+  //     right now. Every remaining gate (the marker, the user's own guards, the
+  //     60 s interval and 3-attempt budget, and above all the death evidence in
+  //     (7)) still has to pass, so a background attempt is made only for a
+  //     tunnel that is proven (or long presumed) dead — never for a live or
+  //     merely suspended-looking extension.
   // (3) The extension's own marker — the ONE fact that separates "the system
   //     reclaimed it" from "the user ended it".
   if (input.markerState === RECONNECT_MARKER_CLEAN) {
@@ -515,7 +564,12 @@ export function decideReconnect(state: ReconnectPolicyState,
   //     (see the branches below) — it never weakens the kill-record path, it only
   //     answers the cases where that record will never arrive or cannot be tied to
   //     the marker's writer.
-  if (input.killedVpnPid === null) {
+  // 查杀记录早于当前 marker ⇒ 不可能属于本写者，视为本写者无记录（不等 300 s）。
+  const killPredatesMarker: boolean = input.killedVpnPid !== null &&
+    input.killedVpnPid !== input.markerPid &&
+    input.killedVpnAtMs > 0 && input.markerAtMs > 0 &&
+    input.killedVpnAtMs < input.markerAtMs;
+  if (input.killedVpnPid === null || killPredatesMarker) {
     // 0.0.59 (B1): no APP_KILLED for the `:vpn` process at all. That alone only
     // says "cannot confirm". If the status document has ALSO been dead for
     // RECONNECT_STALE_CONFIRM_MS, it is no longer a suspension (the device's

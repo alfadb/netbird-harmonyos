@@ -87,6 +87,7 @@ try {
     nowMs: T0,
     foreground: true,
     keepAliveActive: false,
+    keepAliveSuspended: false,
     markerState: 'open',
     markerAtMs: T0 - 60000,
     markerPid: MARKER_PID,
@@ -96,6 +97,7 @@ try {
     configured: true,
     connectFailureAtMs: 0,
     killedVpnPid: MARKER_PID,
+    killedVpnAtMs: 0,
     // 0.0.59: the base fixture is the CONFIRMED-death case, so the stale-document
     // clock is 0 (a live document was just seen) — it is the input of the
     // no-kill-record branch only, checked in its own section below.
@@ -407,15 +409,175 @@ try {
     policy.RECONNECT_REASON_STALE_MISMATCH !== policy.RECONNECT_REASON_MARKER_PID_INVALID &&
     policy.RECONNECT_REASON_STALE_MISMATCH !== policy.RECONNECT_REASON_STALE_UNCONFIRMED);
 
-  // -- foreground only -------------------------------------------------------
-  check('a tick that slips through while the page is hidden never reconnects',
-    decided(fresh(), { foreground: false }).reason === policy.RECONNECT_REASON_NOT_FOREGROUND);
+  // -- 0.0.64 (S3): a kill record OLDER than the marker is not this writer's --
+  // The 2026-12-16 phone report (50285 died without any kill record while the
+  // UI still held 22819's) showed the mismatch branch waiting the full 300 s.
+  // A record that predates the marker cannot name the process that wrote the
+  // marker, so it is the SAME "no record for this writer" case as a null record:
+  // the shorter 180 s silence applies, with the SAME one budget and no new token.
+  const PRIOR_MARKER = T0 - 60000;
+  const oldKill = { killedVpnPid: MARKER_PID + 7, killedVpnAtMs: PRIOR_MARKER - 1 };
+  const oldKillAlmost = decided(fresh(),
+    { ...oldKill, docStaleMs: 179999 });
+  check('a kill record older than the marker + 179.999 s is still kill-record-absent',
+    oldKillAlmost.action === policy.RECONNECT_ACTION_SKIPPED &&
+    oldKillAlmost.reason === policy.RECONNECT_REASON_KILL_RECORD_ABSENT &&
+    oldKillAlmost.attempt === 0 && oldKillAlmost.state.attempts === 0);
+  const oldKillStale = decided(fresh(),
+    { ...oldKill, docStaleMs: 180000 });
+  check('... and at exactly 180 s it takes the no-record stale-unconfirmed start',
+    oldKillStale.action === policy.RECONNECT_ACTION_RECONNECT &&
+    oldKillStale.reason === policy.RECONNECT_REASON_STALE_UNCONFIRMED &&
+    oldKillStale.attempt === 1 && oldKillStale.state.attempts === 1 &&
+    oldKillStale.state.verifyingSinceMs === T0 &&
+    oldKillStale.state.lastAttemptAtMs === T0);
+  // A record NEWER than the marker is still the unreconciled mismatch: 300 s.
+  const laterKill = { killedVpnPid: MARKER_PID + 7, killedVpnAtMs: PRIOR_MARKER + 1 };
+  const laterKillQuiet = decided(fresh(),
+    { ...laterKill, docStaleMs: 299999 });
+  const laterKillStale = decided(fresh(),
+    { ...laterKill, docStaleMs: 300000 });
+  check('a kill record newer than the marker still waits the full 300 s',
+    laterKillQuiet.action === policy.RECONNECT_ACTION_SKIPPED &&
+    laterKillQuiet.reason === policy.RECONNECT_REASON_VPN_PID_MISMATCH &&
+    laterKillStale.reason === policy.RECONNECT_REASON_STALE_MISMATCH &&
+    laterKillStale.attempt === 1);
+  // Unknown kill time or unknown marker time stays on the conservative 300 s path.
+  const noKillTimeQuiet = decided(fresh(),
+    { killedVpnPid: MARKER_PID + 7, killedVpnAtMs: 0, docStaleMs: 180000 });
+  const noKillTimeStale = decided(fresh(),
+    { killedVpnPid: MARKER_PID + 7, killedVpnAtMs: 0, docStaleMs: 300000 });
+  const noMarkerTimeQuiet = decided(fresh(),
+    { killedVpnPid: MARKER_PID + 7, markerAtMs: 0, killedVpnAtMs: T0 - 300000,
+      docStaleMs: 180000 });
+  const noMarkerTimeStale = decided(fresh(),
+    { killedVpnPid: MARKER_PID + 7, markerAtMs: 0, killedVpnAtMs: T0 - 300000,
+      docStaleMs: 300000 });
+  check('an unknown kill/marker time keeps the conservative 300 s mismatch path',
+    noKillTimeQuiet.action === policy.RECONNECT_ACTION_SKIPPED &&
+    noKillTimeQuiet.reason === policy.RECONNECT_REASON_VPN_PID_MISMATCH &&
+    noKillTimeStale.reason === policy.RECONNECT_REASON_STALE_MISMATCH &&
+    noMarkerTimeQuiet.action === policy.RECONNECT_ACTION_SKIPPED &&
+    noMarkerTimeQuiet.reason === policy.RECONNECT_REASON_VPN_PID_MISMATCH &&
+    noMarkerTimeStale.reason === policy.RECONNECT_REASON_STALE_MISMATCH);
+  // A matching pid is still immediate confirmation, whatever the record time.
+  check('a matching pid reconnects immediately at ANY kill-record time',
+    decided(fresh(), { killedVpnPid: MARKER_PID, killedVpnAtMs: PRIOR_MARKER - 1,
+      docStaleMs: 0 }).reason === policy.RECONNECT_REASON_MARKER_OPEN &&
+    decided(fresh(), { killedVpnPid: MARKER_PID, killedVpnAtMs: PRIOR_MARKER + 1,
+      docStaleMs: 0 }).reason === policy.RECONNECT_REASON_MARKER_OPEN &&
+    decided(fresh(), { killedVpnPid: MARKER_PID, killedVpnAtMs: 0,
+      docStaleMs: 0 }).reason === policy.RECONNECT_REASON_MARKER_OPEN);
+  // The old-record path draws from the SAME stale budget and 60 s interval.
+  const prior1 = decided(fresh(), { ...oldKill, docStaleMs: 180000 });
+  const prior2 = decided(policy.reconnectOnStartRejected(prior1.state),
+    { nowMs: T0 + 59999, ...oldKill, docStaleMs: 180000 });
+  const prior2at60 = decided(policy.reconnectOnStartRejected(prior1.state),
+    { nowMs: T0 + 60000, killedVpnPid: null, docStaleMs: 180000 });
+  const prior3 = decided(policy.reconnectOnStartRejected(prior2at60.state),
+    { nowMs: T0 + 120000, ...oldKill, docStaleMs: 180000 });
+  const prior4 = decided(policy.reconnectOnStartRejected(prior3.state),
+    { nowMs: T0 + 180000, killedVpnPid: null, docStaleMs: 180000 });
+  check('the old-record path shares the ONE 3-attempt/60 s stale budget',
+    prior1.reason === policy.RECONNECT_REASON_STALE_UNCONFIRMED && prior1.attempt === 1 &&
+    prior2.reason === policy.RECONNECT_REASON_COOLDOWN &&
+    prior2at60.reason === policy.RECONNECT_REASON_STALE_UNCONFIRMED &&
+    prior2at60.attempt === 2 && prior2at60.state.attempts === 2 &&
+    prior3.reason === policy.RECONNECT_REASON_STALE_UNCONFIRMED &&
+    prior3.attempt === 3 && prior4.action === policy.RECONNECT_ACTION_LIMIT &&
+    prior4.reason === policy.RECONNECT_REASON_ATTEMPT_LIMIT);
 
-  // -- 0.0.20: the background is allowed ONLY while a keep-alive task is held --
-  // The borrowed DATA_TRANSFER task keeps the whole app (UI process included)
-  // running, which is why the 2 s poll still fires in the background. That task is
-  // therefore the ONE fact that opens the foreground gate — and it is a FACT, not
-  // a licence: every gate below (marker, user guards, criterion (7)) still runs.
+  // -- 0.0.64: the background gate is "death proven", not "task held" ---------
+  // A background tick without an effective keep-alive task is no longer refused
+  // solely for that reason: the platform can mark the held task SUSPENDED (or
+  // there can be no task at all) while the process is still alive enough to run
+  // this tick. The marker, user guards, 60 s interval, 3-attempt budget and the
+  // death evidence below still decide. keep=effective behavior is field-by-field
+  // identical to the old one.
+  const backgroundEffective = decided(fresh(),
+    { foreground: false, keepAliveActive: true, keepAliveSuspended: false });
+  const backgroundEffectiveSuspended = decided(fresh(),
+    { foreground: false, keepAliveActive: true, keepAliveSuspended: true });
+  check('keep=effective is field-by-field unchanged by the suspended fact',
+    JSON.stringify(backgroundEffective) === JSON.stringify(backgroundEffectiveSuspended) &&
+    backgroundEffective.action === policy.RECONNECT_ACTION_RECONNECT &&
+    backgroundEffective.reason === policy.RECONNECT_REASON_MARKER_OPEN &&
+    backgroundEffective.trigger === policy.RECONNECT_TRIGGER_BACKGROUND &&
+    backgroundEffective.attempt === 1 &&
+    backgroundEffective.state.attempts === 1 && backgroundEffective.state.verifyingSinceMs === T0);
+  const backgroundSuspended = decided(fresh(),
+    { foreground: false, keepAliveActive: false, keepAliveSuspended: true,
+      killedVpnPid: MARKER_PID });
+  check('background + keep=suspended + matching kill pid: immediate attempt 1',
+    backgroundSuspended.action === policy.RECONNECT_ACTION_RECONNECT &&
+    backgroundSuspended.reason === policy.RECONNECT_REASON_MARKER_OPEN &&
+    backgroundSuspended.trigger === policy.RECONNECT_TRIGGER_BACKGROUND &&
+    backgroundSuspended.attempt === 1 && backgroundSuspended.state.attempts === 1 &&
+    backgroundSuspended.state.verifyingSinceMs === T0);
+  const backgroundNone = decided(fresh(),
+    { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: MARKER_PID });
+  check('background + keep=none + matching kill pid also makes the one attempt',
+    backgroundNone.action === policy.RECONNECT_ACTION_RECONNECT &&
+    backgroundNone.reason === policy.RECONNECT_REASON_MARKER_OPEN &&
+    backgroundNone.trigger === policy.RECONNECT_TRIGGER_BACKGROUND &&
+    backgroundNone.attempt === 1);
+  const backgroundStale = decided(fresh(),
+    { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: null, docStaleMs: 180000 });
+  check('background + keep=none + 180 s stale: stale-unconfirmed, once',
+    backgroundStale.action === policy.RECONNECT_ACTION_RECONNECT &&
+    backgroundStale.reason === policy.RECONNECT_REASON_STALE_UNCONFIRMED &&
+    backgroundStale.trigger === policy.RECONNECT_TRIGGER_BACKGROUND &&
+    backgroundStale.attempt === 1 && backgroundStale.state.attempts === 1 &&
+    backgroundStale.state.verifyingSinceMs === T0);
+  const backgroundNoEvidence = decided(fresh(),
+    { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: null, docStaleMs: 179999 });
+  check('background without an effective task or death evidence still refuses',
+    backgroundNoEvidence.action === policy.RECONNECT_ACTION_SKIPPED &&
+    backgroundNoEvidence.reason === policy.RECONNECT_REASON_KILL_RECORD_ABSENT &&
+    backgroundNoEvidence.attempt === 0);
+  check('the background attempts still respect the marker and the user\u2019s own guards',
+    decided(fresh(), { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: MARKER_PID, markerState: 'clean' }).reason ===
+      policy.RECONNECT_REASON_MARKER_CLEAN &&
+    decided(fresh(), { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: MARKER_PID, markerState: 'stopping' }).reason ===
+      policy.RECONNECT_REASON_MARKER_STOPPING &&
+    decided(fresh(), { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: MARKER_PID, lastUserStopAtMs: T0 - 1000 }).reason ===
+      policy.RECONNECT_REASON_RECENT_STOP &&
+    decided(fresh(), { foreground: false, keepAliveActive: false, keepAliveSuspended: false,
+      killedVpnPid: MARKER_PID, lastLogoutAtMs: T0 - 1000 }).reason ===
+      policy.RECONNECT_REASON_RECENT_LOGOUT);
+  const bgRejected = policy.reconnectOnStartRejected(backgroundSuspended.state);
+  check('the background path keeps the 60 s interval and the 3-attempt budget',
+    decided(bgRejected, { nowMs: T0 + 59999, foreground: false,
+      keepAliveActive: false, keepAliveSuspended: true, killedVpnPid: MARKER_PID }).reason ===
+      policy.RECONNECT_REASON_COOLDOWN);
+  const bgSecond = decided(bgRejected, { nowMs: T0 + 60000, foreground: false,
+    keepAliveActive: false, keepAliveSuspended: true, killedVpnPid: MARKER_PID });
+  const bgThird = decided(policy.reconnectOnStartRejected(bgSecond.state),
+    { nowMs: T0 + 120000, foreground: false, keepAliveActive: false,
+      keepAliveSuspended: true, killedVpnPid: MARKER_PID });
+  const bgFourth = decided(policy.reconnectOnStartRejected(bgThird.state),
+    { nowMs: T0 + 180000, foreground: false, keepAliveActive: false,
+      keepAliveSuspended: true, killedVpnPid: MARKER_PID });
+  check('... and the 4th background attempt is refused at the same limit',
+    bgSecond.attempt === 2 && bgThird.attempt === 3 &&
+    bgFourth.action === policy.RECONNECT_ACTION_LIMIT &&
+    bgFourth.reason === policy.RECONNECT_REASON_ATTEMPT_LIMIT && bgFourth.attempt === 3);
+  check('the keep token names effective/suspended/none with effective winning',
+    policy.RECONNECT_KEEP_EFFECTIVE === 'effective' &&
+    policy.RECONNECT_KEEP_SUSPENDED === 'suspended' &&
+    policy.RECONNECT_KEEP_NONE === 'none' &&
+    policy.reconnectKeepToken(true, false) === 'effective' &&
+    policy.reconnectKeepToken(false, true) === 'suspended' &&
+    policy.reconnectKeepToken(false, false) === 'none' &&
+    policy.reconnectKeepToken(true, true) === 'effective');
+
+  // -- 0.0.20: held-task background behavior and its gates --------------------
   const background = decided(fresh(), { foreground: false, keepAliveActive: true });
   check('a hidden page WITH a kept-alive task reconnects, and says so',
     background.action === policy.RECONNECT_ACTION_RECONNECT &&
@@ -424,11 +586,6 @@ try {
     background.attempt === 1, JSON.stringify(background));
   check('the background attempt is counted and verified like any other',
     background.state.attempts === 1 && background.state.verifyingSinceMs === T0);
-  check('... while a hidden page WITHOUT a task keeps the old refusal',
-    decided(fresh(), { foreground: false, keepAliveActive: false }).action ===
-      policy.RECONNECT_ACTION_SKIPPED &&
-    decided(fresh(), { foreground: false, keepAliveActive: false }).reason ===
-      policy.RECONNECT_REASON_NOT_FOREGROUND);
   check('the held task does NOT bypass the marker gate',
     decided(fresh(), { foreground: false, keepAliveActive: true, markerState: 'clean' }).reason ===
       policy.RECONNECT_REASON_MARKER_CLEAN &&
@@ -597,6 +754,10 @@ try {
   check('the status-lost record keys are on the public field set',
     core.PUBLIC_FIELD_KEYS.indexOf('age_ms') >= 0 &&
     core.PUBLIC_FIELD_KEYS.indexOf('derived') >= 0);
+  // 0.0.64: the auto-reconnect's keep token must survive the diagnostics writer's
+  // allowlist, or the whole ui_auto_reconnect record is dropped on device.
+  check('the keep token is on the public field set',
+    core.PUBLIC_FIELD_KEYS.indexOf('keep') >= 0);
   function method(source: string, name: string): string {
     const hit = new RegExp('^  private (?:async )?' + name + '\\(', 'm').exec(source);
     if (hit === null) { throw new Error('missing method: ' + name); }
@@ -615,7 +776,11 @@ try {
   let rejectStart = false;
   // 0.0.59 (B1): switchable, so the no-kill-record branch can be driven through
   // the REAL page methods exactly like the confirmed-death one below.
-  let killedRecord: any = { pid: MARKER_PID };
+  let killedRecord: any = { pid: MARKER_PID, atMs: T0 - 30000 };
+  // 0.0.64: the page reads the adapter's two read-only facts; the harness drives
+  // them so a background/suspended decision can be exercised end to end.
+  let keepEffective = false;
+  let keepSuspended = false;
   const calls: string[] = [];
   const records: any[] = [];
   const env = { ...policy, ...model, ...statusPolicy, ...core,
@@ -623,6 +788,8 @@ try {
     fs: { accessSync: () => true, readTextSync: () => markerText },
     getContext: () => ({ filesDir: '/fixture' }),
     lastKilledVpnProcess: () => killedRecord,
+    isTaskEffective: () => keepEffective,
+    isTaskSuspended: () => keepSuspended,
     readPublishedStatus: () => doc,
     keepAlivePollGapMs: () => 0, keepAliveResumedAfterGap: () => false,
     keepAliveOnUserConnect: (s: any) => s,
@@ -648,6 +815,7 @@ try {
     '; return Adapter; }')(env);
   function page(): any {
     clock = T0; doc = null; calls.length = 0; records.length = 0;
+    keepEffective = false; keepSuspended = false;
     markerText = core.buildMarker(new Date(T0 - 60000).toISOString(), MARKER_PID, 'vpn', 'open');
     const p = new Adapter();
     Object.assign(p, { requestSent: false, stopSent: false, requestId: 'fixture',
@@ -655,7 +823,7 @@ try {
       connectFailureClass: '', connectFailureAtMs: 0, actionError: '', disconnectNotice: '',
       lastUserStopAtMs: 0, lastLogoutAtMs: 0, lastRestartLegAtMs: 0,
       reconnectState: policy.reconnectInitialState(), reconnectReportedAt: new Map(),
-      lastLiveDocAtMs: 0, statusLostReported: false,
+      lastLiveDocAtMs: 0, firstSeenOpenWithoutDocAtMs: 0, statusLostReported: false,
       lastPollAtMs: 0, pendingResumeReason: '', routeSelectionOpen: false,
       observedPublishedStatus: false, lastLiveState: '', published: null,
       appliedStatusStamp: '', diagActionCount: 0,
@@ -726,6 +894,21 @@ try {
     records.map(r => r.result).join(',') === 'requested,failed' &&
     refused.reconnectState.attemptDispatchedAtMs === 0 &&
     refused.reconnectState.attemptMarkerPid === 0);
+  // 0.0.64: a REAL background page with a suspended task reconnects on a matching
+  // kill record and records keep=suspended on the one diagnostic record.
+  killedRecord = { pid: MARKER_PID, atMs: T0 - 30000 };
+  const suspendedBg = page();
+  keepEffective = false; keepSuspended = true;
+  suspendedBg.pageVisible = false;
+  suspendedBg.pollConnectorStatusPass();
+  await Promise.resolve(); await Promise.resolve();
+  check('REAL background page with a suspended task records keep=suspended and attempt=1',
+    records.length === 1 && records[0].keep === 'suspended' &&
+    records[0].trigger === 'background' && records[0].reason === 'marker-open' &&
+    records[0].result === 'requested' && records[0].count === 1 &&
+    suspendedBg.reconnectState.attempts === 1 &&
+    calls.join(',') === 'auto:requested,ui-connect,platform-start');
+  keepEffective = false; keepSuspended = false;
   // 0.0.59 (B1): the REAL stale path through the REAL page methods. No APP_KILLED
   // in this process, no live document for 180 s, marker still open: the poll's
   // null branch must decide stale-unconfirmed and start DIRECTLY — the platform
@@ -755,7 +938,7 @@ try {
   // 0.0.59 (B1, MISMATCH): the same REAL null-document branch, but the kill record
   // names ANOTHER `:vpn` writer. At 300 s of silence the page must take the
   // stale-mismatch decision and the SAME direct start (no platform stop leg).
-  killedRecord = { pid: MARKER_PID + 7 };
+  killedRecord = { pid: MARKER_PID + 7, atMs: T0 - 30000 };
   const mismatchPage = page();
   mismatchPage.lastLiveDocAtMs = T0 - 300000;
   mismatchPage.pollConnectorStatusPass();
@@ -766,31 +949,108 @@ try {
     !calls.includes('platform-stop') &&
     mismatchPage.reconnectState.attempts === 1 &&
     mismatchPage.reconnectState.verifyingSinceMs === T0);
-  killedRecord = { pid: MARKER_PID + 7 };
+  killedRecord = { pid: MARKER_PID + 7, atMs: T0 - 30000 };
   const mismatchQuiet = page();
   mismatchQuiet.lastLiveDocAtMs = T0 - 299999;
   mismatchQuiet.pollConnectorStatusPass();
   check('REAL mismatch page one ms short of 300 s still skips vpn-pid-mismatch',
     records.map(r => r.reason + ':' + r.result).join(',') === 'vpn-pid-mismatch:skipped' &&
     !calls.includes('platform-start') && mismatchQuiet.reconnectState.attempts === 0);
-  killedRecord = { pid: MARKER_PID };
+  // 0.0.64 (S3): a kill record OLDER than the open marker (50285's report held
+  // 22819's record) is the no-record case: 180 s, direct start, no stop leg.
+  killedRecord = { pid: MARKER_PID + 7, atMs: T0 - 300000 };
+  const priorPage = page();
+  priorPage.lastLiveDocAtMs = T0 - 180000;
+  priorPage.pollConnectorStatusPass();
+  await Promise.resolve(); await Promise.resolve();
+  check('REAL old-record page starts directly with stale-unconfirmed at 180 s',
+    records.map(r => r.reason + ':' + r.result).join(',') === 'stale-unconfirmed:requested' &&
+    calls.join(',') === 'auto:requested,ui-connect,platform-start' &&
+    !calls.includes('platform-stop') &&
+    priorPage.reconnectState.attempts === 1 &&
+    priorPage.reconnectState.verifyingSinceMs === T0);
+  killedRecord = { pid: MARKER_PID + 7, atMs: T0 - 300000 };
+  const priorQuiet = page();
+  priorQuiet.lastLiveDocAtMs = T0 - 179999;
+  priorQuiet.pollConnectorStatusPass();
+  check('REAL old-record page one ms short of 180 s still skips kill-record-absent',
+    records.map(r => r.reason + ':' + r.result).join(',') === 'kill-record-absent:skipped' &&
+    calls.join(',') === 'auto:skipped' && !calls.includes('platform-start') &&
+    priorQuiet.reconnectState.attempts === 0);
+  // 0.0.65: a fresh UI process has lastLiveDocAtMs = 0 (no status document ever
+  // seen), so the poll's age is 0 forever and stale-unconfirmed can never fire.
+  // With no live document the silence clock falls back to the marker's own
+  // timestamp; only a marker with no usable time falls back to first sighting.
+  killedRecord = null;
+  const oldMarkerPage = page();
+  oldMarkerPage.pageVisible = false;
+  markerText = core.buildMarker(new Date(T0 - 300000).toISOString(), MARKER_PID, 'vpn', 'open');
+  oldMarkerPage.pollConnectorStatusPass();
+  await Promise.resolve(); await Promise.resolve();
+  check('REAL old marker + no document + no kill record reconnects at once',
+    records.length === 1 &&
+    records[0].reason === 'stale-unconfirmed' && records[0].result === 'requested' &&
+    records[0].trigger === 'background' && records[0].keep === 'none' &&
+    records[0].count === 1 &&
+    calls.join(',') === 'auto:requested,ui-connect,platform-start' &&
+    !calls.includes('platform-stop') &&
+    oldMarkerPage.reconnectState.attempts === 1 &&
+    oldMarkerPage.reconnectState.verifyingSinceMs === T0);
+  killedRecord = null;
+  const freshMarkerPage = page();
+  freshMarkerPage.pageVisible = false;
+  freshMarkerPage.pollConnectorStatusPass();
+  check('REAL fresh marker + no document still waits as kill-record-absent',
+    records.map(r => r.reason + ':' + r.result).join(',') === 'kill-record-absent:skipped' &&
+    records[0].trigger === 'background' && records[0].keep === 'none' &&
+    calls.join(',') === 'auto:skipped' && !calls.includes('platform-start') &&
+    freshMarkerPage.reconnectState.attempts === 0);
+  killedRecord = null;
+  const untimedPage = page();
+  markerText = core.buildMarker('', MARKER_PID, 'vpn', 'open');
+  untimedPage.pollConnectorStatusPass();
+  check('REAL marker without a timestamp starts the clock at its first sighting',
+    records.map(r => r.reason + ':' + r.result).join(',') === 'kill-record-absent:skipped' &&
+    untimedPage.reconnectState.attempts === 0 &&
+    untimedPage.firstSeenOpenWithoutDocAtMs === T0);
+  clock = T0 + 179999;
+  untimedPage.pollConnectorStatusPass();
+  check('REAL marker without a timestamp + 179.999 s still skips',
+    untimedPage.reconnectState.attempts === 0 && !calls.includes('platform-start'));
+  clock = T0 + 180000;
+  untimedPage.pollConnectorStatusPass();
+  await Promise.resolve(); await Promise.resolve();
+  check('REAL marker without a timestamp + 180 s reconnects as stale-unconfirmed',
+    records.some(r => r.reason === 'stale-unconfirmed' && r.result === 'requested') &&
+    untimedPage.reconnectState.attempts === 1 &&
+    untimedPage.reconnectState.verifyingSinceMs === T0 + 180000 &&
+    calls.includes('platform-start'));
+  killedRecord = null;
+  const docClockPage = page();
+  docClockPage.lastLiveDocAtMs = T0 - 60000;
+  markerText = core.buildMarker(new Date(T0 - 300000).toISOString(), MARKER_PID, 'vpn', 'open');
+  docClockPage.pollConnectorStatusPass();
+  check('REAL a live-document clock still wins over an older marker',
+    records.map(r => r.reason + ':' + r.result).join(',') === 'kill-record-absent:skipped' &&
+    docClockPage.reconnectState.attempts === 0 && calls.join(',') === 'auto:skipped');
+  killedRecord = { pid: MARKER_PID, atMs: T0 - 30000 };
   // 0.0.59 (A2): the REAL latch. Same reason inside the 10-minute window writes
   // nothing; at exactly the window's end the SAME reason is recorded again (the
   // old process-wide Set would have kept it silent forever).
   clock = T0;
   const latchPage = page();
-  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0);
-  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0);
+  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0, 'none');
+  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0, 'none');
   check('REAL the same skip reason is recorded once inside the 10-minute window',
     records.length === 1 && records[0].reason === 'cooldown');
   clock = T0 + 599999;
-  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0);
+  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0, 'none');
   check('REAL ... and still nothing one ms before it ends', records.length === 1);
   clock = T0 + 600000;
-  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0);
+  latchPage.diagAutoReconnectOnce('foreground', 'skipped', 'cooldown', 0, 'none');
   check('REAL at exactly 600 s the same reason is recorded again',
     records.length === 2 && latchPage.reconnectReportedAt.get('cooldown') === T0 + 600000);
-  killedRecord = { pid: MARKER_PID };
+  killedRecord = { pid: MARKER_PID, atMs: T0 - 30000 };
   // The real publication exit adds pid without defeating the existing debounce.
   const vpe = readFileSync(join(ets, 'vpnextensionability', 'NetBirdVpnExtensionAbility.ets'), 'utf8');
   const writerTs = 'class Writer {\n' + method(vpe, 'publishStatusForUi') + '\n}';
@@ -948,13 +1208,20 @@ check('the direct-start flag skips the stop-first leg and adds no start call sit
   // the request-owning half only: the ONE platform call lives in the helper below.
   startBody.slice(0, startBody.indexOf('private startVpnExtension('))
     .indexOf('startVpnExtensionAbility(') < 0);
-check('the page measures the stale clock off the last LIVE document',
+check('the page measures the stale clock off the last LIVE document, else the marker',
   PAGE.indexOf('private lastLiveDocAtMs: number = 0;') >= 0 &&
+  PAGE.indexOf('private firstSeenOpenWithoutDocAtMs: number = 0;') >= 0 &&
   pollBody.indexOf('this.lastLiveDocAtMs = nowMs;') >= 0 &&
+  pollBody.indexOf('this.firstSeenOpenWithoutDocAtMs = 0;') >= 0 &&
   pollBody.indexOf('const docStaleMs: number = this.lastLiveDocAtMs > 0 ? ' +
     'nowMs - this.lastLiveDocAtMs : 0;') >= 0 &&
   nullBranch.indexOf('this.runAutoReconnect(requestInFlight, docStaleMs);') >= 0 &&
-  autoBody.indexOf('docStaleMs: docStaleMs') >= 0);
+  autoBody.indexOf('let effectiveDocStaleMs: number = docStaleMs;') >= 0 &&
+  autoBody.indexOf('if (this.lastLiveDocAtMs <= 0) {') >= 0 &&
+  autoBody.indexOf('this.firstSeenOpenWithoutDocAtMs = Date.now();') >= 0 &&
+  autoBody.indexOf('const staleRefMs: number = markerAtMs > 0') >= 0 &&
+  autoBody.indexOf('? markerAtMs : this.firstSeenOpenWithoutDocAtMs;') >= 0 &&
+  autoBody.indexOf('docStaleMs: effectiveDocStaleMs') >= 0);
 // 0.0.59 (A2): one `ui_status_lost` per loss episode, on the whitelisted scalar
 // keys the existing ui_status_read already uses, emitted before the episode is
 // reset; the per-reason latch is now a 10-minute TIME window.
@@ -977,11 +1244,19 @@ check('the skip latch is a per-reason TIME window, not one record per process',
   onceBody.indexOf('nowMs - lastAtMs < AUTO_RECONNECT_REPORT_INTERVAL_MS') >= 0 &&
   onceBody.indexOf('return;') < onceBody.indexOf('this.reconnectReportedAt.set(reason, nowMs)') &&
   PAGE.indexOf('reconnectReported: Set<string>') < 0);
-// 0.0.20: the ONE fact that opens the foreground gate in the background — the
-// borrowed keep-alive task, mirrored from the adapter into the page's policy state.
-check('the page hands the held keep-alive task to the decision (background trigger)',
-  autoBody.indexOf('keepAliveActive: this.bgKeepAliveState.taskPresent') >= 0 &&
+// 0.0.20/0.0.64: the background decision's keep facts come from the adapter's
+// read-only platform state, never from the page's stale policy mirror.
+check('the page hands the effective and suspended keep-alive facts to the decision',
+  autoBody.indexOf('const keepAliveActive: boolean = isTaskEffective();') >= 0 &&
+  autoBody.indexOf('const keepAliveSuspended: boolean = isTaskSuspended();') >= 0 &&
+  autoBody.indexOf('keepAliveActive: keepAliveActive') >= 0 &&
+  autoBody.indexOf('keepAliveSuspended: keepAliveSuspended') >= 0 &&
+  autoBody.indexOf('bgKeepAliveState.taskPresent') < 0 &&
   PAGE.indexOf("'../vpnextensionability/NetBirdKeepAlivePolicy'") >= 0);
+check('the page imports the adapter read-only facts and the keep token helper',
+  PAGE.indexOf('isTaskEffective, isTaskSuspended') >= 0 &&
+  PAGE.indexOf('reconnectKeepToken') >= 0 &&
+  PAGE.indexOf("'../vpnextensionability/NetBirdKeepAliveService'") >= 0);
 // Criterion (7)'s facts: the marker's pid AND the UI process's own kill record.
 check('the page reads the marker pid that criterion (7) compares against',
   autoBody.indexOf('marker.pid') >= 0 && autoBody.indexOf('markerPid') >= 0 &&
@@ -1026,7 +1301,19 @@ check('the decision records ONE safe diagnostic event on the public key set',
   diagBody.indexOf("fields['trigger'] = trigger;") >= 0 &&
   diagBody.indexOf("fields['result']") >= 0 &&
   diagBody.indexOf("fields['reason']") >= 0 && diagBody.indexOf("fields['count']") >= 0 &&
+  diagBody.indexOf("fields['keep'] = keep;") >= 0 &&
   autoBody.indexOf('this.diagAutoReconnect(decision.trigger,') >= 0);
+check('a platform start failure is logged with its own code and the keep token',
+  startBody.indexOf('platform-start-failed code=%{public}s') >= 0 &&
+  startBody.indexOf('reconnectOnStartRejected(this.reconnectState)') >= 0 &&
+  startBody.indexOf('reconnectKeepToken(isTaskEffective(), isTaskSuspended())') >= 0);
+// 0.0.64: the keep-alive suspend state is part of the keep-alive policy's facts,
+// and the suspended task is not requested a second time (the adapter's state
+// machine is checked in run-keep-alive.mts).
+check('the page hands the suspended task fact to the keep-alive policy',
+  sliceFrom(PAGE, 'private syncKeepAlive(status: PublishedStatus | null): void {',
+    'private stopKeepAliveNow(reason: string): void {')
+    .indexOf('taskSuspended: isTaskSuspended()') >= 0);
 
 console.log(`${passed} passed, ${failed} failed`);
 if (failed > 0) { process.exitCode = 1; }

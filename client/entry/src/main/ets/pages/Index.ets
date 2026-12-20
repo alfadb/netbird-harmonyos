@@ -35,7 +35,7 @@ import { ReconnectDecision, ReconnectInput, ReconnectPolicyState,
   RECONNECT_RESULT_FAILED, RECONNECT_RESULT_LIMIT, RECONNECT_RESULT_RECONNECTED,
   RECONNECT_RESULT_REQUESTED, RECONNECT_RESULT_SKIPPED,
   RECONNECT_TRIGGER_BACKGROUND, RECONNECT_TRIGGER_FOREGROUND,
-  decideReconnect, reconnectInitialState, reconnectOnActive,
+  decideReconnect, reconnectInitialState, reconnectKeepToken, reconnectOnActive,
   reconnectOnStartRejected, reconnectStatusMatchesAttempt,
   reconnectWithAttemptMarker } from '../vpnextensionability/NetBirdReconnectPolicy';
 // 2026-10-08 自动重连判据⑦: the ONE proof that the extension process really is
@@ -148,8 +148,8 @@ import { KeepAliveCancelEvent, KeepAliveDecision, KeepAliveFacts, KeepAlivePolic
   keepAliveOnUserStop, keepAliveUserStopRecent, keepAliveWithTask, keepAlivePollGapMs,
   keepAliveResumedAfterGap,
   shouldRefresh } from '../vpnextensionability/NetBirdKeepAlivePolicy';
-import { keepAliveTaskPresent, refreshKeepAlive, refreshKeepAliveText,
-  setKeepAliveResumeListener, startKeepAlive,
+import { isTaskEffective, isTaskSuspended, keepAliveTaskPresent, refreshKeepAlive,
+  refreshKeepAliveText, setKeepAliveResumeListener, startKeepAlive,
   stopKeepAlive, takeKeepAliveCancels } from '../vpnextensionability/NetBirdKeepAliveService';
 import { KEEP_ALIVE_DEFAULT_ENABLED, loadKeepAliveEnabled,
   saveKeepAliveEnabled } from '../vpnextensionability/NetBirdKeepAliveStore';
@@ -1929,8 +1929,11 @@ struct Index {
   // Foreground latch for the SAME feature: the poll is a page timer, so it does
   // not run while the page is hidden — 0.0.20: unless the borrowed keep-alive task
   // keeps the whole app running, which the pure policy receives as
-  // `keepAliveActive` (a held task is the ONE thing that opens the gate in the
-  // background; every other criterion still has to pass).
+  // `keepAliveActive`. 0.0.64: a held task can be SUSPENDED by the platform (the
+  // task exists but the app is frozen in the background), so the page now hands
+  // over the EFFECTIVE fact (task present AND not suspended); a background tick
+  // without an effective task is still decided by the death evidence and the
+  // other gates, not refused up front.
   private pageVisible: boolean = false;
   // 0.0.20: the tunnel was seen ACTIVE at least once in this process, and the
   // moment it was last seen leaving the active states (0 = never). The keep-alive
@@ -1968,6 +1971,9 @@ struct Index {
   // 它是 B1「到底多久没有活文档了」唯一还能用的时钟；每见到一份活文档就刷新成这一拍的
   // nowMs（同一份文档的重复拍也算：活文档就是活文档）。
   private lastLiveDocAtMs: number = 0;
+  // 0.0.65: 本进程第一次观察到「marker 为 open 且没有活状态文档」的时刻（0 = 尚未观察到）。
+  // 没有活文档且 marker 自身也读不出时间时，它是沉默时长的最后参考点。
+  private firstSeenOpenWithoutDocAtMs: number = 0;
   // 0.0.59（A2）: 本次「状态文档丢失」episode 是否已经记过一条 ui_status_lost。
   // 活文档回来即复位，所以同一个 episode 只留一条记录，跨 episode 不会互相吞。
   private statusLostReported: boolean = false;
@@ -2360,6 +2366,8 @@ struct Index {
       // （和 ui_status_read 的读侧记录同一组公开键，见 diagStatusRead）；活文档回来才复位。
       // 0.0.59（B1）: 同一个 docStaleMs 也是「无 APP_KILLED 时把长期不更新的扩展按已死
       // 处理」的唯一输入，所以只在没有活文档的这一拍算一次。
+      // 0.0.65: lastLiveDocAtMs=0 时这里为 0；runAutoReconnect 在没有活文档的
+      // 情况下会用 marker 时间（或首次观察到 marker open 且无文档的时刻）补出真实沉默时长。
       const docStaleMs: number = this.lastLiveDocAtMs > 0 ? nowMs - this.lastLiveDocAtMs : 0;
       if (this.observedPublishedStatus && vpnActiveState(this.lastLiveState) &&
         !this.statusLostReported) {
@@ -2419,6 +2427,7 @@ struct Index {
     // 之后 B1 用它算「多久没有活文档」；同时结束上一个丢失 episode（A2 的 ui_status_lost
     // 每个 episode 只记一条）。
     this.lastLiveDocAtMs = nowMs;
+    this.firstSeenOpenWithoutDocAtMs = 0;
     this.statusLostReported = false;
     // Verification has its own clock and must run even for an unchanged document.
     // A fresh report from the reclaimed writer cannot settle the new attempt.
@@ -2430,7 +2439,8 @@ struct Index {
         this.diagAutoReconnect(this.pageVisible
           ? RECONNECT_TRIGGER_FOREGROUND : RECONNECT_TRIGGER_BACKGROUND,
           RECONNECT_RESULT_RECONNECTED, RECONNECT_REASON_MARKER_OPEN,
-          this.reconnectState.attempts);
+          this.reconnectState.attempts,
+          reconnectKeepToken(isTaskEffective(), isTaskSuspended()));
       }
     } else if (this.reconnectState.verifyingSinceMs > 0) {
       // Keep the 30 s failure verdict reachable for old or non-active reports.
@@ -2641,19 +2651,44 @@ struct Index {
       markerAtMs = 0;
       markerPid = 0;
     }
+    // 0.0.65: a fresh UI process has no live document yet (lastLiveDocAtMs = 0), so
+    // the poll's docStaleMs is 0 forever and stale-unconfirmed can never fire. With
+    // no live document the silence clock falls back to the marker's own timestamp,
+    // and only when that is unusable to the first tick this page saw "marker open,
+    // no document". A non-open marker clears that first sighting.
+    let effectiveDocStaleMs: number = docStaleMs;
+    if (this.lastLiveDocAtMs <= 0) {
+      if (markerState === RECONNECT_MARKER_OPEN) {
+        if (this.firstSeenOpenWithoutDocAtMs <= 0) {
+          this.firstSeenOpenWithoutDocAtMs = Date.now();
+        }
+      } else {
+        this.firstSeenOpenWithoutDocAtMs = 0;
+      }
+      const staleRefMs: number = markerAtMs > 0
+        ? markerAtMs : this.firstSeenOpenWithoutDocAtMs;
+      effectiveDocStaleMs = staleRefMs > 0 ? Date.now() - staleRefMs : 0;
+    }
     // Criterion ⑦: the platform's own verdict on this app's `:vpn` process, as
     // this UI process received it (APP_KILLED is delivered on the next launch).
     // null = no such event in this process = not confirmed dead.
     const killedVpn: ProcessExitRecord | null = lastKilledVpnProcess();
+    // 0.0.64: the adapter owns the platform state. A task the platform marked
+    // SUSPENDED still exists, but the app is frozen while backgrounded — it is
+    // NOT evidence that this process can run. The policy gets both facts and the
+    // record carries keep=effective|suspended|none.
+    const keepAliveActive: boolean = isTaskEffective();
+    const keepAliveSuspended: boolean = isTaskSuspended();
+    const keepToken: string = reconnectKeepToken(keepAliveActive, keepAliveSuspended);
     const facts: ReconnectInput = {
       nowMs: Date.now(),
       foreground: this.pageVisible,
       // 0.0.20: a held keep-alive task is the fact that lets a BACKGROUND tick ask
-      // at all (the pure policy opens gate (2) for it and records
-      // trigger=background). The adapter owns "a task exists right now"; the page
-      // mirrors it into this policy state every tick, so the value read here is
-      // the same fact the keep-alive decision just used.
-      keepAliveActive: this.bgKeepAliveState.taskPresent,
+      // at all. 0.0.64: only an EFFECTIVE task (present AND not suspended) counts;
+      // a suspended task is not "the process can run". The policy no longer
+      // refuses a background tick solely because this is false.
+      keepAliveActive: keepAliveActive,
+      keepAliveSuspended: keepAliveSuspended,
       markerState: markerState,
       markerAtMs: markerAtMs,
       markerPid: markerPid,
@@ -2663,9 +2698,12 @@ struct Index {
       configured: this.configured,
       connectFailureAtMs: this.connectFailureAtMs,
       killedVpnPid: killedVpn === null ? null : killedVpn.pid,
+      // 查杀记录自己的发生时间（ms）；没有记录或事件不带时间时为 0。
+      killedVpnAtMs: killedVpn === null ? 0 : killedVpn.atMs,
       // 0.0.59（B1）: 本拍距最后一份活文档多久（0 = 本进程从未见过活文档）。它只在
       // 「本进程没有 APP_KILLED」时被策略使用：>= 180 s 即视为扩展已死、直接启动。
-      docStaleMs: docStaleMs
+      // 0.0.65: 从未见过活文档时，effectiveDocStaleMs 已回退到 marker / 首次观察时刻。
+      docStaleMs: effectiveDocStaleMs
     };
     const decision: ReconnectDecision = decideReconnect(this.reconnectState, facts);
     this.reconnectState = decision.state;
@@ -2673,11 +2711,11 @@ struct Index {
       // Dispatch is a request, not proof of an active extension. The matching
       // status branch records reconnected once this attempt is verified.
       this.diagAutoReconnect(decision.trigger, RECONNECT_RESULT_REQUESTED,
-        decision.reason, decision.attempt);
+        decision.reason, decision.attempt, keepToken);
       hilog.warn(DOMAIN, TAG,
         'UI_AUTO_RECONNECT|trigger=%{public}s|reason=%{public}s|attempt=%{public}d' +
-        '|note=extension-reclaimed',
-        decision.trigger, decision.reason, decision.attempt);
+        '|keep=%{public}s|note=extension-reclaimed',
+        decision.trigger, decision.reason, decision.attempt, keepToken);
       // The SAME single start path the button uses: requestStart() owns the one
       // extension-start call site in this file and its own diagnostic action
       // record, so the automatic retry adds no second way to start the VPN. The
@@ -2708,34 +2746,37 @@ struct Index {
     }
     if (decision.action === RECONNECT_ACTION_VERIFY_FAILED) {
       this.diagAutoReconnectOnce(decision.trigger, RECONNECT_RESULT_FAILED,
-        decision.reason, decision.attempt);
+        decision.reason, decision.attempt, keepToken);
       hilog.warn(DOMAIN, TAG,
         'UI_AUTO_RECONNECT_FAILED|trigger=%{public}s|reason=%{public}s|attempt=%{public}d' +
-        '|note=no-active-document',
-        decision.trigger, decision.reason, decision.attempt);
+        '|keep=%{public}s|note=no-active-document',
+        decision.trigger, decision.reason, decision.attempt, keepToken);
       return;
     }
     if (decision.action === RECONNECT_ACTION_LIMIT) {
       this.diagAutoReconnectOnce(decision.trigger, RECONNECT_RESULT_LIMIT,
-        decision.reason, decision.attempt);
+        decision.reason, decision.attempt, keepToken);
       return;
     }
     this.diagAutoReconnectOnce(decision.trigger, RECONNECT_RESULT_SKIPPED,
-      decision.reason, decision.attempt);
+      decision.reason, decision.attempt, keepToken);
   }
 
   // The ONE diagnostic-record exit of the auto-reconnect: a closed-set trigger,
-  // result and reason token plus the attempt count. No marker text, no path, no
-  // URL, no credential, no free-form message. A `reason` that is not one of the
-  // policy's tokens carries the platform's own numeric error code of a refused
-  // start (or 'none' when it gave none) — a number is not free text.
+  // result and reason token plus the attempt count and — since 0.0.64 — the
+  // keep-alive fact (effective | suspended | none) at the moment of the decision.
+  // No marker text, no path, no URL, no credential, no free-form message. A
+  // `reason` that is not one of the policy's tokens carries the platform's own
+  // numeric error code of a refused start (or 'none' when it gave none) — a
+  // number is not free text.
   private diagAutoReconnect(trigger: string, result: string, reason: string,
-    count: number): void {
+    count: number, keep: string): void {
     const fields: DiagFields = {};
     fields['trigger'] = trigger;
     fields['result'] = result;
     fields['reason'] = reason;
     fields['count'] = count;
+    fields['keep'] = keep;
     event('ui_auto_reconnect', fields);
   }
 
@@ -2746,14 +2787,14 @@ struct Index {
   // made those later episodes invisible. One record per reason per
   // AUTO_RECONNECT_REPORT_INTERVAL_MS (10 min) still keeps the log bounded.
   private diagAutoReconnectOnce(trigger: string, result: string, reason: string,
-    count: number): void {
+    count: number, keep: string): void {
     const nowMs: number = Date.now();
     const lastAtMs: number = this.reconnectReportedAt.get(reason) ?? 0;
     if (lastAtMs > 0 && nowMs - lastAtMs < AUTO_RECONNECT_REPORT_INTERVAL_MS) {
       return;
     }
     this.reconnectReportedAt.set(reason, nowMs);
-    this.diagAutoReconnect(trigger, result, reason, count);
+    this.diagAutoReconnect(trigger, result, reason, count, keep);
   }
 
   // ---------------------------------------------------------------------------
@@ -2815,6 +2856,10 @@ struct Index {
       // The page's VPN start is out and no live tunnel exists yet: the task is
       // asked for only once there is a tunnel to keep alive.
       startInFlight: this.requestSent && !vpnActive,
+      // 0.0.64: the platform marked the held task SUSPENDED (it exists but is
+      // not effective while backgrounded). The pure policy returns NONE with its
+      // own `task-suspended` token — never a second request.
+      taskSuspended: isTaskSuspended(),
       // 0.0.20: how long ago the tunnel went inactive (0 = never seen active), and
       // whether the automatic reconnect has already spent its attempt budget —
       // both are facts of OTHER state machines, handed over as-is.
@@ -4852,6 +4897,10 @@ struct Index {
       this.clearPendingAction();
       hilog.error(DOMAIN, TAG, 'UI_START_REJECTED|bundle=%{public}s|code=%{public}s|requestId=%{public}s',
         BUNDLE_NAME, code, this.requestId);
+      // 0.0.64: the platform's own refusal, in one grep-able line. The callback
+      // already owns the error code; the existing cool-down / attempt budget
+      // (reconnectOnStartRejected below) is what prevents a tight retry loop.
+      hilog.warn(DOMAIN, TAG, 'platform-start-failed code=%{public}s', code);
       this.requestId = `ui-${Date.now()}`;
       // 0.0.20: the automatic reconnect's start was refused by the platform (this is
       // the background case the device has not yet answered: whether the system
@@ -4866,7 +4915,8 @@ struct Index {
         this.reconnectState = reconnectOnStartRejected(this.reconnectState);
         this.diagAutoReconnect(this.pageVisible
           ? RECONNECT_TRIGGER_FOREGROUND : RECONNECT_TRIGGER_BACKGROUND,
-          RECONNECT_RESULT_FAILED, code, this.reconnectState.attempts);
+          RECONNECT_RESULT_FAILED, code, this.reconnectState.attempts,
+          reconnectKeepToken(isTaskEffective(), isTaskSuspended()));
       }
     });
   }

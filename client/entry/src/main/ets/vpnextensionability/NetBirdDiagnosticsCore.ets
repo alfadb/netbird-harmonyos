@@ -464,8 +464,8 @@ export function isSystemEventLine(line: string): boolean {
 
 // Keys a caller may attach to a public event. Everything else is dropped.
 export const PUBLIC_FIELD_KEYS: string[] = [
-  'bytes', 'code', 'count', 'detail', 'from', 'gen', 'iface', 'index', 'kind',
-  'level', 'mode', 'ms', 'net', 'ok', 'peer', 'phase', 'proto', 'reason',
+  'bytes', 'code', 'count', 'detail', 'from', 'gen', 'iface', 'index', 'keep',
+  'kind', 'level', 'mode', 'ms', 'net', 'ok', 'peer', 'phase', 'proto', 'reason',
   'result', 'role', 'route', 'seq', 'stage', 'state', 'to', 'trigger',
   // 006 native resource snapshot (event `native_resource_sample`): the scalar
   // leaves of connector_resource_status() the shell samples ONCE per 60 s.
@@ -521,8 +521,8 @@ export const PUBLIC_FIELD_KEYS: string[] = [
 // Public keys plus the runtime's own keys (memory readings, the every-10th
 // mem_detail readings, /proc resource readings, marker provenance, drops).
 export const INTERNAL_FIELD_KEYS: string[] = [
-  'bytes', 'code', 'count', 'detail', 'from', 'gen', 'iface', 'index', 'kind',
-  'level', 'mode', 'ms', 'net', 'ok', 'peer', 'phase', 'proto', 'reason',
+  'bytes', 'code', 'count', 'detail', 'from', 'gen', 'iface', 'index', 'keep',
+  'kind', 'level', 'mode', 'ms', 'net', 'ok', 'peer', 'phase', 'proto', 'reason',
   'result', 'role', 'route', 'seq', 'stage', 'state', 'to', 'trigger',
   'dropped', 'heap_kb', 'prev_pid', 'prev_state', 'prev_ts', 'rss_kb',
   'swap_kb', 'sys_avail_kb',

@@ -169,6 +169,12 @@ export const KEEP_ALIVE_REASON_RECONNECT_GAVE_UP: string = 'reconnect-gave-up';
 export const KEEP_ALIVE_REASON_SESSION_STOPPED: string = 'session-stopped';
 export const KEEP_ALIVE_REASON_SUPPRESSED: string = 'suppressed';
 export const KEEP_ALIVE_REASON_TASK_PRESENT: string = 'task-present';
+// 0.0.64: the platform marked the held task SUSPENDED (continuousTaskSuspend,
+// suspendState=true). The task still exists but is NOT effective while the app
+// is in the background; requesting a second one would be a duplicate request and
+// is forbidden by the platform's own guidance. The platform activates the same
+// task on return to the foreground or cancels it after repeated failures.
+export const KEEP_ALIVE_REASON_TASK_SUSPENDED: string = 'task-suspended';
 export const KEEP_ALIVE_REASON_VPN_STARTING: string = 'vpn-starting';
 export const KEEP_ALIVE_REASON_START_IN_FLIGHT: string = 'start-in-flight';
 export const KEEP_ALIVE_REASON_ATTEMPT_LIMIT: string = 'attempt-limit';
@@ -316,6 +322,12 @@ export interface KeepAliveFacts {
   // borrowed task has to survive (see the 0.0.28 note at the top of this file).
   // The page owns the latch; this module only consumes it as a fact.
   intentOn: boolean;
+  // 0.0.64: the platform marked the held task SUSPENDED (continuousTaskSuspend,
+  // suspendState=true). The task still exists, so a second request would be a
+  // duplicate; the suspended branch below returns NONE with its own token. The
+  // platform activates the task on foreground or cancels it after repeated
+  // consistency failures (the cancel path keeps the existing bounded retry).
+  taskSuspended: boolean;
   // The page just asked for a disconnect: a stop request is in flight, or the
   // resolved one is younger than the page's 8 s user-stop guard.
   userStopRecent: boolean;
@@ -474,8 +486,16 @@ export function decideKeepAlive(state: KeepAlivePolicyState,
   if (state.suppressedForSession) {
     return keepAliveNone(state, KEEP_ALIVE_REASON_SUPPRESSED);
   }
-  // (4) Already held / a tunnel that is still coming up / a task the adapter is
-  //     still creating: asking again would stack requests.
+  // (4a) The platform marked the held task SUSPENDED (it detected no matching
+  //      business). The task still exists: asking again would stack requests and
+  //      is explicitly not what the platform's suspend contract asks for. The
+  //      platform will activate the same task on return to the foreground, or
+  //      cancel it after repeated consistency failures.
+  if (facts.taskSuspended) {
+    return keepAliveNone(state, KEEP_ALIVE_REASON_TASK_SUSPENDED);
+  }
+  // (4b) Already held / a tunnel that is still coming up / a task the adapter is
+  //      still creating: asking again would stack requests.
   if (state.taskPresent) {
     return keepAliveNone(state, KEEP_ALIVE_REASON_TASK_PRESENT);
   }
