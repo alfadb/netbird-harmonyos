@@ -4,8 +4,8 @@ use crate::{
     dns_resolver::{error_response, fit_udp_response, DnsDecision, DnsResolverSnapshot},
     dns_transport::{DnsProtocol, DnsRequest, DnsTransport},
     dns_upstream::{
-        race_staggered, stagger_share, DnsUpstream, DnsUpstreamError, EXCHANGE_TIMEOUT,
-        GROUP_DEADLINE,
+        race_staggered, stagger_share, DnsUpstream, DnsUpstreamError, UpstreamOrder,
+        EXCHANGE_TIMEOUT, GROUP_DEADLINE,
     },
     socket_supply::SocketSupply,
 };
@@ -250,7 +250,10 @@ impl DnsRuntime {
     }
     /// New requests use this snapshot; in-flight tasks retain their old Arc.
     pub fn update(&self, snapshot: Arc<DnsResolverSnapshot>) {
-        self.handle.queues.lock().unwrap().snapshot = snapshot;
+        let mut queues = self.handle.queues.lock().unwrap();
+        snapshot.inherit_order_from(&queues.snapshot);
+        queues.snapshot = snapshot;
+        drop(queues);
         self.handle.notify.notify_one();
     }
     /// Reliable control, independent of data queue capacity. Also resets when the
@@ -477,13 +480,29 @@ async fn execute(
                 if server_groups.is_empty() && !servers.is_empty() {
                     server_groups.push(servers);
                 }
+                let order = snapshot.upstream_order();
                 let wire =
-                    match race_groups(supply.clone(), server_groups, &query, tcp, summaries.clone())
-                        .await
+                    match race_groups(
+                        supply.clone(),
+                        server_groups,
+                        &query,
+                        tcp,
+                        summaries.clone(),
+                        order,
+                    )
+                    .await
                     {
                         Some(wire) => wire,
                         None if allow_physical_fallback => {
-                            physical(supply.clone(), runtime_ip, &query, tcp, summaries.clone()).await?
+                            physical(
+                                supply.clone(),
+                                runtime_ip,
+                                &query,
+                                tcp,
+                                summaries.clone(),
+                                snapshot.physical_order(),
+                            )
+                            .await?
                         }
                         None => return None,
                     };
@@ -575,6 +594,7 @@ async fn physical(
     query: &[u8],
     tcp: bool,
     summaries: Arc<Mutex<GroupSummaries>>,
+    order: Arc<Mutex<UpstreamOrder>>,
 ) -> Option<Vec<u8>> {
     let servers = supply
         .dns_servers()
@@ -582,7 +602,7 @@ async fn physical(
         .filter(|ip| *ip != runtime_ip)
         .map(|ip| SocketAddr::from((ip, 53)))
         .collect();
-    race_groups(supply, vec![servers], query, tcp, summaries).await
+    race_groups(supply, vec![servers], query, tcp, summaries, order).await
 }
 
 // ---------------------------------------------------------------------------
@@ -623,9 +643,19 @@ enum MemberOutcome<T> {
     Answer(T),
     /// The exchange's own 4 s bound elapsed (`DnsUpstreamError::Timeout`).
     Timeout,
-    /// Every other failure: a SERVFAIL/REFUSED rcode (`query_member` already
-    /// treats it as "try the next member") or a transport error.
+    /// A plain retryable rcode, SERVFAIL/REFUSED without EDE Prohibited:
+    /// failover happens, but the order is kept (Official upstream.go:571-576
+    /// @a417181c, #8813).
     Servfail,
+    /// The protected socket could not be supplied or the query was rejected
+    /// before sending: this is our own path, not an upstream failure. Failover
+    /// continues, but the order is kept.
+    Local,
+    /// A transport error before the exchange bound: failover and demotion.
+    Transport,
+    /// A retryable rcode carrying EDNS Extended Error Code 18 (Prohibited):
+    /// failover and demotion (Official upstream.go:571-576 @a417181c, #8813).
+    Prohibited,
 }
 
 impl<T> MemberOutcome<T> {
@@ -634,7 +664,7 @@ impl<T> MemberOutcome<T> {
         match self {
             Self::Answer(_) => "ok",
             Self::Timeout => "timeout",
-            Self::Servfail => "servfail",
+            Self::Servfail | Self::Local | Self::Transport | Self::Prohibited => "servfail",
         }
     }
 
@@ -642,8 +672,14 @@ impl<T> MemberOutcome<T> {
     fn answer(self) -> Option<T> {
         match self {
             Self::Answer(value) => Some(value),
-            Self::Timeout | Self::Servfail => None,
+            Self::Timeout | Self::Servfail | Self::Local | Self::Transport | Self::Prohibited => None,
         }
+    }
+
+    /// Whether this member's failure moves it to the end of its group. A valid
+    /// answer is never a failure; plain SERVFAIL/REFUSED keep the order.
+    fn demote(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Transport | Self::Prohibited)
     }
 }
 
@@ -760,6 +796,12 @@ struct MemberRecord {
     started_at_ms: u128,
     result: &'static str,
     elapsed_ms: u128,
+    /// Completion order inside the race: completed attempts first (in the
+    /// order they finished), then unanswered members in start order — the
+    /// order failures are reported and demoted (Official upstream.go:456-483).
+    order: usize,
+    /// Failure category that moves this member to the end of the group.
+    demote: bool,
 }
 
 /// The members of ONE group's race. Every started member ends with exactly one
@@ -784,12 +826,15 @@ impl GroupMembers {
         started_at_ms: u128,
         result: &'static str,
         elapsed_ms: u128,
+        demote: bool,
     ) {
         self.records.push(MemberRecord {
             member,
             started_at_ms,
             result,
             elapsed_ms,
+            order: self.records.len(),
+            demote,
         });
     }
 
@@ -802,6 +847,8 @@ impl GroupMembers {
                     started_at_ms: *started_at_ms,
                     result: "cancelled",
                     elapsed_ms: total_ms.saturating_sub(*started_at_ms),
+                    order: self.records.len(),
+                    demote: false,
                 });
             }
         }
@@ -968,17 +1015,81 @@ where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = MemberOutcome<T>> + Send + 'static,
 {
+    race_observed_inner(
+        group, name, qtype, len, deadline, summaries, None, attempt,
+    )
+    .await
+}
+
+/// The production group race: apply the group's learned start order before the
+/// race and record which members proved bad while another one answered
+/// (Official upstream.go:390-523 @a417181c, #8813). Only a group of more than
+/// one member can demote, and only when some member produced a usable answer.
+async fn race_observed_group<T, F, Fut>(
+    group: usize,
+    name: &str,
+    qtype: &str,
+    order: Arc<Mutex<UpstreamOrder>>,
+    servers: Vec<SocketAddr>,
+    deadline: Duration,
+    summaries: Arc<Mutex<GroupSummaries>>,
+    mut attempt: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = MemberOutcome<T>> + Send + 'static,
+{
+    // Never hold the order lock across an await.
+    let ordered = Arc::new(order.lock().unwrap().order(&servers));
+    let len = ordered.len();
+    let group_key = Arc::new(servers);
+    let members = ordered.clone();
+    race_observed_inner(
+        group,
+        name,
+        qtype,
+        len,
+        deadline,
+        summaries,
+        Some((order, group_key, ordered)),
+        move |idx| attempt(members[idx]),
+    )
+    .await
+}
+
+async fn race_observed_inner<T, F, Fut>(
+    group: usize,
+    name: &str,
+    qtype: &str,
+    len: usize,
+    deadline: Duration,
+    summaries: Arc<Mutex<GroupSummaries>>,
+    demotion: Option<(
+        Arc<Mutex<UpstreamOrder>>,
+        Arc<Vec<SocketAddr>>,
+        Arc<Vec<SocketAddr>>,
+    )>,
+    mut attempt: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = MemberOutcome<T>> + Send + 'static,
+{
     let started = tokio::time::Instant::now();
     // Official upstream.go:407-425 tryRace: a lone member has no group race, so
     // nothing is staggered and only its own exchange bound applies.
     let stagger = if len <= 1 { Duration::ZERO } else { stagger_share(len, deadline) };
     let collected = Arc::new(Mutex::new(GroupMembers::default()));
-    let mut attempt = attempt;
     let (answer, winner) = if len == 1 {
         collected.lock().unwrap().started(0, 0);
         let outcome = attempt(0).await;
         let elapsed_ms = started.elapsed().as_millis();
-        collected.lock().unwrap().finished(0, 0, outcome.token(), elapsed_ms);
+        collected
+            .lock()
+            .unwrap()
+            .finished(0, 0, outcome.token(), elapsed_ms, outcome.demote());
         (outcome.answer(), Some(0))
     } else {
         // The attempt's payload carries its own index, so the winning member is
@@ -997,7 +1108,13 @@ where
                 collected
                     .lock()
                     .unwrap()
-                    .finished(idx, started_at_ms, outcome.token(), elapsed_ms);
+                    .finished(
+                        idx,
+                        started_at_ms,
+                        outcome.token(),
+                        elapsed_ms,
+                        outcome.demote(),
+                    );
                 outcome.answer().map(|value| (idx, value))
             }
         })
@@ -1018,6 +1135,28 @@ where
         "all-failed"
     };
     let members = std::mem::take(&mut *collected.lock().unwrap()).complete(total_ms);
+    if answer.is_some() && len > 1 {
+        if let Some((order, group_key, ordered)) = &demotion {
+            // Official upstream.go:456-483: every demotable failure of this
+            // race, plus the members still unanswered after at least one
+            // stagger share, move to the end in failure-report order. A member
+            // that answered, or a plain SERVFAIL/REFUSED, stays where it is.
+            let stagger_ms = stagger.as_millis();
+            let mut failed: Vec<(usize, SocketAddr)> = members
+                .iter()
+                .filter(|member| {
+                    member.demote
+                        || (member.result == "cancelled" && member.elapsed_ms >= stagger_ms)
+                })
+                .map(|member| (member.order, ordered[member.member]))
+                .collect();
+            failed.sort_by_key(|(completed, _)| *completed);
+            let mut order = order.lock().unwrap();
+            for (_, upstream) in failed {
+                order.demote(group_key.as_slice(), upstream);
+            }
+        }
+    }
     let detailed = total_ms >= GROUP_SLOW_MS
         || verdict != "first-win"
         || members.iter().any(|member| member.result != "ok");
@@ -1060,6 +1199,7 @@ async fn race_groups(
     query: &[u8],
     tcp: bool,
     summaries: Arc<Mutex<GroupSummaries>>,
+    order: Arc<Mutex<UpstreamOrder>>,
 ) -> Option<Vec<u8>> {
     let mut tasks = JoinSet::new();
     let (name, qtype) = query_question(query);
@@ -1067,12 +1207,13 @@ async fn race_groups(
         let query = query.to_vec();
         let supply = supply.clone();
         let summaries = summaries.clone();
+        let order = order.clone();
         let name = name.clone();
         let qtype = qtype.clone();
         // `group=` in every observation line is this index: groups of one
         // request race concurrently, so the index is what joins their lines.
         tasks.spawn(async move {
-            race_group(index, supply, group, query, tcp, summaries, name, qtype).await
+            race_group(index, supply, group, query, tcp, summaries, order, name, qtype).await
         });
     }
     while let Some(result) = tasks.join_next().await {
@@ -1092,6 +1233,7 @@ async fn race_group(
     query: Vec<u8>,
     tcp: bool,
     summaries: Arc<Mutex<GroupSummaries>>,
+    order: Arc<Mutex<UpstreamOrder>>,
     name: String,
     qtype: String,
 ) -> Option<Vec<u8>> {
@@ -1099,16 +1241,27 @@ async fn race_group(
     // Official upstream.go:407-425 tryRace: a lone member has no group race and
     // keeps the exchange's own 4 s bound (UpstreamTimeout).
     let deadline = if len == 1 { EXCHANGE_TIMEOUT } else { GROUP_DEADLINE };
-    race_observed(group, &name, &qtype, len, deadline, summaries, move |idx| {
-        let supply = supply.clone();
-        let query = query.clone();
-        let server = servers[idx];
-        async move { query_member(&DnsUpstream::new(supply), server, &query, tcp).await }
-    })
+    race_observed_group(
+        group,
+        &name,
+        &qtype,
+        order,
+        servers,
+        deadline,
+        summaries,
+        move |server| {
+            let supply = supply.clone();
+            let query = query.clone();
+            async move { query_member(&DnsUpstream::new(supply), server, &query, tcp).await }
+        },
+    )
     .await
 }
 /// One member attempt; Official forward retries SERVFAIL/REFUSED and accepts
 /// NXDOMAIN, so only those two rcodes and transport errors count as failures.
+/// The failure category decides demotion too (Official upstream.go:549-576,
+/// 635-645 @a417181c, #8813): timeout, transport error and EDE Prohibited are
+/// bad; plain SERVFAIL/REFUSED keep the order.
 async fn query_member(
     upstream: &DnsUpstream,
     server: SocketAddr,
@@ -1116,13 +1269,64 @@ async fn query_member(
     tcp: bool,
 ) -> MemberOutcome<Vec<u8>> {
     match upstream.exchange(server, query, tcp).await {
-        Ok(reply) if !matches!(reply.wire.get(3).map(|b| b & 15), Some(2 | 5)) => {
-            MemberOutcome::Answer(reply.wire)
-        }
-        Ok(_) => MemberOutcome::Servfail,
-        Err(DnsUpstreamError::Timeout) => MemberOutcome::Timeout,
-        Err(_) => MemberOutcome::Servfail,
+        Ok(reply) => member_reply(reply.wire),
+        Err(error) => member_error(error),
     }
+}
+
+/// Classify one failed exchange. Only an upstream that timed out, failed on
+/// the wire or answered EDE Prohibited may be demoted (Official
+/// upstream.go:549-576, 635-645 @a417181c, #8813). `Supply` (our protected
+/// socket was not supplied) and `InvalidQuery` never left this process, so
+/// they fail over without demotion.
+fn member_error(error: DnsUpstreamError) -> MemberOutcome<Vec<u8>> {
+    match error {
+        DnsUpstreamError::Timeout => MemberOutcome::Timeout,
+        DnsUpstreamError::Supply | DnsUpstreamError::InvalidQuery => MemberOutcome::Local,
+        DnsUpstreamError::Connect
+        | DnsUpstreamError::Send
+        | DnsUpstreamError::Receive
+        | DnsUpstreamError::Eof => MemberOutcome::Transport,
+    }
+}
+
+/// Classify one reply wire: NXDOMAIN and every other non-retryable rcode is a
+/// valid answer; SERVFAIL/REFUSED fail over and only EDE Prohibited demotes.
+fn member_reply(wire: Vec<u8>) -> MemberOutcome<Vec<u8>> {
+    if !matches!(wire.get(3).map(|b| b & 15), Some(2 | 5)) {
+        return MemberOutcome::Answer(wire);
+    }
+    if has_prohibited_ede(&wire) {
+        MemberOutcome::Prohibited
+    } else {
+        MemberOutcome::Servfail
+    }
+}
+
+/// RFC 8914 Extended Error Code 18 (Prohibited), the one EDE that marks an
+/// upstream bad (Official upstream.go:571-576 @a417181c, #8813;
+/// `dns.ExtendedErrorCodeProhibited`). The forwarded wire is never re-encoded,
+/// so this decodes only a retryable failure response, not the success path.
+fn has_prohibited_ede(wire: &[u8]) -> bool {
+    use hickory_proto::{
+        op::Message,
+        rr::rdata::opt::{EdnsCode, EdnsOption},
+    };
+    const EDE_OPTION: u16 = 15;
+    const EDE_PROHIBITED: u16 = 18;
+    let Ok(message) = Message::from_vec(wire) else {
+        return false;
+    };
+    let Some(edns) = message.extensions() else {
+        return false;
+    };
+    edns.options()
+        .get_all(EdnsCode::Unknown(EDE_OPTION))
+        .into_iter()
+        .any(|option| {
+            matches!(option, EdnsOption::Unknown(_, data)
+                if data.len() >= 2 && u16::from_be_bytes([data[0], data[1]]) == EDE_PROHIBITED)
+        })
 }
 
 #[cfg(test)]
@@ -1600,5 +1804,689 @@ mod tests {
             query_question(b"not-a-dns-message"),
             ("?".into(), "?".into())
         );
+    }
+
+    fn addr(ip: &str) -> SocketAddr {
+        format!("{ip}:53").parse().unwrap()
+    }
+
+    fn response_wire(
+        code: hickory_proto::op::ResponseCode,
+        ede_prohibited: bool,
+    ) -> Vec<u8> {
+        use hickory_proto::{
+            op::{Edns, Message, MessageType, Query},
+            rr::{
+                rdata::opt::EdnsOption,
+                Name, RecordType,
+            },
+        };
+        let mut message = Message::new();
+        message
+            .set_id(7)
+            .set_message_type(MessageType::Response)
+            .set_response_code(code)
+            .add_query(Query::query(
+                Name::from_ascii("host.test").unwrap(),
+                RecordType::A,
+            ));
+        if ede_prohibited {
+            let mut edns = Edns::new();
+            edns.options_mut().insert(EdnsOption::Unknown(15, vec![0, 18]));
+            message.set_edns(edns);
+        }
+        message.to_vec().unwrap()
+    }
+
+    /// Official upstream.go:390-523 @a417181c (#8813): the first member is
+    /// silent while the second answers; from the next query on the second is
+    /// asked first and the silent member's stagger share is no longer paid.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_member_is_demoted_and_the_next_query_skips_its_stagger() {
+        let _ = take_group_lines();
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        if server == a {
+                            std::future::pending::<MemberOutcome<Vec<u8>>>().await
+                        } else {
+                            MemberOutcome::Answer(b"second".to_vec())
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"second".to_vec()));
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(2500),
+            "the first query pays the silent member's stagger share"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![a, b]);
+
+        seen.lock().unwrap().clear();
+        let start = tokio::time::Instant::now();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries,
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        MemberOutcome::<Vec<u8>>::Answer(b"second".to_vec())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"second".to_vec()));
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::ZERO,
+            "the second query starts with the answering member"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![b],
+            "the silent member is tried last and is never started"
+        );
+    }
+
+    /// Official 70d9f24a @v0.85.2 (with #8813): a loopback upstream is a local
+    /// forwarder and is exempt from demotion.
+    #[tokio::test(start_paused = true)]
+    async fn a_loopback_member_is_never_moved_to_the_end() {
+        let _ = take_group_lines();
+        let loopback = addr("127.0.0.1");
+        let b = addr("192.0.2.2");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for query in 0..2 {
+            seen.lock().unwrap().clear();
+            let start = tokio::time::Instant::now();
+            let answer = race_observed_group(
+                0,
+                "host.test",
+                "A",
+                order.clone(),
+                vec![loopback, b],
+                GROUP_DEADLINE,
+                summaries.clone(),
+                {
+                    let seen = seen.clone();
+                    move |server| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(server);
+                            if server == loopback {
+                                std::future::pending::<MemberOutcome<Vec<u8>>>().await
+                            } else {
+                                MemberOutcome::Answer(b"second".to_vec())
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(answer, Some(b"second".to_vec()));
+            assert_eq!(
+                tokio::time::Instant::now() - start,
+                Duration::from_millis(2500),
+                "query {query}: the loopback keeps its staggered position"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![loopback, b],
+                "query {query}: the loopback still starts first"
+            );
+        }
+    }
+
+    /// Official 0c0c7d47a (#8771) + a417181c: the same physical server list
+    /// keeps its order; a changed host-fed list clears it like a re-registered
+    /// fallback resolver.
+    #[test]
+    fn a_changed_physical_server_list_clears_learned_order() {
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let c = addr("192.0.2.3");
+        let mut order = UpstreamOrder::physical();
+        assert_eq!(order.order(&[a, b]), vec![a, b]);
+        order.demote(&[a, b], a);
+        assert_eq!(order.order(&[a, b]), vec![b, a]);
+        assert_eq!(order.order(&[a, b]), vec![b, a]);
+        assert_eq!(order.order(&[b, c]), vec![b, c]);
+        assert_eq!(order.order(&[a, b]), vec![a, b]);
+    }
+
+    /// Official upstream.go:479-523 @a417181c: a demoted member returns to the
+    /// front when the members ahead of it are demoted in turn; only a resolver
+    /// rebuild resets the whole order.
+    #[tokio::test(start_paused = true)]
+    async fn a_demoted_member_returns_ahead_after_the_members_ahead_fail() {
+        let _ = take_group_lines();
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+
+        // Query 1: a is silent, b answers -> order becomes [b, a].
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            move |server| async move {
+                if server == a {
+                    std::future::pending::<MemberOutcome<Vec<u8>>>().await
+                } else {
+                    MemberOutcome::Answer(b"b".to_vec())
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"b".to_vec()));
+        assert_eq!(order.lock().unwrap().order(&[a, b]), vec![b, a]);
+
+        // Query 2: b fails and a answers -> b is demoted behind a.
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            move |server| async move {
+                if server == b {
+                    MemberOutcome::Timeout
+                } else {
+                    MemberOutcome::Answer(b"a".to_vec())
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"a".to_vec()));
+        assert_eq!(
+            order.lock().unwrap().order(&[a, b]),
+            vec![a, b],
+            "a returns to the configured front once b failed"
+        );
+
+        // Query 3 asks a first again without paying b's stagger share.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order,
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries,
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        MemberOutcome::<Vec<u8>>::Answer(b"a".to_vec())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"a".to_vec()));
+        assert_eq!(tokio::time::Instant::now() - start, Duration::ZERO);
+        assert_eq!(*seen.lock().unwrap(), vec![a]);
+    }
+
+    /// A group of one never demotes (Official upstream.go:390-398, #8813: only
+    /// a win from another member of the group moves a failure).
+    #[tokio::test(start_paused = true)]
+    async fn a_single_member_group_never_demotes() {
+        let _ = take_group_lines();
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a],
+            EXCHANGE_TIMEOUT,
+            summaries,
+            move |_| async { MemberOutcome::<Vec<u8>>::Timeout },
+        )
+        .await;
+        assert!(answer.is_none());
+        assert_eq!(
+            order.lock().unwrap().order(&[a, b]),
+            vec![a, b],
+            "a lone member has no other member whose answer could demote it"
+        );
+    }
+
+    /// Official upstream.go:549-576 @a417181c (#8813): NXDOMAIN is a valid
+    /// answer, plain SERVFAIL/REFUSED keep the order, and only EDE Prohibited
+    /// demotes among the retryable responses.
+    #[test]
+    fn reply_classification_keeps_nxdomain_and_plain_servfail_but_flags_ede_prohibited() {
+        use hickory_proto::op::ResponseCode;
+        let nxdomain = response_wire(ResponseCode::NXDomain, false);
+        assert!(
+            matches!(member_reply(nxdomain.clone()), MemberOutcome::Answer(wire) if wire == nxdomain),
+            "NXDOMAIN is a usable answer"
+        );
+        assert!(matches!(
+            member_reply(response_wire(ResponseCode::ServFail, false)),
+            MemberOutcome::Servfail
+        ));
+        assert!(matches!(
+            member_reply(response_wire(ResponseCode::Refused, false)),
+            MemberOutcome::Servfail
+        ));
+        let prohibited = response_wire(ResponseCode::Refused, true);
+        assert!(has_prohibited_ede(&prohibited));
+        assert!(matches!(
+            member_reply(prohibited),
+            MemberOutcome::Prohibited
+        ));
+        assert!(!has_prohibited_ede(&response_wire(ResponseCode::Refused, false)));
+    }
+
+    /// NXDOMAIN from the first member wins and keeps the order; EDE Prohibited
+    /// from the first member fails over and demotes it.
+    #[tokio::test(start_paused = true)]
+    async fn nxdomain_keeps_the_order_and_ede_prohibited_demotes() {
+        let _ = take_group_lines();
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let c = addr("192.0.2.3");
+        let d = addr("192.0.2.4");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let nxdomain = response_wire(hickory_proto::op::ResponseCode::NXDomain, false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            {
+                let seen = seen.clone();
+                let nxdomain = nxdomain.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    let nxdomain = nxdomain.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        MemberOutcome::Answer(nxdomain)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(nxdomain));
+        assert_eq!(order.lock().unwrap().order(&[a, b]), vec![a, b]);
+        assert_eq!(*seen.lock().unwrap(), vec![a]);
+
+        let prohibited = response_wire(hickory_proto::op::ResponseCode::Refused, true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![c, d],
+            GROUP_DEADLINE,
+            summaries,
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    let prohibited = prohibited.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        if server == c {
+                            member_reply(prohibited)
+                        } else {
+                            MemberOutcome::Answer(b"d".to_vec())
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"d".to_vec()));
+        assert_eq!(
+            order.lock().unwrap().order(&[c, d]),
+            vec![d, c],
+            "EDE Prohibited moves c to the end"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![c, d]);
+    }
+
+    fn test_group(domain: &str, ips: &[&str]) -> crate::network_map::NameServerGroup {
+        use crate::network_map::{NameServer, NameServerGroup};
+        NameServerGroup {
+            primary: false,
+            domains: vec![domain.into()],
+            search_domains_enabled: false,
+            name_servers: ips
+                .iter()
+                .map(|ip| NameServer {
+                    ip: (*ip).into(),
+                    port: 53,
+                    ns_type: 1,
+                })
+                .collect(),
+        }
+    }
+
+    /// DnsRuntime::update carries learned state across a rebuilt snapshot:
+    /// unchanged groups keep it, a group whose members changed starts clean,
+    /// and the other group is untouched.
+    #[test]
+    fn runtime_update_keeps_order_for_unchanged_groups_and_clears_a_changed_one() {
+        use crate::network_map::DnsConfig;
+        let config = DnsConfig {
+            service_enable: true,
+            custom_zones: vec![],
+            name_server_groups: vec![
+                test_group("one.test", &["192.0.2.1", "192.0.2.2"]),
+                test_group("two.test", &["192.0.2.1", "192.0.2.3"]),
+            ],
+        };
+        let runtime_ip = Ipv4Addr::new(100, 100, 0, 53);
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let c = addr("192.0.2.3");
+        let d = addr("192.0.2.4");
+        let first = Arc::new(DnsResolverSnapshot::new(Some(&config), runtime_ip).unwrap());
+        let mut runtime = DnsRuntime::start(
+            runtime_ip,
+            1280,
+            first.clone(),
+            Arc::new(SocketSupply::new()),
+            1,
+        )
+        .unwrap();
+        {
+            let order = first.upstream_order();
+            let mut state = order.lock().unwrap();
+            state.demote(&[a, b], a);
+            state.demote(&[a, c], a);
+            assert_eq!(state.order(&[a, b]), vec![b, a]);
+            assert_eq!(state.order(&[a, c]), vec![c, a]);
+        }
+
+        runtime.update(Arc::new(
+            DnsResolverSnapshot::new(Some(&config), runtime_ip).unwrap(),
+        ));
+        let current = runtime.handle().queues.lock().unwrap().snapshot.clone();
+        {
+            let order = current.upstream_order();
+            let mut state = order.lock().unwrap();
+            assert_eq!(
+                state.order(&[a, b]),
+                vec![b, a],
+                "an unchanged group keeps its learned order"
+            );
+            assert_eq!(
+                state.order(&[a, c]),
+                vec![c, a],
+                "the other unchanged group keeps its learned order"
+            );
+        }
+
+        let mut changed = config.clone();
+        changed.name_server_groups[1] =
+            test_group("two.test", &["192.0.2.1", "192.0.2.4"]);
+        runtime.update(Arc::new(
+            DnsResolverSnapshot::new(Some(&changed), runtime_ip).unwrap(),
+        ));
+        let current = runtime.handle().queues.lock().unwrap().snapshot.clone();
+        {
+            let order = current.upstream_order();
+            let mut state = order.lock().unwrap();
+            assert_eq!(
+                state.order(&[a, b]),
+                vec![b, a],
+                "the unchanged group keeps its learned order"
+            );
+            assert_eq!(
+                state.order(&[a, d]),
+                vec![a, d],
+                "the group whose members changed starts clean"
+            );
+        }
+        runtime.stop_and_join();
+    }
+
+    /// Physical fallback order survives a snapshot rebuild (a new network map
+    /// with the same DNS config) and is cleared by a changed server list.
+    #[test]
+    fn runtime_update_keeps_physical_order_until_the_server_list_changes() {
+        let runtime_ip = Ipv4Addr::new(100, 100, 0, 53);
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let c = addr("192.0.2.3");
+        let first = Arc::new(DnsResolverSnapshot::new(None, runtime_ip).unwrap());
+        let mut runtime = DnsRuntime::start(
+            runtime_ip,
+            1280,
+            first.clone(),
+            Arc::new(SocketSupply::new()),
+            1,
+        )
+        .unwrap();
+        {
+            let order = first.physical_order();
+            let mut state = order.lock().unwrap();
+            assert_eq!(state.order(&[a, b]), vec![a, b]);
+            state.demote(&[a, b], a);
+            assert_eq!(state.order(&[a, b]), vec![b, a]);
+        }
+
+        runtime.update(Arc::new(
+            DnsResolverSnapshot::new(None, runtime_ip).unwrap(),
+        ));
+        let current = runtime.handle().queues.lock().unwrap().snapshot.clone();
+        {
+            let order = current.physical_order();
+            let mut state = order.lock().unwrap();
+            assert_eq!(
+                state.order(&[a, b]),
+                vec![b, a],
+                "a rebuilt snapshot keeps the physical fallback order"
+            );
+            assert_eq!(
+                state.order(&[a, c]),
+                vec![a, c],
+                "a changed physical server list clears it"
+            );
+        }
+        runtime.stop_and_join();
+    }
+
+    /// A failure in one group must not reorder the same address in another
+    /// group (state is keyed by each group's member list).
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_in_one_group_does_not_reorder_the_same_address_in_another() {
+        let _ = take_group_lines();
+        let x = addr("192.0.2.1");
+        let y = addr("192.0.2.2");
+        let z = addr("192.0.2.3");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![x, y],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            move |server| async move {
+                if server == x {
+                    MemberOutcome::Timeout
+                } else {
+                    MemberOutcome::Answer(b"y".to_vec())
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"y".to_vec()));
+        assert_eq!(order.lock().unwrap().order(&[x, y]), vec![y, x]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = race_observed_group(
+            1,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![x, z],
+            GROUP_DEADLINE,
+            summaries,
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        MemberOutcome::<Vec<u8>>::Answer(b"z".to_vec())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"z".to_vec()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![x],
+            "x still starts first in the other group"
+        );
+    }
+
+    /// Local failures keep the order; only upstream failures demote.
+    #[test]
+    fn local_failures_do_not_demote_while_upstream_failures_do() {
+        assert!(matches!(
+            member_error(DnsUpstreamError::Supply),
+            MemberOutcome::Local
+        ));
+        assert!(!member_error(DnsUpstreamError::Supply).demote());
+        assert!(!member_error(DnsUpstreamError::InvalidQuery).demote());
+        assert!(member_error(DnsUpstreamError::Timeout).demote());
+        assert!(member_error(DnsUpstreamError::Connect).demote());
+        assert!(member_error(DnsUpstreamError::Send).demote());
+        assert!(member_error(DnsUpstreamError::Receive).demote());
+        assert!(member_error(DnsUpstreamError::Eof).demote());
+    }
+
+    /// A member whose protected socket could not be supplied fails over to the
+    /// next member, but is not demoted: the request never left this process.
+    #[tokio::test(start_paused = true)]
+    async fn a_supply_failure_fails_over_but_keeps_the_order() {
+        let _ = take_group_lines();
+        let a = addr("192.0.2.1");
+        let b = addr("192.0.2.2");
+        let order = Arc::new(Mutex::new(UpstreamOrder::default()));
+        let summaries = summaries();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order.clone(),
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries.clone(),
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        if server == a {
+                            member_error(DnsUpstreamError::Supply)
+                        } else {
+                            MemberOutcome::Answer(b"b".to_vec())
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"b".to_vec()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![a, b],
+            "the next member was tried immediately"
+        );
+        assert_eq!(
+            order.lock().unwrap().order(&[a, b]),
+            vec![a, b],
+            "a local supply failure does not move a to the end"
+        );
+
+        seen.lock().unwrap().clear();
+        let answer = race_observed_group(
+            0,
+            "host.test",
+            "A",
+            order,
+            vec![a, b],
+            GROUP_DEADLINE,
+            summaries,
+            {
+                let seen = seen.clone();
+                move |server| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(server);
+                        MemberOutcome::<Vec<u8>>::Answer(b"a".to_vec())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(answer, Some(b"a".to_vec()));
+        assert_eq!(*seen.lock().unwrap(), vec![a], "a starts first again");
     }
 }

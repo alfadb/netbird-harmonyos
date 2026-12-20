@@ -43,7 +43,7 @@ transport 有界：16 个 TCP 槽、128 个待答请求、每方向 64 帧；过
 
 1. CustomZones 本地记录优先；区域按域名具体程度选择。
 2. 需要转发时，选择最具体匹配分域；primary 作为 root 边界。
-3. 同一匹配域保留多个管理组：组间并发，组内按服务器顺序尝试。
+3. 同一匹配域保留多个管理组：组间并发，组内按服务器顺序错峰竞速（首台先试，后续按 5 秒组预算均分且不低于 2 秒起跑，先到的可用应答获胜）。失败的上游若同组另一台上游当次给出可用应答，会在本组内移到队尾（超时、请求已发出后的传输错误或 EDE Prohibited；本地 Supply/InvalidQuery、普通 SERVFAIL/REFUSED 与有效 NXDOMAIN 不触发）；它保持在队尾，直到原先在前的上游同样失败被移后，或该组成员列表变化才清零；状态按成员列表分组隔离，成员列表不变的组在 DnsRuntime::update 重建快照时保留顺序。loopback 上游（127.0.0.0/8、::1）豁免。物理 fallback 的顺序同样跨快照重建保留，物理 DNS 列表变化时清零（upstream a417181c / #8813；loopback 豁免自 v0.85.2 的 70d9f24a）。
 4. SERVFAIL / REFUSED 可继续尝试，NXDOMAIN 是有效答复；私域组失败不改查 root 或物理 DNS。
 5. 没有匹配上游边界时，才使用 SocketSupply 当前物理 DNS 列表，并剔除 resolver 自身。
 
