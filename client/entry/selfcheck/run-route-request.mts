@@ -432,29 +432,39 @@ try {
       request.parseRouteApplyRequestDocument(await readFile(requestPath, 'utf8'))));
 
   // (3) the conservative leg: a document whose whole-second mtime is not safely
-  // in the past is never answered from the cache. mtime is forged to the current
-  // second just after that second turned, so both reads provably fall inside it
-  // and the second open can only come from this leg.
+  // in the past is never answered from the cache. The clock the store compares
+  // against is pinned for the two reads and the mtime is explicitly set to that
+  // same second, so the check cannot race a real second boundary.
   await store.writeRouteApplyRequest(filesDir, cachedRequest);
-  await new Promise<void>((resolve: () => void): void => {
-    setTimeout(resolve, 1000 - (Date.now() % 1000) + 20);
-  });
-  await utimes(requestPath, new Date(), new Date());
-  const forgedStat = await stat(requestPath);
-  documentOpens = 0;
-  await store.readRouteApplyRequest(filesDir);
-  await store.readRouteApplyRequest(filesDir);
+  const realDateNow = Date.now;
+  const pinnedNowMs = Math.floor(realDateNow() / 1000) * 1000 + 500;
+  Date.now = () => pinnedNowMs;
+  let currentSecondReads = 0;
+  let currentSecondMtimeMs = 0;
+  try {
+    await utimes(requestPath, new Date(pinnedNowMs), new Date(pinnedNowMs));
+    currentSecondMtimeMs = (await stat(requestPath)).mtimeMs;
+    documentOpens = 0;
+    await store.readRouteApplyRequest(filesDir);
+    await store.readRouteApplyRequest(filesDir);
+    currentSecondReads = documentOpens;
+  } finally {
+    Date.now = realDateNow;
+  }
   check('a document written in the CURRENT second is always read for real (never cached)',
-    documentOpens === 2 &&
-    Math.floor(forgedStat.mtimeMs / 1000) === Math.floor(Date.now() / 1000));
+    currentSecondReads === 2 &&
+    Math.floor(currentSecondMtimeMs / 1000) === Math.floor(pinnedNowMs / 1000));
 
   // (4) a foreign writer that rewrites the file IN PLACE with the same byte
-  // count and forges the recorded second-mtime back must still be seen: the
-  // file identity moved (the nanosecond ctime), so the probe cannot answer for
-  // the older document.
+  // count and forges the recorded whole-second mtime back must still be seen.
+  // The recorded mtime carries an explicit half-millisecond part: restoring it
+  // through utimes(stampBefore.mtime) only has Date precision, so the
+  // nanosecond mtime identity deterministically moves even when both writes
+  // land inside the same filesystem clock tick (where ctime can repeat).
   const forgedRequest = requestFixture('ui-probe-2', MGMT, 1712345600000);
   await store.writeRouteApplyRequest(filesDir, cachedRequest);
-  await utimes(requestPath, past, past);
+  const explicitPastSec = Math.floor(Date.now() / 1000) - 4 + 0.0005;
+  await utimes(requestPath, explicitPastSec, explicitPastSec);
   documentOpens = 0;
   const beforeForgery = await store.readRouteApplyRequest(filesDir);
   const stampBefore = await stat(requestPath);

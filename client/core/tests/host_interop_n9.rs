@@ -145,6 +145,20 @@ fn config_json() -> String {
     )
 }
 
+/// Move a descriptor to a reserved high number so a later "must be closed"
+/// probe cannot observe an unrelated fd that a concurrent opener was handed
+/// the recycled low number for.
+fn reserve_high_fd(fd: i32) -> i32 {
+    let high = unsafe { sys::fcntl(fd, sys::F_DUPFD_CLOEXEC, 4096) };
+    assert!(
+        high >= 4096,
+        "dup of fd {fd} into the reserved range failed (errno={})",
+        sys::errno()
+    );
+    assert_eq!(unsafe { sys::close(fd) }, 0, "close of original fd {fd} failed");
+    high
+}
+
 // ---------------------------------------------------------------------------
 // THE fail-closed assertion (host module linked in, default path unchanged)
 // ---------------------------------------------------------------------------
@@ -197,12 +211,12 @@ fn fd_feed_seams_still_refuse_missing_and_dead_fds() {
     )
     .expect("host-path start must succeed with a REAL fd");
     assert_eq!(state, "connecting");
-    let dead = {
-        // open + close a socket to obtain an fd number that is now dead
-        let d = hs::open_udp_unbound().unwrap();
-        unsafe { sys::close(d) };
-        d
-    };
+    // A positive number that no open descriptor can occupy is dead for every
+    // fcntl/dup probe (EBADF). A freshly closed socket's NUMBER cannot be used:
+    // fd numbers are process-global, so any concurrent opener in this process
+    // can be handed the recycled number before the seam probes it, which made
+    // this refusal flaky. The out-of-range number can never be recycled.
+    let dead: i32 = i32::MAX;
     let out = netbird_core::connector::connector_ice_socket_feed_json(dead);
     assert!(
         out.contains("\"error\":\"socket-fd-invalid\""),
@@ -221,11 +235,12 @@ fn fd_feed_seams_still_refuse_missing_and_dead_fds() {
 fn host_socket_creators_follow_their_contracts() {
     // The per-fd "must be closed" checks below re-read the fd NUMBER after the
     // bag closed it. Fd numbers are process-global: while this test is between
-    // close() and the fcntl re-check, another test in this binary can open a
-    // socket and be handed the same number, which made the check report
-    // "fd 3 must be closed" spuriously. Every creator test here serializes on
-    // the same slot lock, so no other test owns (or can recycle) an fd during
-    // that window.
+    // close() and the fcntl re-check, ANY concurrent opener (another test, or
+    // a background task of the connector runtime) can be handed the same low
+    // number, which made the check report "fd 8 must be closed" spuriously.
+    // The five descriptors are moved into a reserved high range before the
+    // bag takes ownership, so no opener in this test process allocates there
+    // and the number cannot be recycled.
     let _g = slot_lock();
     let tcp = hs::open_tcp_prebound().expect("tcp prebound");
     assert!(tcp >= 0);
@@ -243,6 +258,12 @@ fn host_socket_creators_follow_their_contracts() {
     let (rn, _) = sys::read_fd(fed, &mut buf);
     assert_eq!(rn, 7);
     assert_eq!(&buf[..7], b"frame-1");
+
+    let tcp = reserve_high_fd(tcp);
+    let udp = reserve_high_fd(udp);
+    let wg = reserve_high_fd(wg);
+    let fed = reserve_high_fd(fed);
+    let hand = reserve_high_fd(hand);
 
     // provider ownership: FdBag closes every kept fd exactly once
     {

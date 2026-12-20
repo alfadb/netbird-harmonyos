@@ -89,6 +89,10 @@ async fn registration_carries_wg_identity_and_requires_confirm_header() {
         connect_client(TestTransport::Plain, addr, keys.clone(), source.clone()).await;
     // the dial itself consumed exactly one protected socket
     assert_eq!(source.taken(), 1);
+    // The mock's accept counter advances on its listener poll, not on the
+    // client's connect(2): wait (bounded) for the accept event before the
+    // count assertion instead of racing it.
+    wait_accept(&counter, 1).await;
     assert_eq!(counter.accepted(), 1);
 
     client.register().await.expect("register");
@@ -386,6 +390,7 @@ async fn tls_real_handshake_exchange_and_untrusted_ca_rejected() {
     let mut client =
         connect_client(TestTransport::Tls(&ca.ca_pem), addr, keys.clone(), source.clone()).await;
     assert_eq!(source.taken(), 1);
+    wait_accept(&counter, 1).await;
     assert_eq!(counter.accepted(), 1);
 
     let mut reg = client.register().await.expect("register over TLS");
@@ -429,6 +434,7 @@ async fn every_reconnect_takes_a_fresh_protected_socket_and_exhaustion_fails_clo
         connect_client(TestTransport::Plain, addr, keys.clone(), source.clone()).await;
     let mut reg1 = client.register().await.expect("first stream");
     assert_eq!(source.taken(), 1, "one fd per dial");
+    wait_accept(&counter, 1).await;
     assert_eq!(counter.accepted(), 1, "one accept per provided socket");
 
     // the transport dies (server-side kill) → the frame source reports it
