@@ -235,6 +235,8 @@ impl DnsRuntime {
         let shared = handle.clone();
         let worker = std::thread::Builder::new()
             .name("dns-runtime".into())
+            // 1 MiB bounds the DNS runtime thread's committed stack pages.
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 runtime.block_on(worker(shared.clone(), transport, supply, input));
                 shared.running.store(false, Ordering::Release);

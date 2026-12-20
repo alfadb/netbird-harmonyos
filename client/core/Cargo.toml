@@ -86,6 +86,10 @@ panic = "abort"
 opt-level = 2
 debug = false
 strip = "debuginfo"
+# Thin LTO + one codegen unit shrink the cdylib's mapped code pages; opt-level
+# stays at 2 (throughput over size).
+lto = "thin"
+codegen-units = 1
 
 [build-dependencies]
 protox = "0.9"

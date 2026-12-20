@@ -507,7 +507,8 @@ impl IceMux {
         self.shared.reader_stop.store(false, Ordering::Release);
         let shared = Arc::clone(&self.shared);
         let fd = self.fd;
-        let spawned = std::thread::Builder::new().name("ice-mux-reader".into()).spawn(move || {
+        // 1 MiB bounds the mux reader thread's committed stack pages.
+        let spawned = std::thread::Builder::new().name("ice-mux-reader".into()).stack_size(1024 * 1024).spawn(move || {
             while !shared.reader_stop.load(Ordering::Acquire) {
                 let (ret, _e, rev) = sys::poll1(fd, sys::POLLIN, MUX_READER_POLL_MS as i32);
                 if ret < 0 {

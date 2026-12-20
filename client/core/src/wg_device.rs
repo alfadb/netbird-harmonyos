@@ -5427,7 +5427,8 @@ impl WgDeviceFeed {
     /// the device appears.
     pub fn spawn_data_plane_pump(self: &Arc<Self>, stop_flag: Arc<AtomicBool>) {
         let slot = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("wg-pump".into()).spawn(move || {
+        // 1 MiB bounds the pump thread's committed stack pages (data-plane).
+        let _ = std::thread::Builder::new().name("wg-pump".into()).stack_size(1024 * 1024).spawn(move || {
             // `saturated` = the previous pass exhausted `DRAIN_MAX` on either
             // read half: re-drain immediately (poll timeout 0) instead of
             // waiting for a timer — this is what keeps the per-pass budget from

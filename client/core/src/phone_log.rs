@@ -712,6 +712,8 @@ pub fn configure_with(path: &str, opts: &Options) -> Result<(), &'static str> {
     counters.running.store(true, Ordering::Release);
     let handle = match thread::Builder::new()
         .name("phone-log-writer".to_string())
+        // 512 KiB is enough for the writer loop and bounds its stack pages.
+        .stack_size(512 * 1024)
         .spawn(move || writer_thread(state, rx))
     {
         Ok(handle) => handle,

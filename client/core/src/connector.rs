@@ -9411,7 +9411,8 @@ fn spawn_ice_pump(ice: Arc<Mutex<PeerIceOrchestrator>>, stop_flag: Arc<AtomicBoo
     // lock take, or `connector_resource_status()`'s non-blocking ICE probe
     // would observe a busy leaf in the start call's shadow.
     let waker = ice.lock_poison().waker();
-    let _ = std::thread::Builder::new().name("ice-pump".into()).spawn(move || {
+    // 1 MiB is ample for the pump loop and bounds its committed stack pages.
+    let _ = std::thread::Builder::new().name("ice-pump".into()).stack_size(1024 * 1024).spawn(move || {
         ice_pump_run(
             &ice,
             &waker,
@@ -9781,11 +9782,22 @@ async fn worker_main(deps: WorkerDeps, logout_slot: Arc<Mutex<Option<ManagementG
 
 static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 
+// A 12-core phone would otherwise get 12 workers with default 2 MiB stacks and
+// a 512-thread blocking pool; 2 workers / 512 KiB stacks / 8 blocking threads
+// keep forwarding capacity while reducing spawned threads and jemalloc arena
+// retention.
+const RUNTIME_WORKER_THREADS: usize = 2;
+const RUNTIME_THREAD_STACK_BYTES: usize = 512 * 1024;
+const RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
 /// The cdylib-wide tokio runtime (already a frozen-stack dependency;
 /// multi-thread). Created lazily on first connector use.
 pub fn global_runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(RUNTIME_WORKER_THREADS)
+            .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
+            .max_blocking_threads(RUNTIME_MAX_BLOCKING_THREADS)
             .enable_all()
             .build()
             .expect("global tokio runtime")
