@@ -71,6 +71,9 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector',
   // REAL extension now imports by value for its synchronous write; zero
   // imports and no erased types, so no shim (staged byte-identically).
   'NetBirdDiagnosticsCore',
+  // 2026-12-20 controlled test-exit hook (TEST ONLY): the pure request/decision
+  // module the REAL extension imports; zero imports and no erased types.
+  'NetBirdDiagTestExit',
   // N2 T5a (2026-09-28): the stimulus pure module the REAL extension imports.
   'NetBirdN2Stimulus',
   // N2 P4/P5 (2026-09-28): the A-column trigger and sandwich pure modules.

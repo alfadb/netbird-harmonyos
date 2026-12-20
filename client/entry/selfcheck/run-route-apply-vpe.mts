@@ -121,6 +121,7 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector',
   // REAL extension now imports by value for its synchronous write; zero
   // imports and no erased types, so no shim (staged byte-identically).
   'NetBirdDiagnosticsCore',
+  'NetBirdDiagTestExit',
   'NetBirdN2Stimulus', 'NetBirdN2AEvent', 'NetBirdN2Sandwich',
   'NetBirdN2ControlRequest', 'NetBirdN2CdPlan', 'NetBirdN2Ring'];
 const STAGED_ROUTES = ['NetBirdRouteStore', 'NetBirdRoutePreferences',

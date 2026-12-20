@@ -73,7 +73,7 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector',
   // value — zero imports and no erased types, so no shim.
   'NetBirdDataPlanePolicy',
   'NetBirdUiModel', 'NetBirdRecreatePolicy',
-  'NetBirdDiagnosticsCore', 'NetBirdN2Stimulus', 'NetBirdN2AEvent', 'NetBirdN2Sandwich',
+  'NetBirdDiagnosticsCore', 'NetBirdDiagTestExit', 'NetBirdN2Stimulus', 'NetBirdN2AEvent', 'NetBirdN2Sandwich',
   'NetBirdN2ControlRequest', 'NetBirdN2CdPlan', 'NetBirdN2Ring'];
 const STAGED_ROUTES = ['NetBirdRouteStore', 'NetBirdRoutePreferences'];
 const SHIM_TYPES: Record<string, string[]> = {

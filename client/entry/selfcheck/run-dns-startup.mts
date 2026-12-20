@@ -16,7 +16,7 @@ const STAGED = ['NetBirdVpnExtensionAbility', 'NetBirdConnector', 'NetBirdVpnCon
   'NetBirdRouteValidation', 'NetBirdEndpointExclusion', 'NetBirdInterfaceStatsProbe',
   'NetBirdPhysicalNetworkPolicy', 'NetBirdStatusPolicy', 'NetBirdDataPlanePolicy',
   'NetBirdUiModel',
-  'NetBirdRecreatePolicy', 'NetBirdDiagnosticsCore', 'NetBirdN2Stimulus',
+  'NetBirdRecreatePolicy', 'NetBirdDiagnosticsCore', 'NetBirdDiagTestExit', 'NetBirdN2Stimulus',
   'NetBirdN2AEvent', 'NetBirdN2Sandwich', 'NetBirdN2ControlRequest',
   'NetBirdN2CdPlan', 'NetBirdN2Ring'];
 const TYPES: Record<string, string[]> = {

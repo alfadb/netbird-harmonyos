@@ -647,8 +647,9 @@ const CORE = 'data:text/javascript,' + encodeURIComponent(
   '      port: typeof g().__NB_ICE_MUX_PORT === "number" ? g().__NB_ICE_MUX_PORT : 41000,\n' +
   '      replaced: false, reader: true });\n' +
   '  },\n' +
-  '  socket_supply_dns_servers: () => {\n' +
+  '  socket_supply_dns_servers: (serversJson) => {\n' +
   '    g().__NB_SUPPLY_DNS = (g().__NB_SUPPLY_DNS || 0) + 1;\n' +
+  '    g().__NB_SUPPLY_DNS_LAST = String(serversJson);\n' +
   '    return JSON.stringify({ ok: true });\n' +
   '  },\n' +
   // R2 (design `analysis-20261026-dns-structural` §4.2): the protected path's
@@ -657,7 +658,8 @@ const CORE = 'data:text/javascript,' + encodeURIComponent(
   // into the same default), and a fixture seeds `g().__NB_PATH_STATE` to drive
   // the REAL gate with the core's EPERM verdict.
   '  socket_supply_path_state: () => JSON.stringify(g().__NB_PATH_STATE ||\n' +
-  '    { unusable: false, refuse_dns: false, reason: "", generation: 0, age_ms: 0 }),\n' +
+  '    { unusable: false, refuse_dns: false, reason: "", generation: 0, age_ms: 0,\n' +
+  '      protect_epoch: 0, rebuild_failed: 0, escalate: 0 }),\n' +
   '  connector_management_address_update: () => {\n' +
   '    g().__NB_SUPPLY_MGMT_ADDR = (g().__NB_SUPPLY_MGMT_ADDR || 0) + 1;\n' +
   '    return JSON.stringify({ ok: true });\n' +
@@ -1215,6 +1217,9 @@ const SHIMS = {
   // byte-identically next to the extension (zero imports, no erased types, no
   // shim needed — the same discipline as NetBirdRecreatePolicy above).
   './NetBirdDiagnosticsCore': 'NetBirdDiagnosticsCore.ts',
+  // 2026-12-20 controlled test-exit hook (TEST ONLY): the pure request/decision
+  // module imported by the REAL extension (and, from the ability, below).
+  './NetBirdDiagTestExit': 'NetBirdDiagTestExit.ts',
   // N2 T5a (2026-09-28): the stimulus module is staged byte-identically; the
   // extension imports it by an extensionless specifier and names its erased
   // interfaces (N2StimulusDecision / N2StimulusReply), so it resolves to the
@@ -1247,6 +1252,10 @@ const SHIMS = {
   './NetBirdSystemEvents': 'NetBirdSystemEvents.shim.ts',
   '../vpnextensionability/NetBirdDiagnostics': 'NetBirdDiagnostics.shim.ts',
   '../vpnextensionability/NetBirdSystemEvents': 'NetBirdSystemEvents.shim.ts',
+  // 2026-12-20 controlled test-exit hook (TEST ONLY): the REAL EntryAbility
+  // reads the VPN marker (core) and imports the pure request module.
+  '../vpnextensionability/NetBirdDiagnosticsCore': 'NetBirdDiagnosticsCore.ts',
+  '../vpnextensionability/NetBirdDiagTestExit': 'NetBirdDiagTestExit.ts',
   // 2026-10-07 per-NetID route selection (decision B): the REAL extension now
   // imports the file adapter by value, so the fixture stages
   // NetBirdRouteStore.ets byte-identically next to the extension and this entry

@@ -31,6 +31,15 @@ import { KEEP_ALIVE_REVISION_SHUTDOWN, notifyKeepAliveResume, registerKeepAlive,
 // 0.0.21（挂起长窗口后的恢复复查）：onForeground 是本进程"又开始跑了"的最早信号，它的
 // reason token 与平台的 continuousTaskActive 一起构成 `ui_resume_check` 的闭集。
 import { KEEP_ALIVE_RESUME_FOREGROUND } from '../vpnextensionability/NetBirdKeepAlivePolicy';
+// 2026-12-20 controlled test-exit hook (TEST ONLY). The request document and the
+// decision live in the pure NetBirdDiagTestExit module. The UI side only reads
+// the current :vpn pid from the VPN diagnostics marker (the app's own source for
+// "which process wrote the open marker"; a missing/closed marker is 0).
+import { MARKER_STATE_OPEN, markerBasename, parseMarker, recordPath }
+  from '../vpnextensionability/NetBirdDiagnosticsCore';
+import type { Marker } from '../vpnextensionability/NetBirdDiagnosticsCore';
+import { buildTestExitRequest, parseTestExitWant, TEST_EXIT_REQUEST_FILE }
+  from '../vpnextensionability/NetBirdDiagTestExit';
 
 const DOMAIN: number = 0x2900;
 const TAG: string = 'NetBirdVpn';
@@ -223,6 +232,10 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'FONT_SCALE_OBSERVED|fontSizeScale=%{public}s|note=app-followSystem',
       startupFontScale === undefined ? 'undefined' : String(startupFontScale));
     this.recordLifecycle('onCreate');
+    // 2026-12-20 controlled test-exit hook (TEST ONLY): an explicit
+    // netbirdTestExitVpn=<seconds> want parameter schedules the VPN extension's
+    // simulated death. Without the parameter this is a no-op (no file, no read).
+    this.scheduleDiagTestExit(want);
     // LaunchParam, SDK fields by their exact names: `lastExitReason` is the
     // LastExitReason enum identifying how the PREVIOUS run of this UI process
     // terminated. Only that bounded enum value is recorded (numeric, or a
@@ -383,6 +396,8 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'ENTRY_ONNEWWANT|bundle=%{public}s', want.bundleName ?? BUNDLE_NAME);
     this.recordLifecycle('onNewWant');
     this.persistCredentialOverrides(want);
+    // 2026-12-20 controlled test-exit hook (TEST ONLY), same no-op rule.
+    this.scheduleDiagTestExit(want);
     // 0.0.32 关闭到托盘: this is the callback EVERY reopen route that starts this
     // ability produces while the process lives — the tray's left click and
     // 打开主窗口 (NetBirdTrayService.openMainWindow → startAbility), the desktop
@@ -759,6 +774,66 @@ export default class EntryAbility extends UIAbility {
     // writer first would make those last lines unwritable.
     stopSystemEvents();
     stopDiagnostics();
+  }
+
+  // 2026-12-20 controlled test-exit hook (TEST ONLY). It is intentionally NOT
+  // behind BuildProfile.DEBUG (the experiment runs the release-shaped HAP), but
+  // it is inert unless the launcher passes the explicit want parameter. The
+  // written request is consumed by the VPN extension's existing <=1 s tick.
+  private scheduleDiagTestExit(want: Want): void {
+    const delayS: number = parseTestExitWant(want.parameters);
+    if (delayS <= 0) {
+      return;
+    }
+    const pid: number = this.currentVpnPid();
+    const nowMs: number = Date.now();
+    const body: string = buildTestExitRequest(nowMs, delayS, pid);
+    const path: string = `${this.context.filesDir}/${TEST_EXIT_REQUEST_FILE}`;
+    let file: fs.File | undefined = undefined;
+    try {
+      file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fs.writeSync(file.fd, body);
+    } catch (error) {
+      hilog.error(DOMAIN, TAG, 'ui_diag test-exit schedule failed code=%{public}s',
+        String((error as BusinessFailure).code ?? 'none'));
+      return;
+    } finally {
+      if (file !== undefined) {
+        try {
+          fs.closeSync(file);
+        } catch (_closeError) {
+          // best effort: the request file's fate is already decided
+        }
+      }
+    }
+    hilog.info(DOMAIN, TAG, 'ui_diag test-exit scheduled delay_s=%{public}d pid=%{public}d',
+      delayS, pid);
+    // The durable UI-log record (event=ui_diag ...) for the same schedule; the
+    // hilog line above is the exact human-readable token.
+    const fields: DiagFields = {
+      'stage': 'test-exit', 'detail': 'scheduled', 'count': delayS, 'id': pid
+    };
+    diagnosticsEvent('ui_diag', fields);
+  }
+
+  // The app's own source for the current :vpn pid: the VPN diagnostics marker
+  // carries the extension process's pid and state=open while it runs. A
+  // missing/closed/unreadable marker is 0 (the extension treats 0 as "any
+  // instance"); a UI process has no shell `pidof` to call.
+  private currentVpnPid(): number {
+    try {
+      const path: string = recordPath(this.context.filesDir, markerBasename('vpn'));
+      if (path.length === 0 || !fs.accessSync(path)) {
+        return 0;
+      }
+      const marker: Marker | null = parseMarker(fs.readTextSync(path));
+      if (marker === null || marker.state !== MARKER_STATE_OPEN || marker.pid <= 0) {
+        return 0;
+      }
+      return marker.pid;
+    } catch (error) {
+      return 0;
+    }
   }
 
   private persistCredentialOverrides(want: Want): void {
