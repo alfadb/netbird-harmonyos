@@ -374,17 +374,22 @@ impl WgPeerSpec {
 /// → (a further `begin_v6_generation`) `Pending{…}` → …
 ///
 /// The states are distinct on purpose:
-/// - [`V6Lifecycle::NeverEnabled`] is the pre-v6 default and keeps TODAY'S
-///   behaviour byte-for-byte — outbound v6 frames still count as
-///   `short_frame_drops`, inbound v6 plaintext is still written to the TUN;
+/// - [`V6Lifecycle::NeverEnabled`] is the pre-v6 default. Outbound v6 frames
+///   still count as `short_frame_drops`; inbound v6 plaintext is REFUSED
+///   (never written to the TUN) and counted `v6_never_enabled_drops`,
+///   matching upstream NetBird #8454 (commit 0569cf14: drop IPv6 arriving on
+///   the interface when it has no IPv6 overlay address — the pre-v6 default
+///   has none);
 /// - [`V6Lifecycle::Pending`] is a generation whose platform submission is
 ///   IN FLIGHT: it is not applied yet, so it never forwards (outbound keeps
 ///   the `short_frame_drops` rule); inbound v6 is still written ONLY while no
-///   generation was ever active (`ever_active == false`, i.e. the same
-///   never-enabled behaviour). After a previously active generation retired,
-///   a pending successor REFUSES inbound v6 plaintext
-///   (`v6_stale_generation_drops`) — the old generation's traffic must never
-///   be handed to the TUN of a new, unconfirmed configuration;
+///   generation was ever active (`ever_active == false`). That fresh-pending
+///   write-through is INTENTIONAL and preserved: the generation is in flight,
+///   not invalidated, so it is neither a never-enabled nor a stale-generation
+///   drop. After a previously active generation retired, a pending successor
+///   REFUSES inbound v6 plaintext (`v6_stale_generation_drops`) — the old
+///   generation's traffic must never be handed to the TUN of a new,
+///   unconfirmed configuration;
 /// - [`V6Lifecycle::Active`] enables the v6 forwarding path for that
 ///   generation;
 /// - [`V6Lifecycle::Retired`] is a generation that WAS begun and is now
@@ -436,15 +441,18 @@ impl V6Lifecycle {
         }
     }
 
-    /// Inbound v6 plaintext refusal rule (design §3.3 item 0): a retired
-    /// generation, or a PENDING generation that follows a previously active
-    /// one. `NeverEnabled`, `Active`, and a pending generation that was never
-    /// followed by an active one keep today's write-through behaviour.
+    /// Inbound v6 plaintext refusal rule (design §3.3 item 0 + upstream NetBird
+    /// #8454 / 0569cf14): `NeverEnabled` (no IPv6 overlay address or
+    /// generation was ever enabled), `Retired`, or a `Pending` generation that
+    /// follows a previously active one. `Active` and the fresh
+    /// `Pending{ever_active: false}` keep the write-through behaviour; the
+    /// fresh-pending case is intentional — that generation is in flight, not
+    /// invalidated, so it is not a disabled/stale-generation drop.
     fn refuses_inbound_v6(self) -> bool {
         match self {
-            V6Lifecycle::Retired => true,
+            V6Lifecycle::NeverEnabled | V6Lifecycle::Retired => true,
             V6Lifecycle::Pending { ever_active, .. } => ever_active,
-            V6Lifecycle::NeverEnabled | V6Lifecycle::Active { .. } => false,
+            V6Lifecycle::Active { .. } => false,
         }
     }
 }
@@ -473,6 +481,28 @@ fn v6_gen_receipt_stale_line(gen: u64, state: &str) -> String {
 /// was invalidated; its number is never reused.
 fn v6_gen_retire_line(gen: u64, reason: &str) -> String {
     format!("N6_WG_DEVICE|v6-gen|retire|gen={gen}|reason={reason}")
+}
+
+/// `N6_WG_DEVICE|v6-drop|reason=<reason>|peer=<short>` — inbound v6 plaintext
+/// refused before the TUN. `reason` is `disabled-never-enabled` (`NeverEnabled`)
+/// or `stale-generation` (`Retired` / `Pending` after an active generation).
+fn v6_inbound_drop_line(reason: &str, peer: &str) -> String {
+    format!("N6_WG_DEVICE|v6-drop|reason={reason}|peer={peer}")
+}
+
+// Test-only capture of the inbound v6 refusal lines emitted on THIS thread
+// (repo idiom, cf. `dns_runtime`'s `GROUP_LINES`): the tests drive
+// `process_outcome` on their own thread.
+#[cfg(test)]
+thread_local! {
+    static V6_INBOUND_DROP_LINES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drained capture of the inbound v6 refusal lines (test only).
+#[cfg(test)]
+fn take_v6_inbound_drop_lines() -> Vec<String> {
+    V6_INBOUND_DROP_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
 // ---------------------------------------------------------------------------
@@ -613,11 +643,16 @@ pub struct WgDeviceStats {
     /// Diagnostic only: never serialized into any existing JSON/log line.
     pub ipv6_link_local_drops: u64,
     /// S1 inbound IPv6 plaintext dropped because the applied TUN generation
-    /// is RETIRED (design §3.3 item 0 / §4 S1). `NeverEnabled` keeps the
-    /// pre-v6 write-through behaviour, so this counter only moves on a
-    /// generation that was active and has been invalidated. Diagnostic only:
-    /// never serialized into any existing JSON/log line.
+    /// is RETIRED, or a PENDING successor follows one (design §3.3 item 0 /
+    /// §4 S1). Diagnostic only: never serialized into any existing JSON/log
+    /// line.
     pub v6_stale_generation_drops: u64,
+    /// Inbound IPv6 plaintext refused while the lifecycle is `NeverEnabled`
+    /// (no IPv6 overlay was ever enabled on this device — upstream NetBird
+    /// #8454 / 0569cf14). Kept separate from `v6_stale_generation_drops` so
+    /// the stale-generation counter keeps its original meaning. Diagnostic
+    /// only: never serialized into any existing JSON/log line.
+    pub v6_never_enabled_drops: u64,
     /// S4 (v6 capture self-check): destination of the LAST outbound IPv6 frame
     /// dropped because no `allowed_ips_v6` prefix matched it, and how many such
     /// drops happened in the CURRENT generation lifetime. Both are cleared by
@@ -1801,13 +1836,14 @@ pub struct WgDevice {
     /// peer set or a session state changes.
     managed_routes: Vec<ManagedRouteEntry>,
     /// S1 IPv6 data-plane lifecycle. Default [`V6Lifecycle::NeverEnabled`]
-    /// keeps every pre-v6 output and drop rule byte-identical; the generation
-    /// receipt discipline is S1-b (see [`V6Lifecycle`]).
+    /// keeps the pre-v6 outbound/drop rules; inbound v6 plaintext is refused
+    /// (upstream NetBird #8454) and its IPv4 path stays untouched. The
+    /// generation receipt discipline is S1-b (see [`V6Lifecycle`]).
     v6_lifecycle: V6Lifecycle,
     /// `true` once a generation on this device has been confirmed Active.
     /// A later `Pending` generation inherits it (design §3.3 item 0: the
     /// pending successor of an active generation refuses inbound v6, the
-    /// never-active one keeps the never-enabled write-through behaviour).
+    /// fresh never-active one keeps its in-flight write-through behaviour).
     v6_ever_active: bool,
     /// S4-d: OUR v6 overlay interface address of the current generation
     /// (`desired_cfg`'s host address). `None` = no generation's address is
@@ -3887,20 +3923,36 @@ impl WgDevice {
         let len = plain.len();
         match op {
             OP_TUN_V4 | OP_TUN_V6 => {
-                // S1-b: the inbound generation gate. `NeverEnabled` keeps
-                // today's write-through behaviour verbatim (T0 v3: the "off"
-                // statement covers never-enabled only); `Active` writes as
-                // today; a `Retired` generation — and the `Pending` successor
-                // of a generation that was once Active — REFUSES v6 plaintext
-                // (`v6_stale_generation_drops`), because that traffic belongs
-                // to a configuration the platform no longer carries.
-                // OP_TUN_V4 is untouched in every state.
+                // S1-b + upstream NetBird #8454 (0569cf14): the inbound v6
+                // generation gate. `NeverEnabled` (no IPv6 overlay address)
+                // REFUSES v6 plaintext (`v6_never_enabled_drops`); `Active`
+                // writes as today; a `Retired` generation — and the
+                // `Pending` successor of a generation that was once Active —
+                // REFUSES v6 plaintext (`v6_stale_generation_drops`), because
+                // that traffic belongs to a configuration the platform no
+                // longer carries. `Pending{ever_active: false}` deliberately
+                // still writes (fresh, in-flight generation). OP_TUN_V4 is
+                // untouched in every state.
                 if op == OP_TUN_V6 && self.v6_lifecycle.refuses_inbound_v6() {
-                    self.stats.v6_stale_generation_drops += 1;
-                    emit(&format!(
-                        "N6_WG_DEVICE|v6-drop|reason=stale-generation|peer={}",
-                        crate::peer_conn::peer_short(&self.peers[idx].key_b64)
-                    ));
+                    let reason = if matches!(self.v6_lifecycle, V6Lifecycle::NeverEnabled) {
+                        self.stats.v6_never_enabled_drops += 1;
+                        if self.stats.v6_never_enabled_drops > 3
+                            && self.stats.v6_never_enabled_drops % 100 != 0
+                        {
+                            return;
+                        }
+                        "disabled-never-enabled"
+                    } else {
+                        self.stats.v6_stale_generation_drops += 1;
+                        "stale-generation"
+                    };
+                    let line = v6_inbound_drop_line(
+                        reason,
+                        &crate::peer_conn::peer_short(&self.peers[idx].key_b64),
+                    );
+                    emit(&line);
+                    #[cfg(test)]
+                    V6_INBOUND_DROP_LINES.with(|lines| lines.borrow_mut().push(line));
                     return;
                 }
                 let frame = plain;
@@ -8474,14 +8526,62 @@ mod route_overlay_tests {
     }
 
     #[test]
-    fn inbound_v6_is_written_when_never_enabled_or_active_and_refused_when_retired() {
+    fn never_enabled_inbound_v6_is_dropped_counted_and_logged() {
         let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
-        slot.apply_peers(&[peer_entry(&key32(0x44), [100, 108, 1, 1])])
+        let key = key32(0x44);
+        slot.apply_peers(&[peer_entry(&key, [100, 108, 1, 1])])
             .expect("peer registers");
         let frame = ipv6_udp_frame(v6_octets("fd00::1"));
-        for state in [V6Lifecycle::NeverEnabled, V6Lifecycle::Active { gen: 1 }] {
-            slot.with_device(|d| {
-                d.set_v6_lifecycle(state);
+        let _ = take_v6_inbound_drop_lines();
+        slot.with_device(|d| {
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+            let never0 = d.stats().v6_never_enabled_drops;
+            let stale0 = d.stats().v6_stale_generation_drops;
+            let rx0 = d.stats().rx_bytes_to_tun;
+            let mut out = WgInbound::default();
+            d.process_outcome(
+                0,
+                OP_TUN_V6,
+                &frame,
+                InboundPath::Udp(([127, 0, 0, 1], 40000)),
+                &mut out,
+            );
+            assert_eq!(out.wrote_tun, 0, "NeverEnabled must not write v6 plaintext");
+            assert_eq!(d.stats().v6_never_enabled_drops, never0 + 1);
+            assert_eq!(d.stats().v6_stale_generation_drops, stale0);
+            assert_eq!(d.stats().rx_bytes_to_tun, rx0, "nothing reached the TUN");
+            assert_eq!(
+                take_v6_inbound_drop_lines(),
+                vec![format!(
+                    "N6_WG_DEVICE|v6-drop|reason=disabled-never-enabled|peer={}",
+                    crate::peer_conn::peer_short(&key)
+                )],
+                "the refusal must carry its own reason token"
+            );
+        })
+        .expect("device");
+        assert!(tun_read(tun_end).is_none(), "nothing reached the never-enabled TUN");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn never_enabled_inbound_v6_log_is_sampled_and_tun_stays_untouched() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        let key = key32(0x47);
+        slot.apply_peers(&[peer_entry(&key, [100, 108, 1, 1])])
+            .expect("peer registers");
+        let frame = ipv6_udp_frame(v6_octets("fd00::1"));
+        let expected_line = format!(
+            "N6_WG_DEVICE|v6-drop|reason=disabled-never-enabled|peer={}",
+            crate::peer_conn::peer_short(&key)
+        );
+        let _ = take_v6_inbound_drop_lines();
+        slot.with_device(|d| {
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+            let mut logs = Vec::new();
+            for n in 1..=201u64 {
                 let mut out = WgInbound::default();
                 d.process_outcome(
                     0,
@@ -8490,14 +8590,82 @@ mod route_overlay_tests {
                     InboundPath::Udp(([127, 0, 0, 1], 40000)),
                     &mut out,
                 );
-                assert_eq!(out.wrote_tun, frame.len(), "{state:?} writes the v6 frame");
-            })
-            .expect("device");
-            assert_eq!(tun_read(tun_end).as_deref(), Some(frame.as_slice()), "{state:?}");
+                assert_eq!(out.wrote_tun, 0, "packet {n} must not reach the TUN");
+                let emitted = take_v6_inbound_drop_lines();
+                let expected_now = if n <= 3 || n % 100 == 0 { 1 } else { 0 };
+                assert_eq!(emitted.len(), expected_now, "packet {n} emitted {emitted:?}");
+                logs.extend(emitted);
+                assert_eq!(d.stats().v6_never_enabled_drops, n);
+            }
+            assert_eq!(logs.len(), 5, "first 3 + every 100th: {logs:?}");
+            assert!(logs.iter().all(|line| line == &expected_line), "{logs:?}");
+        })
+        .expect("device");
+        assert_eq!(
+            slot.with_device(|d| d.stats().v6_never_enabled_drops).expect("device"),
+            201
+        );
+        assert!(tun_read(tun_end).is_none(), "no packet reached the TUN");
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
         }
+    }
+
+    #[test]
+    fn never_enabled_inbound_v4_still_writes_the_tun() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.apply_peers(&[peer_entry(&key32(0x45), [100, 108, 1, 1])])
+            .expect("peer registers");
+        let frame = [
+            0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 1, 10, 77, 0, 9, 0, 53, 0, 53,
+            0, 8, 0, 0,
+        ];
+        slot.with_device(|d| {
+            assert_eq!(d.v6_lifecycle(), V6Lifecycle::NeverEnabled);
+            let never0 = d.stats().v6_never_enabled_drops;
+            let mut out = WgInbound::default();
+            d.process_outcome(
+                0,
+                OP_TUN_V4,
+                &frame,
+                InboundPath::Udp(([127, 0, 0, 1], 40002)),
+                &mut out,
+            );
+            assert_eq!(out.wrote_tun, frame.len(), "v4 keeps writing under NeverEnabled");
+            assert_eq!(d.stats().v6_never_enabled_drops, never0);
+        })
+        .expect("device");
+        assert_eq!(tun_read(tun_end).as_deref(), Some(&frame[..]));
+        for fd in [wg_raw, tun_raw, tun_end] {
+            unsafe { sys::close(fd) };
+        }
+    }
+
+    #[test]
+    fn inbound_v6_is_written_when_active_and_refused_when_retired() {
+        let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
+        slot.apply_peers(&[peer_entry(&key32(0x46), [100, 108, 1, 1])])
+            .expect("peer registers");
+        let frame = ipv6_udp_frame(v6_octets("fd00::1"));
+        slot.with_device(|d| {
+            d.set_v6_lifecycle(V6Lifecycle::Active { gen: 1 });
+            let mut out = WgInbound::default();
+            d.process_outcome(
+                0,
+                OP_TUN_V6,
+                &frame,
+                InboundPath::Udp(([127, 0, 0, 1], 40000)),
+                &mut out,
+            );
+            assert_eq!(out.wrote_tun, frame.len(), "Active writes the v6 frame");
+        })
+        .expect("device");
+        assert_eq!(tun_read(tun_end).as_deref(), Some(frame.as_slice()), "Active");
+        let _ = take_v6_inbound_drop_lines();
         slot.with_device(|d| {
             d.set_v6_lifecycle(V6Lifecycle::Retired);
             let stale0 = d.stats().v6_stale_generation_drops;
+            let never0 = d.stats().v6_never_enabled_drops;
             let mut out = WgInbound::default();
             d.process_outcome(
                 0,
@@ -8508,6 +8676,14 @@ mod route_overlay_tests {
             );
             assert_eq!(out.wrote_tun, 0, "a retired generation must not write the TUN");
             assert_eq!(d.stats().v6_stale_generation_drops, stale0 + 1);
+            assert_eq!(d.stats().v6_never_enabled_drops, never0);
+            let lines = take_v6_inbound_drop_lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("N6_WG_DEVICE|v6-drop|reason=stale-generation|peer="),
+                "{}",
+                lines[0]
+            );
         })
         .expect("device");
         assert!(tun_read(tun_end).is_none(), "nothing reached the retired TUN");
@@ -8698,9 +8874,11 @@ mod route_overlay_tests {
         }
     }
 
-    /// S1-b inbound rule: a Pending generation writes v6 to the TUN ONLY when
-    /// no generation was ever active (`ever_active == false`, the never-enabled
-    /// behaviour); the pending successor of an active generation REFUSES it.
+    /// S1-b inbound rule: a fresh Pending generation writes v6 to the TUN when
+    /// no generation was ever active (`ever_active == false`: the generation
+    /// is in flight, not invalidated — NeverEnabled itself now refuses inbound
+    /// v6 per upstream NetBird #8454); the pending successor of an active
+    /// generation REFUSES it.
     #[test]
     fn ipv6_pending_inbound_writes_only_before_ever_active() {
         let (slot, wg_raw, tun_raw, tun_end) = fed_slot();
