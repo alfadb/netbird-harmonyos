@@ -83,7 +83,7 @@
 //! 驱动注册/收帧/发帧/断流重连（每次重连重新 register + 经 tonic 连接器
 //! 重取受保护 fd，语义归 [`crate::signal`] 所有，本层不绕过）。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -467,7 +467,19 @@ impl GatherExec for InlineGatherExec {
 pub const TICK_SLOW_LOG_MS: u64 = 200;
 
 /// 周期性健康摘要的间隔（每个有会话的 peer 一行，§5 item 5）。
-pub const HEALTH_SUMMARY_MS: u64 = 10_000;
+/// Log-volume reduction: normal per-peer health is summarized once per 300 s
+/// (`N5c_ICE|health-summary`) and only when the window saw a facts change or
+/// zero-success; silent healthy peers emit no summary. Abnormal samples still
+/// emit the original per-event `N5c_ICE|health` line immediately.
+pub const HEALTH_SUMMARY_MS: u64 = 300_000;
+
+/// 60 s cadence for the periodic pump/mux and per-peer signal frame summaries.
+pub const PERIODIC_SUMMARY_MS: u64 = 60_000;
+
+/// Internal 10 s health sampling cadence: each sample decides whether the
+/// peer is healthy (counted into the 60 s summary) or anomalous (per-event
+/// `N5c_ICE|health` line).
+pub const HEALTH_SAMPLE_MS: u64 = 10_000;
 
 // ---------------------------------------------------------------------------
 // 事件驱动的 ICE 泵：唤醒器 + 唤醒原因计数
@@ -1520,6 +1532,177 @@ struct GatherInFlight {
 // per-peer 内部状态
 // ---------------------------------------------------------------------------
 
+/// 60 s 正常 health 汇总窗口：每 10 s 样本一次，窗口关闭时报告窗口内的
+/// 健康样本数 `ok=`（关闭那一拍的样本属于下一个窗口）。
+#[derive(Debug, Default)]
+struct HealthSummaryWindow {
+    start_ms: Option<u64>,
+    ok: u64,
+    dirty: bool,
+}
+
+impl HealthSummaryWindow {
+    fn record(&mut self, now_ms: u64, ok: bool, dirty_now: bool) -> Option<(u64, bool)> {
+        let mut closed = None;
+        match self.start_ms {
+            None => self.start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= HEALTH_SUMMARY_MS => {
+                closed = Some((self.ok, self.dirty));
+                self.ok = 0;
+                self.dirty = false;
+                self.start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        if ok {
+            self.ok += 1;
+        }
+        if dirty_now {
+            self.dirty = true;
+        }
+        closed
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.start_ms.is_some() {
+            self.dirty = true;
+        }
+    }
+}
+
+/// Per-peer facts that define an ABNORMAL health observation (LOG-VOLUME
+/// follow-up): state, role, direct↔relay transport and the nominal (selected)
+/// pair. Pair-level check failures/timeouts are deliberately NOT here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HealthFacts {
+    state: PeerIceState,
+    controlling: Option<bool>,
+    transport: PeerTransport,
+    selected: Option<(usize, [u8; 4], u16)>,
+}
+
+/// Per-peer 10 s counter window for repeated `N11_ICE|failed|…` lines with the
+/// same reason. The first occurrence and a reason change stay per event; the
+/// counts of all failures in the window are emitted as one `N11_ICE|agg` line.
+#[derive(Debug, Default)]
+struct N11FailWindow {
+    start_ms: Option<u64>,
+    counts: BTreeMap<String, u64>,
+}
+
+fn n11_reason_field(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+impl N11FailWindow {
+    fn record(&mut self, reason: &str, now_ms: u64) {
+        if self.start_ms.is_none() {
+            self.start_ms = Some(now_ms);
+        }
+        *self.counts.entry(n11_reason_field(reason)).or_insert(0) += 1;
+    }
+
+    fn flush(&mut self, now_ms: u64, peer: &str) -> Option<String> {
+        let start = self.start_ms?;
+        if now_ms.saturating_sub(start) < 10_000 || self.counts.is_empty() {
+            return None;
+        }
+        let mut line = format!("N11_ICE|agg|peer={peer}");
+        for (field, count) in &self.counts {
+            line.push_str(&format!("|{field}={count}"));
+        }
+        line.push_str(&format!("|window_ms={}", now_ms.saturating_sub(start)));
+        self.start_ms = None;
+        self.counts.clear();
+        Some(line)
+    }
+}
+
+/// 每 peer 60 s 的 signal 帧计数窗口（LOG-VOLUME §5：逐帧 `signal-rx` 改为
+/// 计数聚合；解析错误/拒绝仍由各自路径逐条保留）。
+#[derive(Debug, Default)]
+struct SignalRxWindow {
+    start_ms: Option<u64>,
+    offer: u64,
+    answer: u64,
+    candidate: u64,
+}
+
+/// Per-peer 300 s summary for repeated successful N5c detail kinds. The
+/// original detail line is emitted only when its short signature changes;
+/// every success is counted, and a quiet window writes no line.
+#[derive(Debug, Default)]
+struct N5cDetailWindow {
+    start_ms: Option<u64>,
+    counts: BTreeMap<String, u64>,
+    last_signatures: BTreeMap<String, String>,
+}
+
+impl N5cDetailWindow {
+    fn note(
+        &mut self,
+        now_ms: u64,
+        field: &str,
+        change_key: &str,
+        signature: &str,
+    ) -> bool {
+        if self.start_ms.is_none() {
+            self.start_ms = Some(now_ms);
+        }
+        *self.counts.entry(field.to_string()).or_insert(0) += 1;
+        let changed = self.last_signatures.get(change_key).map(String::as_str) != Some(signature);
+        if changed {
+            self.last_signatures.insert(change_key.to_string(), signature.to_string());
+        }
+        changed
+    }
+
+    fn flush(&mut self, now_ms: u64, peer: &str) -> Option<String> {
+        let start = self.start_ms?;
+        if now_ms.saturating_sub(start) < HEALTH_SUMMARY_MS || self.counts.is_empty() {
+            return None;
+        }
+        let mut line = format!("N5c_ICE|detail-summary|peer={peer}|window_s=300");
+        for (field, count) in &self.counts {
+            line.push_str(&format!("|{field}={count}"));
+        }
+        self.start_ms = None;
+        self.counts.clear();
+        Some(line)
+    }
+}
+
+impl SignalRxWindow {
+    fn record(&mut self, peer: &str, kind: PeerSignalKind, now_ms: u64) -> Option<String> {
+        let mut line = None;
+        match self.start_ms {
+            None => self.start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= PERIODIC_SUMMARY_MS => {
+                if self.offer + self.answer + self.candidate > 0 {
+                    line = Some(format!(
+                        "N5c_ICE|signal-rx-summary|peer={peer}|offer={}|answer={}|candidate={}|window_s=60",
+                        self.offer, self.answer, self.candidate,
+                    ));
+                }
+                self.offer = 0;
+                self.answer = 0;
+                self.candidate = 0;
+                self.start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        match kind {
+            PeerSignalKind::Offer => self.offer += 1,
+            PeerSignalKind::Answer => self.answer += 1,
+            PeerSignalKind::Candidate => self.candidate += 1,
+        }
+        line
+    }
+}
+
 struct PeerConn {
     key: String,
     state: PeerIceState,
@@ -1601,8 +1784,24 @@ struct PeerConn {
     /// [`PeerIceOrchestrator::set_network_available`] 在可用性变化时清零。
     guard_offline_logged: bool,
     /// 上一次输出健康摘要行的时刻（0 = 尚未输出过；见
-    /// [`HEALTH_SUMMARY_MS`]）。
+    /// [`HEALTH_SAMPLE_MS`]）。
     last_health_ms: u64,
+    /// 60 s 正常 health 汇总窗口（`ok=` 是窗口内健康样本数）。
+    health_summary: HealthSummaryWindow,
+    /// 上一次 health 观测的状态/角色/路径/选中 pair：任何一项变化都逐条
+    /// 保留原格式 `N5c_ICE|health`（配对级失败不算异常）。
+    last_health_facts: Option<HealthFacts>,
+    /// 每 peer 60 s 的 signal 帧计数窗口（`N5c_ICE|signal-rx-summary`）。
+    signal_rx_window: SignalRxWindow,
+    /// 上一次 health 见到的 peer 状态（orchestrator 用它给会话标记
+    /// "状态变化时的 timeout"）。
+    last_session_state: Option<PeerIceState>,
+    /// 上一次逐条打印的 `N11_ICE|failed` reason（原因变化才再逐条）。
+    n11_last_reason: Option<String>,
+    /// 每 peer 10 s 的 N11 失败原因计数窗口。
+    n11_fail_window: N11FailWindow,
+    /// 每 peer 300 s 的 N5c 重复成功明细计数窗口（仅变化时逐条）。
+    n5c_detail_window: N5cDetailWindow,
     /// 正在跑的异步本地候选收集（STAGE 1）。`None` = 没有收集在跑。
     gather: Option<GatherInFlight>,
     /// 0.0.34（peer-status lag REPORT §5 F1）：上一拍记录的
@@ -1657,6 +1856,13 @@ impl PeerConn {
             guard_hourly: false,
             guard_offline_logged: false,
             last_health_ms: 0,
+            health_summary: HealthSummaryWindow::default(),
+            last_health_facts: None,
+            signal_rx_window: SignalRxWindow::default(),
+            last_session_state: None,
+            n11_last_reason: None,
+            n11_fail_window: N11FailWindow::default(),
+            n5c_detail_window: N5cDetailWindow::default(),
             gather: None,
             edge_facts: None,
             relay_carrier_attached: false,
@@ -2043,13 +2249,13 @@ impl PeerIceOrchestrator {
         push(if self.last_pump_stats_ms == 0 {
             now_ms
         } else {
-            self.last_pump_stats_ms.saturating_add(HEALTH_SUMMARY_MS)
+            self.last_pump_stats_ms.saturating_add(PERIODIC_SUMMARY_MS)
         });
         if self.ice_mux().is_some() {
             push(if self.last_mux_stats_ms == 0 {
                 now_ms
             } else {
-                self.last_mux_stats_ms.saturating_add(HEALTH_SUMMARY_MS)
+                self.last_mux_stats_ms.saturating_add(PERIODIC_SUMMARY_MS)
             });
         }
         for p in &self.peers {
@@ -2058,8 +2264,14 @@ impl PeerIceOrchestrator {
                 push(if p.last_health_ms == 0 {
                     now_ms
                 } else {
-                    p.last_health_ms.saturating_add(HEALTH_SUMMARY_MS)
+                    p.last_health_ms.saturating_add(HEALTH_SAMPLE_MS)
                 });
+            }
+            if let Some(start) = p.n11_fail_window.start_ms {
+                push(start.saturating_add(10_000));
+            }
+            if let Some(start) = p.n5c_detail_window.start_ms {
+                push(start.saturating_add(HEALTH_SUMMARY_MS));
             }
             if let Some(session) = p.session.as_ref() {
                 if let Some(t) = session.next_deadline_ms(now_ms) {
@@ -2230,7 +2442,7 @@ impl PeerIceOrchestrator {
     /// STAGE 2：把骑着一枚**已被替换**的 mux 的会话整段拆掉重协商。壳层在
     /// 物理网络切换（recreate + 重新 protect）之后会重新 feed 一枚 mux，
     /// 旧会话的候选端口在新 mux 上不存在，留着就是永久沉默的死路径。
-    fn drop_stale_mux_sessions(&mut self, _now_ms: u64) {
+    fn drop_stale_mux_sessions(&mut self, now_ms: u64) {
         let current = self.ice_mux().map(|m| Arc::as_ptr(&m));
         let stale: Vec<usize> = self
             .peers
@@ -2242,7 +2454,7 @@ impl PeerIceOrchestrator {
             })
             .collect();
         for idx in stale {
-            self.drop_session(idx, PeerIceState::Failed, "ice-mux-replaced");
+            self.drop_session(idx, PeerIceState::Failed, "ice-mux-replaced", now_ms);
         }
     }
 
@@ -2503,9 +2715,6 @@ impl PeerIceOrchestrator {
             self.unknown_signal += 1; // 非网络图 peer：丢弃，不报错
             return Ok(());
         };
-        // signal-rx 行的 kind 相关附加字段（§5 item 3：candidate 记解析后
-        // 的类型/地址）。
-        let mut rx_extra = String::new();
         match kind {
             PeerSignalKind::Offer => {
                 let creds = parse_ufrag_pwd(payload)?;
@@ -2551,6 +2760,8 @@ impl PeerIceOrchestrator {
                     peer.pending_remote.clear();
                     peer.session_at_ms = 0;
                     peer.last_health_ms = 0;
+                    peer.health_summary = HealthSummaryWindow::default();
+                    peer.last_health_facts = None;
                 }
                 let had_session = self.peers[idx].session.is_some();
                 if !had_session {
@@ -2589,7 +2800,7 @@ impl PeerIceOrchestrator {
                                 peer_short(&peer.key),
                                 peer.session_at_ms
                             ));
-                            self.drop_session(idx, PeerIceState::Failed, "gather-failed");
+                            self.drop_session(idx, PeerIceState::Failed, "gather-failed", now_ms);
                         }
                     }
                     // 内联执行者（host harness）在同一拍里跑完 round：立刻取件，
@@ -2633,29 +2844,45 @@ impl PeerIceOrchestrator {
                         for cand in &local_cands {
                             peer.outbox.push_back((PeerSignalKind::Candidate, cand.marshal()));
                         }
-                        crate::hilog::emit(&format!(
-                            "N5c_ICE|glare-rx|peer={}|round={}|creds=new|role={}|cands={}",
-                            peer_short(&peer.key),
-                            peer.session_at_ms,
-                            if peer.session.as_ref().expect("session checked").is_controlling() {
-                                "controlling"
-                            } else {
-                                "controlled"
-                            },
-                            local_cands.len(),
-                        ));
+                        let role = if peer.session.as_ref().expect("session checked").is_controlling() {
+                            "controlling"
+                        } else {
+                            "controlled"
+                        };
+                        let signature = format!("creds=new|{role}|{}", local_cands.len());
+                        if peer.n5c_detail_window.note(
+                            now_ms,
+                            "glare_rx",
+                            "glare-rx",
+                            &signature,
+                        ) {
+                            crate::hilog::emit(&format!(
+                                "N5c_ICE|glare-rx|peer={}|round={}|creds=new|role={role}|cands={}",
+                                peer_short(&peer.key),
+                                peer.session_at_ms,
+                                local_cands.len(),
+                            ));
+                        }
                     } else {
-                        let peer = &self.peers[idx];
-                        crate::hilog::emit(&format!(
-                            "N5c_ICE|glare-rx|peer={}|round={}|creds=same|role={}|cands=0",
-                            peer_short(&peer.key),
-                            peer.session_at_ms,
-                            if peer.session.as_ref().expect("session checked").is_controlling() {
-                                "controlling"
-                            } else {
-                                "controlled"
-                            },
-                        ));
+                        let peer = &mut self.peers[idx];
+                        let role = if peer.session.as_ref().expect("session checked").is_controlling() {
+                            "controlling"
+                        } else {
+                            "controlled"
+                        };
+                        let signature = format!("creds=same|{role}|0");
+                        if peer.n5c_detail_window.note(
+                            now_ms,
+                            "glare_rx",
+                            "glare-rx",
+                            &signature,
+                        ) {
+                            crate::hilog::emit(&format!(
+                                "N5c_ICE|glare-rx|peer={}|round={}|creds=same|role={role}|cands=0",
+                                peer_short(&peer.key),
+                                peer.session_at_ms,
+                            ));
+                        }
                     }
                     // 回 ANSWER（上游 `sendAnswer` 对每个 Offer 无条件执行）。
                     // 本地候选未就绪（`answer_owed` 仍欠着）时跳过 ——
@@ -2695,6 +2922,8 @@ impl PeerIceOrchestrator {
                     peer.pending_remote.clear();
                     peer.session_at_ms = 0;
                     peer.last_health_ms = 0;
+                    peer.health_summary = HealthSummaryWindow::default();
+                    peer.last_health_facts = None;
                 }
                 if self.peers[idx].session.is_none() {
                     // 无会话的 ANSWER = 对端应答了**已被拆掉**的那次 OFFER
@@ -2738,7 +2967,7 @@ impl PeerIceOrchestrator {
                                 peer_short(&peer.key),
                                 peer.session_at_ms
                             ));
-                            self.drop_session(idx, PeerIceState::Failed, "gather-failed");
+                            self.drop_session(idx, PeerIceState::Failed, "gather-failed", now_ms);
                         }
                     }
                     let _ = self.pump_gather(idx, now_ms, pass_start_ms);
@@ -2755,12 +2984,6 @@ impl PeerIceOrchestrator {
             }
             PeerSignalKind::Candidate => {
                 let cand = Candidate::unmarshal(payload)?;
-                rx_extra = format!(
-                    "|cand={}/{}:{}",
-                    cand.typ.as_str(),
-                    cand.address,
-                    cand.port
-                );
                 let peer = &mut self.peers[idx];
                 peer.remote_cands_seen += 1;
                 match peer.session.as_mut() {
@@ -2770,16 +2993,11 @@ impl PeerIceOrchestrator {
             }
         }
         self.maybe_start(idx, now_ms);
-        let peer = &self.peers[idx];
-        crate::hilog::emit(&format!(
-            "N5c_ICE|signal-rx|kind={}|peer={}|round={}{rx_extra}",
-            match kind {
-                PeerSignalKind::Offer => "offer", PeerSignalKind::Answer => "answer",
-                PeerSignalKind::Candidate => "candidate",
-            },
-            peer.key.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>(),
-            peer.session_at_ms,
-        ));
+        let peer = &mut self.peers[idx];
+        let peer_id = peer_short(&peer.key);
+        if let Some(line) = peer.signal_rx_window.record(&peer_id, kind, now_ms) {
+            crate::hilog::emit(&line);
+        }
         // 收到该 peer 的信令 = 远端不静默：不再有「连续静默」计数（那套自造
         // 退避随 guard 节拍一起删除）。重谈判的节奏只由 guard 决定，而
         // guard 的复位条件是断连/网络事件（`guard.go:141-177`），不是收帧。
@@ -2855,7 +3073,7 @@ impl PeerIceOrchestrator {
         // 快照，节奏与健康摘要同源（[`HEALTH_SUMMARY_MS`]，`periodic=1` 标明
         // 它不是某一拍的读结果）。只读 `stats()`，不 drain、不改任何状态。
         if self.last_mux_stats_ms == 0
-            || now_ms.saturating_sub(self.last_mux_stats_ms) >= HEALTH_SUMMARY_MS
+            || now_ms.saturating_sub(self.last_mux_stats_ms) >= PERIODIC_SUMMARY_MS
         {
             if let Some(mux) = self.ice_mux() {
                 self.last_mux_stats_ms = now_ms;
@@ -2870,7 +3088,7 @@ impl PeerIceOrchestrator {
         // 是第一拍的 `now_ms`，因此第一次输出时窗口已经是一个满周期。
         if self.last_pump_stats_ms == 0 {
             self.last_pump_stats_ms = now_ms;
-        } else if now_ms.saturating_sub(self.last_pump_stats_ms) >= HEALTH_SUMMARY_MS {
+        } else if now_ms.saturating_sub(self.last_pump_stats_ms) >= PERIODIC_SUMMARY_MS {
             let window_ms = now_ms.saturating_sub(self.last_pump_stats_ms);
             let passes = self.pump_passes_window;
             self.last_pump_stats_ms = now_ms;
@@ -2886,6 +3104,11 @@ impl PeerIceOrchestrator {
         // 壳层换过 mux（物理网络切换后重新 protect + feed）：仍骑旧 mux 的
         // 会话已经是死路径，拆掉重协商。
         self.drop_stale_mux_sessions(now_ms);
+        let relay_transport_up = self
+            .relay_plane
+            .as_ref()
+            .map(|link| link.transport_up())
+            .unwrap_or(true);
         let len = self.peers.len();
         for idx in 0..len {
             // STAGE 1（官方对齐审计 §2.7）：异步收集的**取件点**。每拍开头把
@@ -2915,6 +3138,12 @@ impl PeerIceOrchestrator {
             // 会话泵（无条件）：收包/检查/keepalive/超时不依赖 signal 流。
             {
                 let peer = &mut self.peers[idx];
+                if peer.last_session_state != Some(peer.state) {
+                    peer.last_session_state = Some(peer.state);
+                    if let Some(session) = peer.session.as_mut() {
+                        session.note_peer_state_change();
+                    }
+                }
                 if let Some(session) = peer.session.as_mut() {
                     if let Err(e) = session.run_once(now_ms) {
                         peer.last_error = Some(ErrorClass::from_management(&e));
@@ -2935,12 +3164,15 @@ impl PeerIceOrchestrator {
                 }
             }
             self.drain_events(idx, now_ms);
+            self.flush_n11_agg(idx, now_ms);
+            self.flush_n5c_detail_summary(idx, now_ms);
             // 周期性健康摘要（§5 item 5）：每个有已 start 会话的 peer 每
             // [`HEALTH_SUMMARY_MS`] 一行 —— 检查收发/入站/候选对状态计数。
             // `pair_snapshots()` 自 N5b 起就存在而无人调用，真机
             // 2026-10-05 的日志完全没有 per-check 观测，这一行是下次
             // 判读 H1/H3/H4 的最低配证据。
-            self.emit_health_summary(idx, now_ms);
+            let carrier_attached = self.peers[idx].relay_carrier_attached;
+            self.emit_health_summary(idx, now_ms, carrier_attached, relay_transport_up);
         }
         // 0.0.34（peer-status lag REPORT §5 F1）：本拍所有 per-peer 渲染事实
         // 都改完了——与上一拍的值比较，变了就抬**一次**边沿（本拍内多个
@@ -2962,6 +3194,26 @@ impl PeerIceOrchestrator {
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+
+    /// Flush one peer's 10 s N11 failure-reason window into `N11_ICE|agg`
+    /// (called every pump pass; the deadline is armed by `next_deadline_ms`).
+    fn flush_n11_agg(&mut self, idx: usize, now_ms: u64) {
+        let peer = &mut self.peers[idx];
+        let peer_id = peer_short(&peer.key);
+        if let Some(line) = peer.n11_fail_window.flush(now_ms, &peer_id) {
+            crate::hilog::emit(&line);
+        }
+    }
+
+    /// Flush one peer's 300 s N5c repeated-success detail window into
+    /// `N5c_ICE|detail-summary` (quiet windows emit nothing).
+    fn flush_n5c_detail_summary(&mut self, idx: usize, now_ms: u64) {
+        let peer = &mut self.peers[idx];
+        let peer_id = peer_short(&peer.key);
+        if let Some(line) = peer.n5c_detail_window.flush(now_ms, &peer_id) {
+            crate::hilog::emit(&line);
         }
     }
 
@@ -3306,7 +3558,7 @@ impl PeerIceOrchestrator {
                 crate::hilog::emit(&format!(
                     "N5c_ICE|locals-failed|peer={peer_prefix}|round={round}|phase=initiate|reason={e}"
                 ));
-                self.drop_session(idx, PeerIceState::Failed, "gather-failed");
+                self.drop_session(idx, PeerIceState::Failed, "gather-failed", now_ms);
                 return Err(e);
             } else {
                 // 内联执行者（host harness）在同一拍里跑完 round：立刻取件，
@@ -3526,12 +3778,19 @@ impl PeerIceOrchestrator {
         };
         let remote_key = self.peers[idx].key.clone();
         let controlling = session_role(self.local_key.as_deref(), &remote_key, fallback);
-        crate::hilog::emit(&format!(
-            "N5c_ICE|session|peer={}|round={}|role={}|rule={rule}",
-            peer_short(&self.peers[idx].key),
+        let role = if controlling { "controlling" } else { "controlled" };
+        let peer_id = peer_short(&self.peers[idx].key);
+        let signature = format!("{role}|{rule}");
+        if self.peers[idx].n5c_detail_window.note(
             now_ms,
-            if controlling { "controlling" } else { "controlled" },
-        ));
+            "session",
+            "session",
+            &signature,
+        ) {
+            crate::hilog::emit(&format!(
+                "N5c_ICE|session|peer={peer_id}|round={now_ms}|role={role}|rule={rule}"
+            ));
+        }
         let mut session = IceSession::new(creds.clone(), controlling, self.tie_breaker)?;
         // N2 v4.1 P7: the session's outer-source receipts name THIS peer.
         session.set_peer_label(&peer_short(&self.peers[idx].key));
@@ -3552,7 +3811,7 @@ impl PeerIceOrchestrator {
     fn pump_gather(
         &mut self,
         idx: usize,
-        _now_ms: u64,
+        now_ms: u64,
         _pass_start_ms: u64,
     ) -> Result<(), ManagementError> {
         let mut rounds: Vec<crate::ice::SrflxGather> = Vec::new();
@@ -3591,12 +3850,21 @@ impl PeerIceOrchestrator {
                 for ex in &round.exchanges {
                     let server = format!("{}:{}", ex.server.host, ex.server.port);
                     match &ex.outcome {
-                        Ok((addr, port)) => crate::hilog::emit(&format!(
-                            "N5c_ICE|gather-stun|iface=mux|server={server}|ms={}|outcome=mapped|mapped={}:{}",
-                            ex.ms,
-                            std::net::Ipv4Addr::from(*addr),
-                            port
-                        )),
+                        Ok((addr, port)) => {
+                            let mapped = format!("{}:{}", std::net::Ipv4Addr::from(*addr), port);
+                            let change_key = format!("gather-stun|{server}");
+                            if peer.n5c_detail_window.note(
+                                now_ms,
+                                "gather_stun",
+                                &change_key,
+                                &mapped,
+                            ) {
+                                crate::hilog::emit(&format!(
+                                    "N5c_ICE|gather-stun|iface=mux|server={server}|ms={}|outcome=mapped|mapped={mapped}",
+                                    ex.ms,
+                                ));
+                            }
+                        }
                         Err(e) => crate::hilog::emit(&format!(
                             "N5c_ICE|gather-stun|iface=mux|server={server}|ms={}|outcome=failed|reason={e}",
                             ex.ms
@@ -3620,7 +3888,7 @@ impl PeerIceOrchestrator {
                 peer.gather.as_ref().map(|g| g.pending == 0).unwrap_or(true)
             };
             if done {
-                self.finish_gather(idx);
+                self.finish_gather(idx, now_ms);
             }
         }
         Ok(())
@@ -3676,13 +3944,21 @@ impl PeerIceOrchestrator {
                         .collect()
                 })
                 .unwrap_or_default();
-            crate::hilog::emit(&format!(
-                "N5c_ICE|locals-gathered|peer={}|round={}|added={added}|srflx={srflx_count}|advertised={}|cands={}|gather_ms={gather_ms}|pass_ms={pass_ms}",
-                peer.key.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>(),
-                peer.session_at_ms,
-                self.advertised_candidates.len(),
-                bound_addrs.join(","),
-            ));
+            let cands = bound_addrs.join(",");
+            let advertised = self.advertised_candidates.len();
+            let signature = format!("{added}|{srflx_count}|{advertised}|{cands}");
+            if peer.n5c_detail_window.note(
+                now_ms,
+                "locals_gathered",
+                "locals-gathered",
+                &signature,
+            ) {
+                crate::hilog::emit(&format!(
+                    "N5c_ICE|locals-gathered|peer={}|round={}|added={added}|srflx={srflx_count}|advertised={advertised}|cands={cands}|gather_ms={gather_ms}|pass_ms={pass_ms}",
+                    peer.key.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>(),
+                    peer.session_at_ms,
+                ));
+            }
             // 主动发起：候选就绪即入列 OFFER——上游 `GatherCandidates()` 后
             // 立刻 dial 的等价物（`worker_ice.go:255-266`）。判据是**本次收集
             // 的 phase**（`offer_owed`），不是「本 peer 曾经发起过」：应答会话
@@ -3714,18 +3990,26 @@ impl PeerIceOrchestrator {
     /// OFFER/ANSWER，一个 STUN 服务器失败（或所有 STUN 服务器都失败）只是少一类
     /// 候选 —— 上游 `gather.go:526-531` 同样只记一条 warning 并继续
     /// （host 候选与连通性检查不受影响，审计 §2.1 末尾）。
-    fn finish_gather(&mut self, idx: usize) -> Option<ManagementError> {
+    fn finish_gather(&mut self, idx: usize, now_ms: u64) -> Option<ManagementError> {
         let (added, srflx, errors, phase) = match self.peers[idx].gather.take() {
             Some(g) => (g.added, g.srflx, g.errors, g.phase),
             None => return None,
         };
         let peer = &mut self.peers[idx];
-        crate::hilog::emit(&format!(
-            "N5c_ICE|locals-gathered|phase=done|peer={}|round={}|added={added}|srflx={srflx}|errors={}|source={phase}",
-            peer_short(&peer.key),
-            peer.session_at_ms,
-            errors.len(),
-        ));
+        let signature = format!("{added}|{srflx}|{}|{phase}", errors.len());
+        if peer.n5c_detail_window.note(
+            now_ms,
+            "locals_gathered",
+            "locals-gathered-done",
+            &signature,
+        ) {
+            crate::hilog::emit(&format!(
+                "N5c_ICE|locals-gathered|phase=done|peer={}|round={}|added={added}|srflx={srflx}|errors={}|source={phase}",
+                peer_short(&peer.key),
+                peer.session_at_ms,
+                errors.len(),
+            ));
+        }
         // 失败原因进 `last_status`-级观测（不改变会话、不冷却）。
         for (ctx, e) in &errors {
             crate::hilog::emit(&format!(
@@ -3921,7 +4205,7 @@ impl PeerIceOrchestrator {
                     self.wg.recycle_endpoint(&peer.key);
                     crate::hilog::emit("N11_ICE|disconnected|endpoint-recycled");
                     drop(peer);
-                    self.drop_session(idx, PeerIceState::Disconnected, "ice-disconnected");
+                    self.drop_session(idx, PeerIceState::Disconnected, "ice-disconnected", now_ms);
                     if from_connected {
                         self.guard_reset(idx, now_ms);
                     }
@@ -3932,20 +4216,26 @@ impl PeerIceOrchestrator {
                     // N11：回收 WG 端点与 egress，并拆除死会话（关闭其
                     // socket dup = 死路径 fail-closed）；重谈判由 guard 节拍
                     // 驱动（上游 agent Failed → closeAgent，worker_ice.go:591-600）。
-                    self.drop_session(idx, PeerIceState::Failed, &reason);
+                    self.drop_session(idx, PeerIceState::Failed, &reason, now_ms);
                 }
                 IceEvent::Closed => {}
                 IceEvent::CheckSucceeded { remote, rtt_ms, .. } => {
                     // 修复前这里是 `=> {}`（§1.3：最大的观测盲区——整份真机
                     // 日志无法区分"检查从未发出"还是"发出未回应"）。
                     let peer = &mut self.peers[idx];
-                    crate::hilog::emit(&format!(
-                        "N5c_ICE|check-ok|peer={}|round={}|remote={}:{}|rtt_ms={rtt_ms}",
-                        peer_short(&peer.key),
-                        peer.session_at_ms,
-                        remote.address,
-                        remote.port
-                    ));
+                    let remote_key = format!("{}:{}", remote.address, remote.port);
+                    if peer.n5c_detail_window.note(
+                        now_ms,
+                        "check_ok",
+                        "check-ok",
+                        &remote_key,
+                    ) {
+                        crate::hilog::emit(&format!(
+                            "N5c_ICE|check-ok|peer={}|round={}|remote={remote_key}|rtt_ms={rtt_ms}",
+                            peer_short(&peer.key),
+                            peer.session_at_ms,
+                        ));
+                    }
                 }
                 // 本地候选的最终形态已在 start_locals/pump_gather 里直接入
                 // outbox（本事件的载荷只是同一事实的重复面）。
@@ -3971,7 +4261,7 @@ impl PeerIceOrchestrator {
     /// `state` 由调用方给出：路径死了（Disconnected）还是谈判失败了（Failed）——
     /// 两者对 `summary()/status()` 都意味着不可达，但观测面上不同。
     /// `reason` 只进日志（公开诊断材料）。
-    fn drop_session(&mut self, idx: usize, state: PeerIceState, reason: &str) {
+    fn drop_session(&mut self, idx: usize, state: PeerIceState, reason: &str, now_ms: u64) {
         let peer = &mut self.peers[idx];
         let round = peer.session_at_ms;
         let peer_prefix = peer_short(&peer.key);
@@ -3996,58 +4286,129 @@ impl PeerIceOrchestrator {
         peer.answer_owed = false;
         peer.session_at_ms = 0;
         peer.last_health_ms = 0;
+        peer.health_summary = HealthSummaryWindow::default();
+        peer.last_health_facts = None;
         // The payload carries WHY the session died — device run 3
-        // needed exactly this and the marker alone said nothing.
-        crate::hilog::emit(&format!(
-            "N11_ICE|failed|session-dropped|renegotiation-armed|reason={reason}|peer={peer_prefix}|round={round}"
-        ));
+        // needed exactly this and the marker alone said nothing. Repeated
+        // failures with the same reason are counted into the 10 s
+        // `N11_ICE|agg` line; the first occurrence and a reason change stay
+        // per event.
+        let keep_line = peer.n11_last_reason.as_deref() != Some(reason);
+        if keep_line {
+            peer.n11_last_reason = Some(reason.to_string());
+        }
+        peer.n11_fail_window.record(reason, now_ms);
+        if keep_line {
+            crate::hilog::emit(&format!(
+                "N11_ICE|failed|session-dropped|renegotiation-armed|reason={reason}|peer={peer_prefix}|round={round}"
+            ));
+        }
     }
 
-    /// 周期性健康摘要（§5 item 5，[`HEALTH_SUMMARY_MS`]）：一行包含
-    /// 检查收发计数（N5b 计数器）与候选对状态分布，会话进入终态
-    /// （Connected/拆除）后自然停发。
-    fn emit_health_summary(&mut self, idx: usize, now_ms: u64) {
-        let due = {
+    /// 每 peer 健康采样（每 [`HEALTH_SAMPLE_MS`]）：正常样本只计数，每
+    /// [`HEALTH_SUMMARY_MS`] 输出一行 `N5c_ICE|health-summary`。
+    ///
+    /// 异常（逐条原格式 `N5c_ICE|health`）= 自上次观测以来 state / role /
+    /// direct↔relay 路径 / 选中 pair 变化，或 peer 不再 nominal，或零成功
+    /// （`checks_ok == 0`）。配对级 check 失败/超时不算异常。
+    fn emit_health_summary(
+        &mut self,
+        idx: usize,
+        now_ms: u64,
+        carrier_attached: bool,
+        relay_transport_up: bool,
+    ) {
+        let (sample_due, facts_changed, facts) = {
             let p = &self.peers[idx];
-            p.session.is_some()
-                && p.started
-                && (p.last_health_ms == 0
-                    || now_ms.saturating_sub(p.last_health_ms) >= HEALTH_SUMMARY_MS)
+            if !(p.session.is_some() && p.started) {
+                return;
+            }
+            let due = p.last_health_ms == 0
+                || now_ms.saturating_sub(p.last_health_ms) >= HEALTH_SAMPLE_MS;
+            let Some(session) = p.session.as_ref() else { return };
+            let reachable = p.state == PeerIceState::Connected && p.endpoint_applied;
+            let facts = HealthFacts {
+                state: p.state,
+                controlling: Some(session.is_controlling()),
+                transport: peer_transport(reachable, carrier_attached, relay_transport_up),
+                selected: session.selected_pair_identity(),
+            };
+            let changed = p.last_health_facts.is_some_and(|prev| prev != facts);
+            (due, changed, facts)
         };
-        if !due {
+        if !sample_due && !facts_changed {
             return;
         }
         let peer = &mut self.peers[idx];
-        peer.last_health_ms = now_ms;
-        let Some(session) = peer.session.as_ref() else { return };
-        let h = session.health();
-        let mut counts = [0usize; 5]; // waiting / in-progress / succeeded / failed / other
-        for snap in session.pair_snapshots() {
-            match snap.state {
-                PairState::Waiting => counts[0] += 1,
-                PairState::InProgress => counts[1] += 1,
-                PairState::Succeeded => counts[2] += 1,
-                PairState::Failed => counts[3] += 1,
-                PairState::Frozen => counts[4] += 1,
+        peer.last_health_facts = Some(facts);
+        let (peer_id, round, age_ms, role, h, counts, nom, ok, zero_success) = {
+            let Some(session) = peer.session.as_ref() else { return };
+            let h = session.health();
+            let mut counts = [0usize; 5]; // waiting / in-progress / succeeded / failed / other
+            for snap in session.pair_snapshots() {
+                match snap.state {
+                    PairState::Waiting => counts[0] += 1,
+                    PairState::InProgress => counts[1] += 1,
+                    PairState::Succeeded => counts[2] += 1,
+                    PairState::Failed => counts[3] += 1,
+                    PairState::Frozen => counts[4] += 1,
+                }
+            }
+            let nominal = facts.selected.is_some();
+            let nom = nominal as u8;
+            let zero_success = h.checks_matched == 0;
+            let ok = !facts_changed && nominal && !zero_success;
+            (
+                peer_short(&peer.key),
+                peer.session_at_ms,
+                now_ms.saturating_sub(peer.session_at_ms),
+                if session.is_controlling() { "ctrl" } else { "ctrl-d" },
+                h,
+                counts,
+                nom,
+                ok,
+                zero_success,
+            )
+        };
+        let closed = if sample_due {
+            peer.last_health_ms = now_ms;
+            peer.health_summary.record(now_ms, ok, facts_changed || zero_success)
+        } else {
+            if facts_changed {
+                peer.health_summary.mark_dirty();
+            }
+            None
+        };
+        if facts_changed || (sample_due && !ok) {
+            crate::hilog::emit(&format!(
+                "N5c_ICE|health|peer={peer_id}|round={round}|age_ms={age_ms}|role={role}|checks_tx={}|checks_ok={}|reqs_rx={}|reqs_ok={}|pairs={}/{}/{}/{}/{}|nom={nom}",
+                h.checks_sent,
+                h.checks_matched,
+                h.inbound_reqs,
+                h.inbound_ok,
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3],
+                counts[4],
+            ));
+        }
+        if let Some((closed_ok, dirty)) = closed {
+            if dirty {
+                crate::hilog::emit(&format!(
+                    "N5c_ICE|health-summary|peer={peer_id}|ok={closed_ok}|window_s=300|round={round}|age_ms={age_ms}|role={role}|checks_tx={}|checks_ok={}|reqs_rx={}|reqs_ok={}|pairs={}/{}/{}/{}/{}|nom={nom}",
+                    h.checks_sent,
+                    h.checks_matched,
+                    h.inbound_reqs,
+                    h.inbound_ok,
+                    counts[0],
+                    counts[1],
+                    counts[2],
+                    counts[3],
+                    counts[4],
+                ));
             }
         }
-        crate::hilog::emit(&format!(
-            "N5c_ICE|health|peer={}|round={}|age_ms={}|role={}|checks_tx={}|checks_ok={}|reqs_rx={}|reqs_ok={}|pairs={}/{}/{}/{}/{}|nom={}",
-            peer_short(&peer.key),
-            peer.session_at_ms,
-            now_ms.saturating_sub(peer.session_at_ms),
-            if session.is_controlling() { "ctrl" } else { "ctrl-d" },
-            h.checks_sent,
-            h.checks_matched,
-            h.inbound_reqs,
-            h.inbound_ok,
-            counts[0],
-            counts[1],
-            counts[2],
-            counts[3],
-            counts[4],
-            session.selected_pair().is_some() as u8,
-        ));
     }
 
     /// 物理网络变化（外层 socket 重建 + 重新 protect/feed）：拆掉所有还骑着
@@ -4060,7 +4421,7 @@ impl PeerIceOrchestrator {
     /// 本地凭证**不变**（per-peer，`worker_ice.go:91-97`）。
     pub fn restart_for_network_change(&mut self, now_ms: u64) {
         for idx in 0..self.peers.len() {
-            self.drop_session(idx, PeerIceState::Failed, "physical-network-change");
+            self.drop_session(idx, PeerIceState::Failed, "physical-network-change", now_ms);
             self.guard_reset(idx, now_ms);
         }
         self.waker.notify(PumpWake::Peers);
@@ -4078,7 +4439,7 @@ impl PeerIceOrchestrator {
             if !live {
                 continue;
             }
-            self.drop_session(idx, PeerIceState::Failed, "n2-stimulus-I");
+            self.drop_session(idx, PeerIceState::Failed, "n2-stimulus-I", now_ms);
             self.guard_reset(idx, now_ms);
             acted += 1;
         }
@@ -6290,16 +6651,17 @@ mod tests {
         assert_eq!(orch.summary().pump_passes_total, 1);
         assert_eq!(orch.summary().pump_passes_per_10s, 0, "the window is still open");
 
-        // 10 ms 节奏跑到 t=11000：窗口恰好在 10 000 ms 处收口。
-        for i in 1..=1_000u64 {
+        // 10 ms 节奏跑到 t=61000：窗口恰好在 60 000 ms 处收口
+        // （LOG-VOLUME 削减：pump/mux 周期行 10 s → 60 s）。
+        for i in 1..=6_000u64 {
             orch.run_once(1_000 + i * 10).expect("pass");
         }
         let s = orch.summary();
-        assert_eq!(s.pump_passes_total, 1_001, "every run_once is one pass");
-        // 窗口 [1000, 11000] 含两端 = 1001 拍 / 10 000 ms → 1001 拍/10 s。
-        assert_eq!(s.pump_passes_per_10s, 1_001);
-        assert!(s.to_json().contains("\"pump_passes_total\":1001"));
-        assert!(s.to_json().contains("\"pump_passes_per_10s\":1001"));
+        assert_eq!(s.pump_passes_total, 6_001, "every run_once is one pass");
+        // 窗口 [1000, 61000] 含两端 = 6001 拍 / 60 000 ms → 1000 拍/10 s（整除去尾）。
+        assert_eq!(s.pump_passes_per_10s, 1_000);
+        assert!(s.to_json().contains("\"pump_passes_total\":6001"));
+        assert!(s.to_json().contains("\"pump_passes_per_10s\":1000"));
         assert!(
             crate::config::parse_document(&s.to_json()).is_ok(),
             "strict reader must accept the appended counters: {}",
@@ -7016,7 +7378,7 @@ mod tests {
         .expect("answer");
         assert_eq!(orch.peers[0].remote_session_id, Some(sid));
 
-        orch.drop_session(0, PeerIceState::Failed, "test-local-restart");
+        orch.drop_session(0, PeerIceState::Failed, "test-local-restart", 0);
         let new_id = orch.peers[0].local_session_id.expect("renewed id");
         assert_ne!(old_id, new_id, "a local teardown renews the session id");
         assert_eq!(orch.peers[0].remote_session_id, None, "the remote id is remote state");
@@ -7398,7 +7760,7 @@ mod tests {
         assert_eq!(orch.next_deadline_ms(1_000), Some(1_000));
         orch.run_once(1_000).expect("first pass");
         let d = orch.next_deadline_ms(1_000).expect("the periodic deadline");
-        assert_eq!(d, 1_000 + HEALTH_SUMMARY_MS);
+        assert_eq!(d, 1_000 + PERIODIC_SUMMARY_MS);
         assert!(d - 1_000 >= 1_000, "an idle pump sleeps SECONDS, not milliseconds");
         assert_eq!(orch.pump_wait_cap_ms(), PUMP_IDLE_CAP_MS);
     }
@@ -7451,8 +7813,8 @@ mod tests {
         quiet_periodic_and_guard(&mut orch, 1_002);
         assert_eq!(
             orch.next_deadline_ms(1_002),
-            Some(1_002 + HEALTH_SUMMARY_MS),
-            "a started session gets the 10 s health line"
+            Some(1_002 + HEALTH_SAMPLE_MS),
+            "a started session gets the 10 s health sample"
         );
 
         // 一个远端候选形成对之后，200 ms 的检查重传成为最早截止期。
@@ -7610,5 +7972,397 @@ mod tests {
         let before = count(&waker, PumpWake::Stop);
         orch.stop_all();
         assert_eq!(count(&waker, PumpWake::Stop), before + 1);
+    }
+
+    /// 日志削减：正常 health 只做 300 s 窗口汇总，`ok=<n>` 是窗口内健康
+    /// 10 s 样本数；`dirty` 标记窗口内是否 facts 变化或零成功过。
+    #[test]
+    fn health_summary_window_counts_ok_samples_and_closes_at_300s() {
+        let mut window = HealthSummaryWindow::default();
+        assert_eq!(window.record(1_000, true, false), None, "the first sample opens the window");
+        for step in 1..=29u64 {
+            assert_eq!(window.record(1_000 + step * 10_000, true, false), None);
+        }
+        assert_eq!(
+            window.record(301_000, true, false),
+            Some((30, false)),
+            "the 300 s window reports the 30 healthy samples and stays quiet"
+        );
+        assert_eq!(window.ok, 1, "the closing sample opens the next window");
+        let mut dirty = HealthSummaryWindow::default();
+        assert_eq!(dirty.record(0, true, true), None);
+        assert_eq!(dirty.record(300_000, true, false), Some((1, true)));
+    }
+
+    /// 零成功（checks_ok==0）仍是异常：每个 10 s 样本都留原格式
+    /// `N5c_ICE|health` 证据，不等 60 s 汇总。
+    #[test]
+    fn health_zero_success_is_logged_per_sample() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        orch.run_once(1_000).expect("initiate beat");
+        let dead = Candidate::host_candidate([127, 0, 0, 1], 1);
+        orch.handle_signal(
+            "PPPPpeer",
+            PeerSignalKind::Answer,
+            "wxyz:0123456789012345678901",
+            1_001,
+        )
+        .expect("answer");
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &dead.marshal(), 1_002)
+            .expect("candidate");
+        orch.run_once(1_002).expect("first check");
+        for step in 1..=7u64 {
+            orch.run_once(1_002 + step * crate::ice_session::CHECK_RTO_MS)
+                .expect("retransmit / timeout");
+        }
+        assert!(
+            orch.peers[0]
+                .session
+                .as_ref()
+                .expect("session")
+                .pair_snapshots()
+                .iter()
+                .any(|p| p.state == crate::ice_session::PairState::Failed),
+            "precondition: the dead pair really failed"
+        );
+        crate::hilog::test_capture_begin();
+        for now in [11_000u64, 12_000u64] {
+            // Force a due sample at each instant (still inside the 12 s
+            // Checking budget; the session is alive for both).
+            orch.peers[0].last_health_ms = 0;
+            orch.run_once(now).expect("sample pass");
+        }
+        let lines = crate::hilog::test_capture_take();
+        let health: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("N5c_ICE|health|peer=PPPPpeer|"))
+            .collect();
+        assert_eq!(health.len(), 2, "one per anomalous sample: {lines:?}");
+        assert!(health[0].contains("checks_tx=1|checks_ok=0|"), "{}", health[0]);
+        assert!(health[0].contains("|nom=0"), "{}", health[0]);
+        assert!(
+            !lines.iter().any(|line| line.starts_with("N5c_ICE|health-summary|")),
+            "no 60 s summary yet: {lines:?}"
+        );
+    }
+
+    /// peer 状态变化在 10 s 样本节拍之外也立刻保留一条原格式 health 行；
+    /// 状态不变且未到采样点时不重复打。
+    #[test]
+    fn health_state_change_is_emitted_immediately() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        orch.run_once(1_000).expect("initiate beat");
+        let dead = Candidate::host_candidate([127, 0, 0, 1], 1);
+        orch.handle_signal(
+            "PPPPpeer",
+            PeerSignalKind::Answer,
+            "wxyz:0123456789012345678901",
+            1_001,
+        )
+        .expect("answer");
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &dead.marshal(), 1_002)
+            .expect("candidate");
+        orch.run_once(1_002).expect("first sample");
+        orch.peers[0].state = PeerIceState::Connected;
+        crate::hilog::test_capture_begin();
+        orch.run_once(1_003).expect("state-change pass");
+        let lines = crate::hilog::test_capture_take();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("N5c_ICE|health|peer=PPPPpeer|"))
+                .count(),
+            1,
+            "state change emits once: {lines:?}"
+        );
+        crate::hilog::test_capture_begin();
+        orch.run_once(1_004).expect("idle pass");
+        let lines = crate::hilog::test_capture_take();
+        assert!(
+            !lines.iter().any(|line| line.starts_with("N5c_ICE|health|peer=PPPPpeer|")),
+            "no repeated line without a new state change or sample: {lines:?}"
+        );
+    }
+
+    /// 成功检查逐次行与 timeout 在 60 s 聚合；未静默 60 s / 未状态变化时
+    /// timeout 不逐条（pair 字段只在逐条行上出现）。
+    #[test]
+    fn check_timeouts_count_in_the_agg_without_silence_or_state_change() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        orch.run_once(1_000).expect("initiate beat");
+        let dead = Candidate::host_candidate([127, 0, 0, 1], 1);
+        orch.handle_signal(
+            "PPPPpeer",
+            PeerSignalKind::Answer,
+            "wxyz:0123456789012345678901",
+            1_001,
+        )
+        .expect("answer");
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &dead.marshal(), 1_002)
+            .expect("candidate");
+        crate::hilog::test_capture_begin();
+        orch.run_once(1_002).expect("first check");
+        let first = crate::hilog::test_capture_take();
+        assert!(
+            !first.iter().any(|line| line.starts_with("N5d_ICE|check-tx|")),
+            "successful check-tx is no longer per event: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|line| line.starts_with("N5d_ICE|agg|")),
+            "the 60 s window is still open: {first:?}"
+        );
+        crate::hilog::test_capture_begin();
+        for step in 1..=7u64 {
+            orch.run_once(1_002 + step * crate::ice_session::CHECK_RTO_MS)
+                .expect("retransmit / timeout");
+        }
+        let failed = crate::hilog::test_capture_take();
+        let timeouts: Vec<&String> = failed
+            .iter()
+            .filter(|line| line.starts_with("N5d_ICE|check-timeout|"))
+            .collect();
+        assert!(
+            timeouts.is_empty(),
+            "timeouts are only per event after 60 s silence or a state change: {failed:?}"
+        );
+        assert!(
+            !failed.iter().any(|line| line.starts_with("N5d_ICE|check-tx|")),
+            "success rows stay aggregated: {failed:?}"
+        );
+        crate::hilog::test_capture_begin();
+        orch.run_once(1_002 + 60_000).expect("60 s aggregate window closes");
+        let agg = crate::hilog::test_capture_take();
+        assert!(
+            agg.iter().any(|line| line
+                == "N5d_ICE|agg|peer=PPPPpeer|window_ms=60000|check_tx=1|check_rx=0|check_rx_req=0|check_timeout=1|rx_req_reject=0"),
+            "{agg:?}"
+        );
+    }
+
+    /// 配对级 check 失败/超时（多对候选中只有一对通是常态）不算 health
+    /// 异常：状态/角色/路径/selected pair 不变时只出 60 s summary，且
+    /// summary 仍保留 checks_tx/checks_ok/pairs 观测字段。
+    #[test]
+    fn health_pair_failures_without_state_change_only_summarize() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        const T0: u64 = 1000;
+        orch.run_once(T0).expect("initiate beat");
+        let stub = unsafe { sys::socket(sys::AF_INET, sys::SOCK_DGRAM, 0) };
+        assert!(stub >= 0, "socket() failed");
+        let any = sys::sockaddr_in::new([127, 0, 0, 1], 0);
+        assert_eq!(
+            unsafe { sys::bind(stub, &any, core::mem::size_of::<sys::sockaddr_in>() as u32) },
+            0,
+            "bind failed"
+        );
+        let mut bound = sys::sockaddr_in::new([0, 0, 0, 0], 0);
+        let mut bound_len = core::mem::size_of::<sys::sockaddr_in>() as u32;
+        assert_eq!(unsafe { sys::getsockname(stub, &mut bound, &mut bound_len) }, 0);
+        let stub_port = u16::from_be(bound.sin_port);
+        assert_ne!(stub_port, 0);
+        let peer_creds =
+            IceCredentials { ufrag: "wxyz".into(), pwd: "0123456789012345678901".into() };
+        orch.handle_signal(
+            "PPPPpeer",
+            PeerSignalKind::Answer,
+            &format!("{}:{}", peer_creds.ufrag, peer_creds.pwd),
+            T0 + 1,
+        )
+        .expect("answer");
+        let base = Candidate::host_candidate([127, 0, 0, 1], 40000);
+        let peer_cand = Candidate::srflx_candidate(&base, [127, 0, 0, 1], stub_port);
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &peer_cand.marshal(), T0 + 2)
+            .expect("candidate");
+        let mut now = T0 + 2;
+        let mut buf = [0u8; 1500];
+        let mut reply_all = |stub: i32, now_replied: &mut usize| {
+            loop {
+                let mut src = sys::sockaddr_in::new([0, 0, 0, 0], 0);
+                let mut src_len = core::mem::size_of::<sys::sockaddr_in>() as u32;
+                let n = unsafe {
+                    sys::recvfrom(
+                        stub,
+                        buf.as_mut_ptr() as *mut core::ffi::c_void,
+                        buf.len(),
+                        sys::MSG_DONTWAIT,
+                        &mut src,
+                        &mut src_len,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                let Ok(parsed) = crate::ice_session::parse_stun(&buf[..n as usize]) else {
+                    continue;
+                };
+                let reply = crate::ice_session::build_success_response(
+                    parsed.txn,
+                    (src.sin_addr, u16::from_be(src.sin_port)),
+                    &peer_creds.pwd,
+                );
+                let sent = unsafe {
+                    sys::sendto(
+                        stub,
+                        reply.as_ptr() as *const core::ffi::c_void,
+                        reply.len(),
+                        0,
+                        &src,
+                        src_len,
+                    )
+                };
+                assert!(sent > 0, "the stub must answer every check it receives");
+                *now_replied += 1;
+            }
+        };
+        let mut replied = 0usize;
+        for _ in 0..64 {
+            now += 50;
+            orch.run_once(now).expect("checking beat");
+            reply_all(stub, &mut replied);
+            if orch.peer_status("PPPPpeer").expect("peer").state == PeerIceState::Connected {
+                break;
+            }
+        }
+        assert_eq!(orch.peer_status("PPPPpeer").expect("peer").state, PeerIceState::Connected);
+        assert!(replied >= 2, "the stub answered check + nomination (answered {replied})");
+        let dead = Candidate::host_candidate([127, 0, 0, 1], 65_534);
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &dead.marshal(), now + 1)
+            .expect("dead candidate");
+        crate::hilog::test_capture_begin();
+        let end = now + 20_000;
+        while now < end {
+            now += 250;
+            orch.run_once(now).expect("steady beat");
+            reply_all(stub, &mut replied);
+        }
+        // Drive one due 300 s sample (the dirty bit was set during startup by
+        // the zero-success / state-fact transitions).
+        orch.emit_health_summary(0, 310_000, false, true);
+        unsafe { sys::close(stub) };
+        let lines = crate::hilog::test_capture_take();
+        let health: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("N5c_ICE|health|peer=PPPPpeer|"))
+            .collect();
+        assert!(
+            health.is_empty(),
+            "pair-level failures are not health anomalies: {lines:?}"
+        );
+        let summaries: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("N5c_ICE|health-summary|peer=PPPPpeer|"))
+            .collect();
+        assert!(!summaries.is_empty(), "the 300 s summary is emitted: {lines:?}");
+        assert!(
+            summaries.iter().any(|line| line.contains("window_s=300")),
+            "the summary reports the 300 s window: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|line| {
+                line.split('|')
+                    .find_map(|field| field.strip_prefix("pairs="))
+                    .and_then(|pairs| pairs.split('/').nth(3))
+                    .and_then(|failed| failed.parse::<usize>().ok())
+                    .is_some_and(|failed| failed > 0)
+            }),
+            "the summary keeps the pair distribution (failed pair present): {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|line| line.contains("checks_tx=") && line.contains("checks_ok=")),
+            "the summary keeps checks observability fields: {summaries:?}"
+        );
+    }
+
+    /// 同一 peer 同一 reason 的 N11 失败行在 10 s 窗口内聚合计数；首次出现
+    /// 与原因变化逐条保留（原格式/字段不变）。
+    #[test]
+    fn n11_repeated_failures_aggregate_first_and_reason_change_stay_per_event() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        crate::hilog::test_capture_begin();
+        orch.drop_session(0, PeerIceState::Failed, "checking-timeout", 1_000);
+        orch.drop_session(0, PeerIceState::Failed, "checking-timeout", 2_000);
+        orch.drop_session(0, PeerIceState::Failed, "checking-timeout", 3_000);
+        orch.drop_session(0, PeerIceState::Failed, "ice-disconnected", 4_000);
+        let lines = crate::hilog::test_capture_take();
+        let failed: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("N11_ICE|failed|"))
+            .collect();
+        assert_eq!(failed.len(), 2, "first occurrence + reason change only: {lines:?}");
+        assert!(failed[0].contains("reason=checking-timeout|peer=PPPPpeer|round="), "{}", failed[0]);
+        assert!(failed[1].contains("reason=ice-disconnected|peer=PPPPpeer|round="), "{}", failed[1]);
+        crate::hilog::test_capture_begin();
+        orch.run_once(11_000).expect("flush the 10 s N11 window");
+        let lines = crate::hilog::test_capture_take();
+        assert!(
+            lines.iter().any(|line| line
+                == "N11_ICE|agg|peer=PPPPpeer|checking_timeout=3|ice_disconnected=1|window_ms=10000"),
+            "{lines:?}"
+        );
+    }
+
+    /// `N5c_ICE|signal-rx` 逐帧行改为每 peer 60 s 计数汇总。
+    #[test]
+    fn signal_rx_frames_aggregate_into_a_60s_peer_summary() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        orch.run_once(1_000).expect("initiate beat");
+        crate::hilog::test_capture_begin();
+        let cand = Candidate::host_candidate([127, 0, 0, 1], 51820);
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &cand.marshal(), 1_001)
+            .expect("candidate");
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Answer, "wxyz:0123456789012345678901", 1_002)
+            .expect("answer");
+        let opened = crate::hilog::test_capture_take();
+        assert!(
+            !opened.iter().any(|line| line.starts_with("N5c_ICE|signal-rx|")),
+            "per-frame signal-rx lines are aggregated: {opened:?}"
+        );
+        crate::hilog::test_capture_begin();
+        orch.handle_signal("PPPPpeer", PeerSignalKind::Candidate, &cand.marshal(), 61_002)
+            .expect("candidate");
+        let closed = crate::hilog::test_capture_take();
+        assert!(
+            closed.iter().any(|line| line
+                == "N5c_ICE|signal-rx-summary|peer=PPPPpeer|offer=0|answer=1|candidate=1|window_s=60"),
+            "{closed:?}"
+        );
+        crate::hilog::test_capture_begin();
+        orch.run_once(200_000).expect("quiet pass");
+        let quiet = crate::hilog::test_capture_take();
+        assert!(
+            !quiet.iter().any(|line| line.starts_with("N5c_ICE|signal-rx-summary|")),
+            "no empty signal window is emitted: {quiet:?}"
+        );
+    }
+
+    /// 没有 signal 帧的 peer 不产生 signal 汇总行。
+    #[test]
+    fn no_signal_frames_produce_no_signal_summary() {
+        let (mut orch, _) = glare_orch(Some("ZZZZlocal"), "PPPPpeer", 4);
+        orch.run_once(1_000).expect("initiate beat");
+        crate::hilog::test_capture_begin();
+        orch.run_once(61_000).expect("quiet beat");
+        orch.run_once(400_000).expect("quiet beat");
+        let lines = crate::hilog::test_capture_take();
+        assert!(
+            !lines.iter().any(|line| line.starts_with("N5c_ICE|signal-rx-summary|")),
+            "a silent peer emits no signal summary: {lines:?}"
+        );
+    }
+
+    /// N5c 重复成功明细：同签名只计数不逐条；300 s 窗口有一行
+    /// `N5c_ICE|detail-summary`；全零窗口不出行；变化才再逐条。
+    #[test]
+    fn n5c_detail_window_dedups_successes_and_summarizes_every_300s() {
+        let mut window = N5cDetailWindow::default();
+        assert!(window.note(1_000, "check_ok", "check-ok", "a:1"));
+        assert!(!window.note(2_000, "check_ok", "check-ok", "a:1"));
+        assert!(window.note(3_000, "check_ok", "check-ok", "a:2"));
+        assert_eq!(window.flush(300_999, "PPPPpeer"), None);
+        assert_eq!(
+            window.flush(301_000, "PPPPpeer").as_deref(),
+            Some("N5c_ICE|detail-summary|peer=PPPPpeer|window_s=300|check_ok=3")
+        );
+        assert_eq!(window.flush(700_000, "PPPPpeer"), None, "empty window emits nothing");
     }
 }

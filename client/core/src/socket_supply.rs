@@ -461,6 +461,52 @@ pub struct SocketSupply {
     /// protected answer, or a fresh protected-dial answer clears it. Never read
     /// by a non-DNS purpose: management/signal/relay keep being supplied.
     unusable: Mutex<Option<UnusableState>>,
+    /// Log-volume reduction: successful `protected-dns` queries are summarized
+    /// per 60 s (failures stay per event).
+    protected_dns_summary: Mutex<crate::protected_dns::ProtectedDnsSummary>,
+    /// Log-volume reduction: successful `socket-supply` request/result pairs
+    /// are summarized per 60 s (failures stay per event).
+    supply_summary: Mutex<SupplySummary>,
+}
+
+/// 60 s counter window for successful socket-supply replies.
+#[derive(Debug, Default)]
+struct SupplySummary {
+    start_ms: Option<u64>,
+    ok: u64,
+    elapsed: Vec<u64>,
+}
+
+impl SupplySummary {
+    fn record(&mut self, now_ms: u64, elapsed_ms: u64) -> Option<String> {
+        let mut closed = None;
+        match self.start_ms {
+            None => self.start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= 60_000 => {
+                let mut samples = std::mem::take(&mut self.elapsed);
+                samples.sort_unstable();
+                let p50 = samples.get(samples.len() / 2).copied().unwrap_or(0);
+                closed = Some(format!(
+                    "socket-supply: summary ok={} ms_p50≈{p50} window_s=60",
+                    self.ok
+                ));
+                self.ok = 0;
+                self.start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        self.ok += 1;
+        self.elapsed.push(elapsed_ms);
+        closed
+    }
+}
+
+fn supply_request_line(id: u64, purpose: Purpose, kind: SocketKind) -> String {
+    format!(
+        "socket-supply: request id={id} purpose={} kind={}",
+        purpose.name(),
+        kind.name()
+    )
 }
 
 struct RequestCleanup<'a> {
@@ -470,7 +516,12 @@ struct RequestCleanup<'a> {
 
 impl Drop for RequestCleanup<'_> {
     fn drop(&mut self) {
-        self.supply.state.lock().expect("socket supply").pending.remove(&self.id);
+        let pending = self.supply.state.lock().expect("socket supply").pending.remove(&self.id);
+        if let Some(entry) = pending {
+            // The request was abandoned before an answer (a cancelled dial):
+            // keep the request line the pre-reduction log always had.
+            hilog::emit(&supply_request_line(self.id, entry.purpose, entry.kind));
+        }
     }
 }
 
@@ -501,6 +552,37 @@ impl SocketSupply {
     /// How many hosts have a last-known-good address (observability/tests).
     pub fn last_known_addresses(&self) -> usize {
         self.last_good.lock().expect("last good").len()
+    }
+
+    /// Log-volume reduction: count one successful protected-DNS answer into
+    /// the 60 s summary window; returns the summary line when the window
+    /// closes (the `_at` form takes the clock explicitly for tests).
+    pub(crate) fn record_protected_dns_ok_at(
+        &self,
+        elapsed_ms: u64,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.protected_dns_summary
+            .lock()
+            .expect("protected dns summary")
+            .record(now_ms, elapsed_ms)
+    }
+
+    pub(crate) fn record_protected_dns_ok(&self, elapsed_ms: u64) -> Option<String> {
+        self.record_protected_dns_ok_at(elapsed_ms, crate::sys::mono_ms())
+    }
+
+    /// Log-volume reduction: count one successful supply reply (protected fd
+    /// handed out) into the 60 s summary window.
+    fn record_supply_ok_at(&self, elapsed_ms: u64, now_ms: u64) -> Option<String> {
+        self.supply_summary
+            .lock()
+            .expect("supply summary")
+            .record(now_ms, elapsed_ms)
+    }
+
+    fn record_supply_ok(&self, elapsed_ms: u64) -> Option<String> {
+        self.record_supply_ok_at(elapsed_ms, crate::sys::mono_ms())
     }
 
     /// 3-D: the supply's network generation (observation only). It starts at 0
@@ -712,12 +794,18 @@ impl SocketSupply {
             .filter(|(_, entry)| entry.purpose == Purpose::Dns)
             .map(|(id, _)| *id)
             .collect();
+        let mut cancelled = Vec::new();
         for id in &victims {
             if let Some(entry) = pending.remove(id) {
+                cancelled.push((*id, entry.purpose, entry.kind));
                 let _ = entry.sender.send(Err(SocketSeamError::Supply(SUPPLY_UNUSABLE_TOKEN)));
             }
         }
         queue.retain(|id| pending.contains_key(id));
+        drop(state);
+        for (id, purpose, kind) in cancelled {
+            hilog::emit(&supply_request_line(id, purpose, kind));
+        }
         victims.len()
     }
 
@@ -748,12 +836,15 @@ impl SocketSupply {
         // "the queue is not empty" is exactly the lost notification.
         notify_enqueued(id);
         let _cleanup = RequestCleanup { supply: self, id };
-        hilog::emit(&format!("socket-supply: request id={id} purpose={} kind={}", purpose.name(), kind.name()));
         match tokio::time::timeout(WAIT, receiver).await {
             Ok(Ok(result)) => result.map(|fd| (id, fd)),
-            Ok(Err(_)) => Err(SocketSeamError::Supply("socket-supply-closed")),
+            Ok(Err(_)) => {
+                hilog::emit(&supply_request_line(id, purpose, kind));
+                Err(SocketSeamError::Supply("socket-supply-closed"))
+            }
             Err(_) => {
                 self.state.lock().expect("socket supply").pending.remove(&id);
+                hilog::emit(&supply_request_line(id, purpose, kind));
                 hilog::emit(&format!("socket-supply: result id={id} purpose={} result=timeout elapsed_ms={} epoch={}",
                     purpose.name(), WAIT.as_millis(), self.generation()));
                 Err(SocketSeamError::Supply("socket-supply-timeout"))
@@ -815,10 +906,18 @@ impl SocketSupply {
             while retained.len() > META_RETAINED { retained.pop_front(); }
         }
         let token = match &outcome { Ok(_) => "protected", Err(e) => e.token() };
-        hilog::emit(&supply_result_line(
-            id, pending.purpose, pending.kind, fd, token,
-            pending.started.elapsed().as_millis(), self.generation(), meta));
         let ok = outcome.is_ok();
+        let elapsed_ms = pending.started.elapsed().as_millis() as u64;
+        if ok {
+            if let Some(line) = self.record_supply_ok(elapsed_ms) {
+                hilog::emit(&line);
+            }
+        } else {
+            hilog::emit(&supply_request_line(id, pending.purpose, pending.kind));
+            hilog::emit(&supply_result_line(
+                id, pending.purpose, pending.kind, fd, token,
+                elapsed_ms as u128, self.generation(), meta));
+        }
         let delivered = pending.sender.send(outcome).is_ok();
         format!("{{\"ok\":{}}}", ok && delivered)
     }
@@ -957,8 +1056,14 @@ impl SocketSupply {
         self.invalidate_gate.lock().expect("socket supply invalidate gate").last = None;
         let mut state = self.state.lock().expect("socket supply");
         state.queue.clear();
-        for (_, pending) in state.pending.drain() {
+        let mut cancelled = Vec::new();
+        for (id, pending) in state.pending.drain() {
+            cancelled.push((id, pending.purpose, pending.kind));
             let _ = pending.sender.send(Err(SocketSeamError::Supply("physical-network-changed")));
+        }
+        drop(state);
+        for (id, purpose, kind) in cancelled {
+            hilog::emit(&supply_request_line(id, purpose, kind));
         }
     }
 
@@ -976,10 +1081,15 @@ impl SocketSupply {
         let mut state = self.state.lock().expect("socket supply");
         state.closed = true;
         state.queue.clear();
-        for (_, pending) in state.pending.drain() {
+        let mut cancelled = Vec::new();
+        for (id, pending) in state.pending.drain() {
+            cancelled.push((id, pending.purpose, pending.kind));
             let _ = pending.sender.send(Err(SocketSeamError::Supply("socket-supply-closed")));
         }
         drop(state);
+        for (id, purpose, kind) in cancelled {
+            hilog::emit(&supply_request_line(id, purpose, kind));
+        }
         // R1: a closed supply can answer no reprotect. Dropping the waiters is
         // what makes their `Ok(Err(_))` branch report `unavailable` instead of
         // hanging out the bound.
@@ -1521,5 +1631,91 @@ mod r2_tests {
             "{json}"
         );
         assert!(json.ends_with("\"protect_epoch\":0,\"rebuild_failed\":1,\"escalate\":1}"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod log_volume_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn datagram_fd() -> OwnedFd {
+        let raw = unsafe { crate::sys::socket(crate::sys::AF_INET, crate::sys::SOCK_DGRAM, 0) };
+        assert!(raw >= 0, "socket(2) for a protected fd");
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+
+    async fn next_request(supply: &SocketSupply) -> (u64, Purpose) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = supply.poll_request() {
+                    return request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a queued supply request")
+    }
+
+    /// 成功请求的逐次 `request` / `result` 行改为 60 s 汇总，`ok=<n>` 是
+    /// 窗口内成功应答数，`ms_p50` 是成功应答耗时的中位数。
+    #[test]
+    fn supply_summary_window_counts_ok_and_median_at_60s() {
+        let mut window = SupplySummary::default();
+        assert_eq!(window.record(0, 2), None);
+        assert_eq!(window.record(10_000, 4), None);
+        assert_eq!(window.record(20_000, 100), None);
+        assert_eq!(
+            window.record(60_000, 8).as_deref(),
+            Some("socket-supply: summary ok=3 ms_p50≈4 window_s=60")
+        );
+        assert_eq!(window.ok, 1, "the closing sample opens the next window");
+    }
+
+    /// 成功的请求/应答不再逐条落盘；失败的请求 + 应答两条都保留（带 id）。
+    #[tokio::test]
+    async fn successful_supply_lines_are_summarized_while_failures_stay_per_event() {
+        let supply = Arc::new(SocketSupply::new());
+        crate::hilog::test_capture_begin();
+        let dial = tokio::spawn({
+            let supply = Arc::clone(&supply);
+            async move { supply.request_with_id(Purpose::Dns).await }
+        });
+        let (id, _purpose) = next_request(&supply).await;
+        let fd = datagram_fd();
+        assert!(supply.reply(id, fd.as_raw_fd(), "protected").contains("true"));
+        let delivered = dial.await.expect("dial task").expect("protected fd");
+        drop(delivered);
+        let lines = crate::hilog::test_capture_take();
+        assert!(
+            !lines.iter().any(|line| line.starts_with("socket-supply: request")
+                || line.starts_with("socket-supply: result")),
+            "successful supply lines are summarized, not per event: {lines:?}"
+        );
+
+        let supply = Arc::new(SocketSupply::new());
+        crate::hilog::test_capture_begin();
+        let dial = tokio::spawn({
+            let supply = Arc::clone(&supply);
+            async move { supply.request_with_id(Purpose::Dns).await }
+        });
+        let (id, _purpose) = next_request(&supply).await;
+        assert_eq!(supply.reply(id, -1, "protect-failed"), "{\"ok\":false}");
+        let failed = dial.await.expect("dial task").expect_err("refused supply");
+        assert_eq!(failed.token(), "socket-protect-failed");
+        let lines = crate::hilog::test_capture_take();
+        assert!(
+            lines.iter().any(|line| {
+                line.as_str() == format!("socket-supply: request id={id} purpose=dns kind=udp")
+            }),
+            "the failed request line is kept: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("socket-supply: result ")
+                && line.contains(&format!("id={id} purpose=dns"))
+                && line.contains("result=socket-protect-failed")),
+            "the failed result line is kept: {lines:?}"
+        );
     }
 }

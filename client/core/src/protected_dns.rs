@@ -633,6 +633,40 @@ pub fn resend_line(
     )
 }
 
+/// Log-volume reduction: successful protected-DNS queries are counted into a
+/// 60 s window (`protected-dns: summary ok=<n> ms_p50≈… window_s=60`); failed
+/// queries keep their per-event `protected-dns: id=... result=...` line.
+#[derive(Debug, Default)]
+pub(crate) struct ProtectedDnsSummary {
+    start_ms: Option<u64>,
+    ok: u64,
+    elapsed: Vec<u64>,
+}
+
+impl ProtectedDnsSummary {
+    pub(crate) fn record(&mut self, now_ms: u64, elapsed_ms: u64) -> Option<String> {
+        let mut closed = None;
+        match self.start_ms {
+            None => self.start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= 60_000 => {
+                let mut samples = std::mem::take(&mut self.elapsed);
+                samples.sort_unstable();
+                let p50 = samples.get(samples.len() / 2).copied().unwrap_or(0);
+                closed = Some(format!(
+                    "protected-dns: summary ok={} ms_p50≈{p50} window_s=60",
+                    self.ok
+                ));
+                self.ok = 0;
+                self.start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        self.ok += 1;
+        self.elapsed.push(elapsed_ms);
+        closed
+    }
+}
+
 /// N2 (REPORT.md §5): the fallback chain around one protected lookup. Every
 /// caller goes through it, so no single refused (or silent) lookup can leave a
 /// caller — the management dial, the relay dial, the STUN gather — without an
@@ -1114,7 +1148,13 @@ async fn resolve_on_servers_traced(
             started.elapsed().as_millis());
         match outcome {
             Ok(ip) => {
-                crate::hilog::emit(&format!("protected-dns: id={request_id} host={host} fd={request_fd} server={addr} elapsed_ms={} result={ip}", started.elapsed().as_millis()));
+                // Log-volume reduction: successful queries only count into the
+                // 60 s summary (`protected-dns: summary ok=<n> ms_p50≈…`); the
+                // failed branch below keeps its per-event host-bearing line.
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if let Some(line) = supply.record_protected_dns_ok(elapsed_ms) {
+                    crate::hilog::emit(&line);
+                }
                 // R1: the refusal that STARTED the experiment is still an EPERM
                 // fact (the judgement table reads it with the two R1 records),
                 // even though the re-send recovered the lookup.
@@ -2273,5 +2313,65 @@ mod tests {
             "socket-supply-closed", "socket-protect-failed", "physical-network-changed"] {
             assert!(is_transient(&io::Error::other(token)), "{token} must stay transient");
         }
+    }
+
+    /// 成功的 protected-dns 逐查询行改为 60 s 汇总：`ok=<n>` 计数、耗时中位数
+    /// `ms_p50≈…`，窗口边界那一探属于下一个窗口。
+    #[test]
+    fn protected_dns_summary_window_counts_ok_and_median_at_60s() {
+        let mut window = ProtectedDnsSummary::default();
+        assert_eq!(window.record(0, 5), None);
+        assert_eq!(window.record(10_000, 7), None);
+        assert_eq!(window.record(20_000, 100), None);
+        assert_eq!(
+            window.record(60_000, 9).as_deref(),
+            Some("protected-dns: summary ok=3 ms_p50≈7 window_s=60")
+        );
+        assert_eq!(window.ok, 1, "the closing sample opens the next window");
+    }
+
+    /// 成功查询不再逐条输出 `protected-dns: id=... result=<ip>`；失败查询
+    /// 仍逐条保留且带 host 名与失败 token。
+    #[tokio::test]
+    async fn successful_queries_are_summarized_while_failures_stay_per_event_with_the_host() {
+        let _guard = crate::n2_stimulus::test_guard();
+        let server = AsyncUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = match server.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let supply = Arc::new(SocketSupply::new());
+        let provider = tokio::spawn(supply_requests(supply.clone(), 1, true));
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&answer(&buf[..n], [203, 0, 113, 9]), peer).await.unwrap();
+        });
+        crate::hilog::test_capture_begin();
+        let result = resolve_on_servers("summary-success.test", &supply, &[address]).await.unwrap();
+        let lines = crate::hilog::test_capture_take();
+        assert_eq!(result, Ipv4Addr::new(203, 0, 113, 9));
+        assert!(
+            !lines.iter().any(|line| line.starts_with("protected-dns: id=")),
+            "a successful query emits no per-query result line: {lines:?}"
+        );
+        provider.await.unwrap();
+        responder.await.unwrap();
+
+        let supply = Arc::new(SocketSupply::new());
+        let provider = tokio::spawn(supply_requests(supply.clone(), 1, false));
+        crate::hilog::test_capture_begin();
+        let error = resolve_on_servers("summary-failure.test", &supply, &[address])
+            .await
+            .expect_err("refused supply fails the query");
+        let lines = crate::hilog::test_capture_take();
+        assert!(error.to_string().contains("socket-protect-failed"), "{error}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("protected-dns: id=")
+                && line.contains("host=summary-failure.test")
+                && line.contains("result=socket-protect-failed")),
+            "the failed query stays per event with its host: {lines:?}"
+        );
+        provider.await.unwrap();
     }
 }

@@ -7991,6 +7991,10 @@ struct SignalRuntime {
     /// built before the carrier exists; `None` (carrier never armed) makes the
     /// trigger a no-op — exactly upstream's "no relay conn listener".
     carrier: Arc<std::sync::OnceLock<std::sync::Arc<RelayCarrier>>>,
+    /// Log-volume reduction: 60 s counter window for successfully routed
+    /// signal frames (`connector: signal frame summary`). Rejections,
+    /// malformed frames, stream-broken and reconnect lines stay per event.
+    frames: Arc<Mutex<SignalFrameWindow>>,
 }
 
 impl SignalRuntime {
@@ -8018,6 +8022,7 @@ impl SignalRuntime {
             state: Arc::new(Mutex::new(SignalLinkStatus::default())),
             ads,
             carrier,
+            frames: Arc::new(Mutex::new(SignalFrameWindow::default())),
         }
     }
 
@@ -8138,6 +8143,7 @@ impl SignalRuntime {
         let orch_cb = orch.clone();
         let ads_cb = self.ads.clone();
         let carrier_cb = self.carrier.clone();
+        let frames_cb = Arc::clone(&self.frames);
         let on_event: Arc<dyn Fn(SignalLinkEvent) + Send + Sync> = Arc::new(move |ev| match ev {
             SignalLinkEvent::DialFailed(_) => {
                 // 初始受保护拨号失败：fail-closed，记录分类后由 worker 退避重试
@@ -8149,7 +8155,13 @@ impl SignalRuntime {
                 hilog::emit("connector: signal stream registered (ice initiation armed)");
             }
             SignalLinkEvent::Message(m) => {
-                route_signal_message(&orch_cb, &ads_cb, carrier_cb.get(), &m)
+                route_signal_message_counted(
+                    &orch_cb,
+                    &ads_cb,
+                    carrier_cb.get(),
+                    &m,
+                    &frames_cb,
+                )
             }
             SignalLinkEvent::Malformed => {
                 // 帧级失败已上报、流保持（crate::signal；grpc.go:600-602）
@@ -8209,11 +8221,66 @@ impl SignalRuntime {
 /// 该键匹配 peer（engine.go:2043-2045 按消息 key 找 peerConn 的同型；
 /// 未知 key 由编排层丢弃并计数）。HEARTBEAT/MODE/GO_IDLE 与 ICE 无关
 /// （engine.go:2036-2040 心跳短路；GO_IDLE 走 connMgr，非本增量）。
+///
+/// Log-volume reduction: successfully routed frames are counted per 60 s
+/// window (`connector: signal frame summary`); rejections/malformed/broken
+/// lines stay per event.
+#[derive(Debug, Default)]
+struct SignalFrameWindow {
+    start_ms: Option<u64>,
+    offer: u64,
+    answer: u64,
+    candidate: u64,
+}
+
+impl SignalFrameWindow {
+    fn record(&mut self, kind: PeerSignalKind, now_ms: u64) -> Option<String> {
+        let mut line = None;
+        match self.start_ms {
+            None => self.start_ms = Some(now_ms),
+            Some(start) if now_ms.saturating_sub(start) >= 60_000 => {
+                if self.offer + self.answer + self.candidate > 0 {
+                    line = Some(format!(
+                        "connector: signal frame summary|offer={}|answer={}|candidate={}|window_s=60",
+                        self.offer, self.answer, self.candidate,
+                    ));
+                }
+                self.offer = 0;
+                self.answer = 0;
+                self.candidate = 0;
+                self.start_ms = Some(now_ms);
+            }
+            Some(_) => {}
+        }
+        match kind {
+            PeerSignalKind::Offer => self.offer += 1,
+            PeerSignalKind::Answer => self.answer += 1,
+            PeerSignalKind::Candidate => self.candidate += 1,
+        }
+        line
+    }
+}
+
+/// Compatibility wrapper for tests/internal callers that do not own a
+/// persistent window: one successful frame is counted into a fresh window and
+/// no per-event line is emitted (production uses
+/// [`route_signal_message_counted`] with the shared window).
 fn route_signal_message(
     orch: &Mutex<PeerIceOrchestrator>,
     ads: &Mutex<HashMap<String, String>>,
     carrier: Option<&std::sync::Arc<RelayCarrier>>,
     m: &SignalMessage,
+) {
+    let frames = Mutex::new(SignalFrameWindow::default());
+    route_signal_message_counted(orch, ads, carrier, m, &frames);
+}
+
+fn route_signal_message_counted(
+    orch: &Mutex<PeerIceOrchestrator>,
+    ads: &Mutex<HashMap<String, String>>,
+    carrier: Option<&std::sync::Arc<RelayCarrier>>,
+    m: &SignalMessage,
+    frames: &Mutex<SignalFrameWindow>,
 ) {
     use crate::signal::proto::body::Type;
     let kind = match m.kind {
@@ -8266,25 +8333,15 @@ fn route_signal_message(
         }
     }
     let now = crate::sys::mono_ms();
-    // Frame-level diagnostics: everything else about a stalled negotiation is
-    // silent (device run 5: both sides looped on negotiation-start-timeout
-    // with unknown_signal=0, so "were frames routed at all?" was unanswerable).
-    hilog::emit(&format!(
-        "connector: signal frame routed (kind={})",
-        match kind {
-            PeerSignalKind::Offer => "offer",
-            PeerSignalKind::Answer => "answer",
-            PeerSignalKind::Candidate => "candidate",
-        }
-    ));
     let mut guard = orch.lock_poison();
-    if let Err(e) = guard.handle_signal_with_session_id(
+    let routed = guard.handle_signal_with_session_id(
         &m.from_key,
         kind,
         &m.payload,
         m.session_id.as_deref(),
         now,
-    ) {
+    );
+    if let Err(e) = routed {
         if kind == PeerSignalKind::Candidate {
             let fields: Vec<&str> = m.payload.split_whitespace().take(9).collect();
             let candidate_type = match fields.get(7).copied() {
@@ -8317,6 +8374,15 @@ fn route_signal_message(
                 "connector: signal frame rejected ({})|peer={}",
                 ErrorClass::from_management(&e).as_str(), m.from_key.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>()
             ));
+        }
+    } else {
+        drop(guard);
+        if let Some(line) = frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(kind, now)
+        {
+            hilog::emit(&line);
         }
     }
 }
@@ -24327,6 +24393,25 @@ MC4CAQAwBQYDK2VwBCIEIJSWDxoTZOTorAHbdOWhC+l+61mlvXlESWKToBdA4Df1\n\
             "after the storm the pump must settle back to the long wait, not spin: \
              {} passes in 300 ms",
             settled - after_storm
+        );
+    }
+
+    /// `connector: signal frame routed` 逐帧行改为每 60 s 计数汇总：窗口内的
+    /// offer/answer/candidate 分别计数，窗口边界那一帧属于下一个窗口。
+    #[test]
+    fn signal_frame_window_aggregates_counts_per_60s() {
+        let mut window = SignalFrameWindow::default();
+        assert_eq!(window.record(PeerSignalKind::Offer, 1_000), None);
+        assert_eq!(window.record(PeerSignalKind::Offer, 2_000), None);
+        assert_eq!(window.record(PeerSignalKind::Answer, 3_000), None);
+        assert_eq!(
+            window.record(PeerSignalKind::Candidate, 61_000).as_deref(),
+            Some("connector: signal frame summary|offer=2|answer=1|candidate=0|window_s=60")
+        );
+        assert_eq!(window.record(PeerSignalKind::Candidate, 61_001), None);
+        assert_eq!(
+            window.record(PeerSignalKind::Offer, 121_000).as_deref(),
+            Some("connector: signal frame summary|offer=0|answer=0|candidate=2|window_s=60")
         );
     }
 }

@@ -13,7 +13,7 @@ use hickory_proto::op::ResponseCode;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use std::io::{Read, Write};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -774,6 +774,18 @@ fn group_verdict_line(
     }
 }
 
+fn group_agg_verdict_line(name: &str, qtype: &str, verdict: &str, count: u64) -> String {
+    format!(
+        "dns:group-agg|name={name}|qtype={qtype}|verdict={verdict}|count={count}|window_s=10"
+    )
+}
+
+fn group_agg_member_line(name: &str, qtype: &str, result: &str, count: u64) -> String {
+    format!(
+        "dns:group-agg|name={name}|qtype={qtype}|member_result={result}|count={count}|window_s=10"
+    )
+}
+
 /// The queried domain and record type of ONE query wire, as printed on the
 /// group's detail lines. The name is the query's presentation form verbatim
 /// (the user asked to see the domain as queried); a malformed wire falls back
@@ -859,6 +871,229 @@ impl GroupMembers {
     }
 }
 
+const GROUP_DEDUP_WINDOW_MS: u64 = 10_000;
+const GROUP_DEDUP_MAX_KEYS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DetailKey {
+    Verdict { name: String, qtype: String, verdict: String },
+    Member { name: String, qtype: String, result: String },
+}
+
+#[derive(Debug, Clone, Default)]
+struct DetailWindow {
+    first_ms: u64,
+    /// Number of suppressed occurrences inside this key's 10 s window.
+    suppressed: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DetailOutcome {
+    seen_ms: u64,
+    signature: String,
+}
+
+/// Log-volume reduction for the DNS group detail lines: per-key 10 s windows
+/// suppress repeated `(name, qtype, verdict)` / `(name, qtype, member_result)`
+/// emissions and emit one `dns:group-agg` line when an expired key reappears.
+/// The key table is bounded (recent 10 s only, hard cap 256); over the cap the
+/// caller falls back to the original per-line output.
+#[derive(Debug, Default)]
+struct GroupDetailDedup {
+    entries: BTreeMap<DetailKey, DetailWindow>,
+    outcomes: BTreeMap<(String, String), DetailOutcome>,
+}
+
+impl GroupDetailDedup {
+    fn prune(&mut self, now_ms: u64) {
+        self.entries
+            .retain(|_, entry| now_ms.saturating_sub(entry.first_ms) < GROUP_DEDUP_WINDOW_MS);
+        let domains: BTreeSet<(String, String)> = self
+            .entries
+            .keys()
+            .map(|key| match key {
+                DetailKey::Verdict { name, qtype, .. }
+                | DetailKey::Member { name, qtype, .. } => (name.clone(), qtype.clone()),
+            })
+            .collect();
+        self.outcomes
+            .retain(|domain, outcome| {
+                domains.contains(domain)
+                    && now_ms.saturating_sub(outcome.seen_ms) < GROUP_DEDUP_WINDOW_MS
+            });
+    }
+
+    fn remove_domain_entries(&mut self, name: &str, qtype: &str) -> Vec<(DetailKey, DetailWindow)> {
+        let mut removed = Vec::new();
+        let keys: Vec<DetailKey> = self
+            .entries
+            .keys()
+            .filter(|key| match key {
+                DetailKey::Verdict { name: n, qtype: q, .. }
+                | DetailKey::Member { name: n, qtype: q, .. } => n == name && q == qtype,
+            })
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(window) = self.entries.remove(&key) {
+                removed.push((key, window));
+            }
+        }
+        removed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        group: usize,
+        name: &str,
+        qtype: &str,
+        len: usize,
+        stagger: Duration,
+        deadline: Duration,
+        verdict: &str,
+        total_ms: u128,
+        winner: Option<usize>,
+        members: &[MemberRecord],
+        base_detailed: bool,
+        now_ms: u64,
+    ) -> (Vec<String>, u64) {
+        let domain = (name.to_string(), qtype.to_string());
+        let mut signature = verdict.to_string();
+        signature.push('|');
+        for member in members {
+            signature.push_str(member.result);
+            signature.push(',');
+        }
+        let result_changed = self
+            .outcomes
+            .get(&domain)
+            .filter(|outcome| now_ms.saturating_sub(outcome.seen_ms) < GROUP_DEDUP_WINDOW_MS)
+            .is_some_and(|outcome| outcome.signature != signature);
+        let detailed = base_detailed || result_changed;
+        if !detailed {
+            if let Some(outcome) = self.outcomes.get_mut(&domain) {
+                outcome.seen_ms = now_ms;
+            }
+            self.prune(now_ms);
+            return (Vec::new(), 0);
+        }
+
+        let verdict_key = DetailKey::Verdict {
+            name: name.to_string(),
+            qtype: qtype.to_string(),
+            verdict: verdict.to_string(),
+        };
+        let member_keys: Vec<DetailKey> = members
+            .iter()
+            .map(|member| DetailKey::Member {
+                name: name.to_string(),
+                qtype: qtype.to_string(),
+                result: member.result.to_string(),
+            })
+            .collect();
+        let mut lines = Vec::new();
+
+        if result_changed {
+            self.remove_domain_entries(name, qtype);
+        } else if let Some(existing) = self.entries.get(&verdict_key) {
+            if now_ms.saturating_sub(existing.first_ms) < GROUP_DEDUP_WINDOW_MS {
+                // Same key within its 10 s window: count, emit nothing.
+                if let Some(entry) = self.entries.get_mut(&verdict_key) {
+                    entry.suppressed += 1;
+                }
+                for key in &member_keys {
+                    if let Some(entry) = self.entries.get_mut(key) {
+                        entry.suppressed += 1;
+                    }
+                }
+                if let Some(outcome) = self.outcomes.get_mut(&domain) {
+                    outcome.seen_ms = now_ms;
+                }
+                let suppressed = (2 + members.len()) as u64;
+                self.prune(now_ms);
+                return (lines, suppressed);
+            }
+            // Expired key reappears: emit the aggregate line(s) for the old
+            // window, then the full detail block starts a new window.
+            let removed = self.remove_domain_entries(name, qtype);
+            for (key, window) in removed {
+                if window.suppressed == 0 {
+                    continue;
+                }
+                match key {
+                    DetailKey::Verdict { verdict, .. } => lines.push(group_agg_verdict_line(
+                        name,
+                        qtype,
+                        &verdict,
+                        window.suppressed,
+                    )),
+                    DetailKey::Member { result, .. } => lines.push(group_agg_member_line(
+                        name,
+                        qtype,
+                        &result,
+                        window.suppressed,
+                    )),
+                }
+            }
+        }
+
+        // First emission, result change, or post-expiry new window: keep the
+        // original block (start + every member + verdict) unless the key table
+        // is at its hard cap, in which case emit per line without dedup state.
+        self.prune(now_ms);
+        let mut unique_keys = Vec::with_capacity(1 + member_keys.len());
+        unique_keys.push(verdict_key.clone());
+        for key in &member_keys {
+            if !unique_keys.contains(key) {
+                unique_keys.push(key.clone());
+            }
+        }
+        let missing = unique_keys
+            .iter()
+            .filter(|key| !self.entries.contains_key(*key))
+            .count();
+        let over_cap = self.entries.len().saturating_add(missing) > GROUP_DEDUP_MAX_KEYS;
+        lines.push(group_start_line(group, name, qtype, len, stagger, deadline));
+        for member in members {
+            lines.push(group_member_line(
+                group,
+                name,
+                qtype,
+                member.member,
+                member.started_at_ms,
+                member.result,
+                member.elapsed_ms,
+            ));
+        }
+        lines.push(group_verdict_line(
+            group,
+            name,
+            qtype,
+            verdict,
+            total_ms,
+            if winner.is_some() { winner } else { None },
+        ));
+        if over_cap {
+            self.prune(now_ms);
+            return (lines, 0);
+        }
+        for key in unique_keys {
+            self.entries
+                .insert(key, DetailWindow { first_ms: now_ms, suppressed: 0 });
+        }
+        self.outcomes.insert(
+            domain,
+            DetailOutcome {
+                seen_ms: now_ms,
+                signature,
+            },
+        );
+        self.prune(now_ms);
+        (lines, 0)
+    }
+}
+
 /// One window's counters for one group (`dns:group-summary`). `deadline` counts
 /// verdicts; `member_*` count member exits inside those groups.
 #[derive(Default)]
@@ -872,6 +1107,7 @@ struct GroupWindow {
     member_servfail: u64,
     member_cancelled: u64,
     last_total_ms: u128,
+    dedup: u64,
 }
 
 #[derive(Default)]
@@ -893,6 +1129,7 @@ struct GroupSlot {
 struct GroupSummaries {
     origin: tokio::time::Instant,
     slots: Vec<GroupSlot>,
+    detail: GroupDetailDedup,
 }
 
 impl GroupSummaries {
@@ -900,68 +1137,96 @@ impl GroupSummaries {
         Self {
             origin: tokio::time::Instant::now(),
             slots: Vec::new(),
+            detail: GroupDetailDedup::default(),
         }
     }
 
-    /// Count one group verdict into its window. Returns the summary line when this
-    /// lookup closes a full window: the line reports the window that just ENDED
-    /// (`window_ms` is measured, like `peer_conn`'s periodic lines) and this
-    /// lookup opens the next one.
+    /// Count one group verdict into its window and run the detail dedup. Returns
+    /// the detail/aggregate lines for this lookup plus the summary line when
+    /// this lookup closes a full window: the summary reports the window that
+    /// just ENDED (`window_ms` is measured, like `peer_conn`'s periodic lines)
+    /// and this lookup opens the next one.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         group: usize,
+        name: &str,
+        qtype: &str,
         verdict: &str,
         total_ms: u128,
         stagger: Duration,
         deadline: Duration,
         members: &[MemberRecord],
-    ) -> Option<String> {
+        len: usize,
+        winner: Option<usize>,
+        base_detailed: bool,
+    ) -> (Vec<String>, Option<String>) {
         let now_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
         if self.slots.len() <= group {
             self.slots.resize_with(group + 1, GroupSlot::default);
         }
-        let slot = &mut self.slots[group];
-        slot.stagger_ms = stagger.as_millis();
-        slot.deadline_ms = deadline.as_millis();
         let mut summary = None;
-        match slot.window_start_ms {
-            None => slot.window_start_ms = Some(now_ms),
-            Some(start) if now_ms.saturating_sub(start) >= GROUP_SUMMARY_MS => {
-                summary = Some(group_summary_line(
-                    group,
-                    now_ms - start,
-                    &slot.window,
-                    slot.stagger_ms,
-                    slot.deadline_ms,
-                ));
-                slot.window = GroupWindow::default();
-                slot.window_start_ms = Some(now_ms);
-            }
-            Some(_) => {}
-        }
-        let window = &mut slot.window;
-        window.lookups += 1;
-        match verdict {
-            "first-win" => window.first_win += 1,
-            "deadline" => window.deadline += 1,
-            _ => window.all_failed += 1,
-        }
-        for member in members {
-            match member.result {
-                "ok" => window.member_ok += 1,
-                "timeout" => window.member_timeout += 1,
-                "servfail" => window.member_servfail += 1,
-                _ => window.member_cancelled += 1,
+        {
+            let slot = &mut self.slots[group];
+            slot.stagger_ms = stagger.as_millis();
+            slot.deadline_ms = deadline.as_millis();
+            match slot.window_start_ms {
+                None => slot.window_start_ms = Some(now_ms),
+                Some(start) if now_ms.saturating_sub(start) >= GROUP_SUMMARY_MS => {
+                    summary = Some(group_summary_line(
+                        group,
+                        now_ms - start,
+                        &slot.window,
+                        slot.stagger_ms,
+                        slot.deadline_ms,
+                    ));
+                    slot.window = GroupWindow::default();
+                    slot.window_start_ms = Some(now_ms);
+                }
+                Some(_) => {}
             }
         }
-        window.last_total_ms = total_ms;
-        summary
+        let (detail_lines, suppressed_lines) = self.detail.observe(
+            group,
+            name,
+            qtype,
+            len,
+            stagger,
+            deadline,
+            verdict,
+            total_ms,
+            winner,
+            members,
+            base_detailed,
+            now_ms,
+        );
+        {
+            let slot = &mut self.slots[group];
+            let window = &mut slot.window;
+            window.dedup = window.dedup.saturating_add(suppressed_lines);
+            window.lookups += 1;
+            match verdict {
+                "first-win" => window.first_win += 1,
+                "deadline" => window.deadline += 1,
+                _ => window.all_failed += 1,
+            }
+            for member in members {
+                match member.result {
+                    "ok" => window.member_ok += 1,
+                    "timeout" => window.member_timeout += 1,
+                    "servfail" => window.member_servfail += 1,
+                    _ => window.member_cancelled += 1,
+                }
+            }
+            window.last_total_ms = total_ms;
+        }
+        (detail_lines, summary)
     }
 }
 
 /// `dns:group-summary|group=N|window_ms=…|lookups=…|first_win=…|deadline=…|
 /// all_failed=…|member_ok=…|member_timeout=…|member_servfail=…|
-/// member_cancelled=…|last_total_ms=…|stagger_ms=…|deadline_ms=…` — the ONLY line
+/// member_cancelled=…|last_total_ms=…|stagger_ms=…|deadline_ms=…|dedup=…` — the ONLY line
 /// a healthy group writes, so the device sees the 2-upstream group's first wins
 /// and its configuration at a fixed ~1 line / 10 s per group instead of `2+len`
 /// lines per lookup.
@@ -975,7 +1240,8 @@ fn group_summary_line(
     format!(
         "dns:group-summary|group={group}|window_ms={window_ms}|lookups={}|first_win={}|\
          deadline={}|all_failed={}|member_ok={}|member_timeout={}|member_servfail={}|\
-         member_cancelled={}|last_total_ms={}|stagger_ms={stagger_ms}|deadline_ms={deadline_ms}",
+         member_cancelled={}|last_total_ms={}|stagger_ms={stagger_ms}|deadline_ms={deadline_ms}|\
+         dedup={}",
         window.lookups,
         window.first_win,
         window.deadline,
@@ -985,6 +1251,7 @@ fn group_summary_line(
         window.member_servfail,
         window.member_cancelled,
         window.last_total_ms,
+        window.dedup,
     )
 }
 
@@ -1159,37 +1426,26 @@ where
             }
         }
     }
-    let detailed = total_ms >= GROUP_SLOW_MS
+    let base_detailed = total_ms >= GROUP_SLOW_MS
         || verdict != "first-win"
         || members.iter().any(|member| member.result != "ok");
-    if detailed {
-        emit_group_line(&group_start_line(group, name, qtype, len, stagger, deadline));
-        for member in &members {
-            emit_group_line(&group_member_line(
-                group,
-                name,
-                qtype,
-                member.member,
-                member.started_at_ms,
-                member.result,
-                member.elapsed_ms,
-            ));
-        }
-        emit_group_line(&group_verdict_line(
-            group,
-            name,
-            qtype,
-            verdict,
-            total_ms,
-            if answer.is_some() { winner } else { None },
-        ));
+    let (detail_lines, summary_line) = summaries.lock().unwrap().record(
+        group,
+        name,
+        qtype,
+        verdict,
+        total_ms,
+        stagger,
+        deadline,
+        &members,
+        len,
+        if answer.is_some() { winner } else { None },
+        base_detailed,
+    );
+    for line in &detail_lines {
+        emit_group_line(line);
     }
-    if let Some(line) =
-        summaries
-            .lock()
-            .unwrap()
-            .record(group, verdict, total_ms, stagger, deadline, &members)
-    {
+    if let Some(line) = summary_line {
         emit_group_line(&line);
     }
     answer
@@ -1638,7 +1894,7 @@ mod tests {
         let summary = "dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
                        deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
                        member_servfail=0|member_cancelled=0|last_total_ms=8|\
-                       stagger_ms=2500|deadline_ms=5000";
+                       stagger_ms=2500|deadline_ms=5000|dedup=0";
         assert_eq!(take_group_lines(), vec![summary]);
 
         // The counters reset with the window: the next boundary reports only its
@@ -1658,7 +1914,7 @@ mod tests {
             vec!["dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
                   deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
                   member_servfail=0|member_cancelled=0|last_total_ms=0|\
-                  stagger_ms=2500|deadline_ms=5000"],
+                  stagger_ms=2500|deadline_ms=5000|dedup=0"],
             "the counters reset with the window"
         );
     }
@@ -2490,5 +2746,172 @@ mod tests {
         .await;
         assert_eq!(answer, Some(b"a".to_vec()));
         assert_eq!(*seen.lock().unwrap(), vec![a], "a starts first again");
+    }
+
+    /// Same (name,qtype,verdict)/(name,qtype,member_result) key N times inside
+    /// 10 s: only the first complete detail block (3 lines) is emitted; the
+    /// rest are counted. When the key reappears after >=10 s, the old window is
+    /// reported as `dns:group-agg` (count=N-1) and a fresh detail block starts;
+    /// the summary line carries the suppressed-line count `dedup=`.
+    #[tokio::test(start_paused = true)]
+    async fn group_detail_dedup_same_key_window_and_agg() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        for _ in 0..3 {
+            let answer: Option<Vec<u8>> =
+                race_observed(0, "dup.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+                    MemberOutcome::Servfail
+                })
+                .await;
+            assert!(answer.is_none());
+        }
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=dup.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=servfail|elapsed_ms=0|name=dup.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=all-failed|total_ms=0|name=dup.test|qtype=A",
+            ],
+            "N same-key lookups in 10 s emit only the first block"
+        );
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let answer: Option<Vec<u8>> =
+            race_observed(0, "dup.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+                MemberOutcome::Servfail
+            })
+            .await;
+        assert!(answer.is_none());
+        let lines = take_group_lines();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "dns:group-agg|name=dup.test|qtype=A|verdict=all-failed|count=2|window_s=10"
+        );
+        assert_eq!(
+            lines[1],
+            "dns:group-agg|name=dup.test|qtype=A|member_result=servfail|count=2|window_s=10"
+        );
+        assert_eq!(
+            lines[2],
+            "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=dup.test|qtype=A"
+        );
+        assert_eq!(
+            lines[3],
+            "dns:group-member|group=0|member=0|started_at_ms=0|result=servfail|elapsed_ms=0|name=dup.test|qtype=A"
+        );
+        assert_eq!(
+            lines[4],
+            "dns:group-verdict|group=0|verdict=all-failed|total_ms=0|name=dup.test|qtype=A"
+        );
+        assert_eq!(
+            lines[5],
+            "dns:group-summary|group=0|window_ms=10000|lookups=3|first_win=0|deadline=0|\
+             all_failed=3|member_ok=0|member_timeout=0|member_servfail=3|member_cancelled=0|\
+             last_total_ms=0|stagger_ms=0|deadline_ms=4000|dedup=6"
+        );
+
+        let answer: Option<Vec<u8>> =
+            race_observed(0, "dup.test", "A", 1, EXCHANGE_TIMEOUT, summaries, |_| async {
+                MemberOutcome::Servfail
+            })
+            .await;
+        assert!(answer.is_none());
+        assert!(
+            take_group_lines().is_empty(),
+            "the reopened window suppresses the repeated key again"
+        );
+    }
+
+    /// A result/verdict change is emitted immediately even inside the 10 s
+    /// window (including all-failed -> healthy first-win) and resets the window.
+    #[tokio::test(start_paused = true)]
+    async fn group_detail_dedup_result_change_emits_immediately() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        let answer: Option<Vec<u8>> =
+            race_observed(0, "flip.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+                MemberOutcome::Servfail
+            })
+            .await;
+        assert!(answer.is_none());
+        assert_eq!(take_group_lines().len(), 3);
+
+        let answer = race_observed(0, "flip.test", "A", 1, EXCHANGE_TIMEOUT, summaries.clone(), |_| async {
+            MemberOutcome::Answer(b"ok".to_vec())
+        })
+        .await;
+        assert_eq!(answer, Some(b"ok".to_vec()));
+        assert_eq!(
+            take_group_lines(),
+            vec![
+                "dns:group-start|group=0|upstreams=1|stagger_ms=0|deadline_ms=4000|name=flip.test|qtype=A",
+                "dns:group-member|group=0|member=0|started_at_ms=0|result=ok|elapsed_ms=0|name=flip.test|qtype=A",
+                "dns:group-verdict|group=0|verdict=first-win|total_ms=0|winner=0|name=flip.test|qtype=A",
+            ],
+            "all-failed -> ok emits immediately"
+        );
+
+        let answer: Option<Vec<u8>> =
+            race_observed(0, "flip.test", "A", 1, EXCHANGE_TIMEOUT, summaries, |_| async {
+                MemberOutcome::Servfail
+            })
+            .await;
+        assert!(answer.is_none());
+        let lines = take_group_lines();
+        assert_eq!(lines.len(), 3, "ok -> all-failed emits immediately: {lines:?}");
+        assert!(lines.iter().any(|line| line.contains("verdict=all-failed")), "{lines:?}");
+    }
+
+    /// The key table keeps only keys from the last 10 s and is hard-capped at
+    /// 256 keys; past the cap the original per-line detail output is used.
+    #[test]
+    fn group_detail_dedup_expires_keys_and_falls_back_at_the_cap() {
+        fn member(idx: usize, result: &'static str) -> MemberRecord {
+            MemberRecord {
+                member: idx,
+                started_at_ms: 0,
+                result,
+                elapsed_ms: 0,
+                order: idx,
+                demote: false,
+            }
+        }
+        let m = [member(0, "servfail")];
+        let mut dedup = GroupDetailDedup::default();
+        let (lines, _) = dedup.observe(
+            0, "a.test", "A", 1, Duration::ZERO, EXCHANGE_TIMEOUT,
+            "all-failed", 0, None, &m, true, 0,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(dedup.entries.len(), 2, "verdict + member key");
+        let (lines, suppressed) = dedup.observe(
+            0, "a.test", "A", 1, Duration::ZERO, EXCHANGE_TIMEOUT,
+            "all-failed", 0, None, &m, true, 5_000,
+        );
+        assert!(lines.is_empty());
+        assert_eq!(suppressed, 3);
+        // A later lookup prunes the expired entries of a.test.
+        let (lines, _) = dedup.observe(
+            0, "b.test", "A", 1, Duration::ZERO, EXCHANGE_TIMEOUT,
+            "all-failed", 0, None, &m, true, 10_001,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(dedup.entries.len(), 2, "only the fresh b.test keys remain");
+        assert!(dedup.entries.keys().all(|key| match key {
+            DetailKey::Verdict { name, .. } | DetailKey::Member { name, .. } => name == "b.test",
+        }));
+
+        let mut dedup = GroupDetailDedup::default();
+        for i in 0..300usize {
+            let name = format!("d{i}.test");
+            let (lines, _) = dedup.observe(
+                0, &name, "A", 1, Duration::ZERO, EXCHANGE_TIMEOUT,
+                "all-failed", 0, None, &m, true, 0,
+            );
+            assert_eq!(lines.len(), 3, "each distinct key emits a detail block: {name}");
+            assert!(dedup.entries.len() <= GROUP_DEDUP_MAX_KEYS);
+        }
+        assert_eq!(dedup.entries.len(), GROUP_DEDUP_MAX_KEYS, "cap is a hard bound");
     }
 }

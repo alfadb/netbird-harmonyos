@@ -53,7 +53,41 @@ pub fn emit_evidence(line: &str) {
     emit_inner(line, true);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-local test capture of the emitted marker text. Tests that
+    /// assert log emission call [`test_capture_begin`] / [`test_capture_take`];
+    /// production builds carry no capture state at all.
+    static TEST_CAPTURE: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Begin capturing every line this thread emits through [`emit`] /
+/// [`emit_evidence`] (test only).
+#[cfg(test)]
+pub(crate) fn test_capture_begin() {
+    TEST_CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stop capturing and return the lines emitted since [`test_capture_begin`]
+/// (test only).
+#[cfg(test)]
+pub(crate) fn test_capture_take() -> Vec<String> {
+    TEST_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn test_capture_push(line: &str) {
+    TEST_CAPTURE.with(|capture| {
+        if let Some(lines) = capture.borrow_mut().as_mut() {
+            lines.push(line.to_string());
+        }
+    });
+}
+
 fn emit_inner(line: &str, evidence: bool) {
+    #[cfg(test)]
+    test_capture_push(line);
     // Device (aarch64-unknown-linux-ohos): the frozen HiLog channel.
     // Everything else (host CLI, harness, tests): the SAME marker text on
     // stderr — without it the host side of a device investigation is blind:

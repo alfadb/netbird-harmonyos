@@ -200,6 +200,14 @@ pub const CHECK_RTO_MS: u64 = 200;
 /// `agent.go:492-494`.
 pub const MAX_CHECK_ATTEMPTS: u8 = 7;
 
+/// Log-volume reduction: successful `N5d_ICE` check events (`check-tx`,
+/// `check-rx`, `check-rx-req`) plus check timeouts and rejected inbound
+/// requests are counted per peer and emitted as one aggregate line per window.
+/// Only the first timeout after >=60 s of peer silence or a timeout during a
+/// peer state change is kept per event.
+pub const CHECK_AGG_WINDOW_MS: u64 = 60_000;
+const TIMEOUT_SILENCE_MS: u64 = 60_000;
+
 /// Checking → Failed budget. pion fails an agent that has been in `Checking`
 /// for longer than `disconnectedTimeout + failedTimeout` (`agent.go:381-387`,
 /// "We have been in checking longer then Disconnect+Failed timeout, set the
@@ -1030,6 +1038,89 @@ pub struct IceSession {
     /// first request from each source is logged, then every 32nd — a healthy
     /// peer's check stream must not flood the log.
     inbound_log: std::collections::HashMap<([u8; 4], u16), u32>,
+    /// Log-volume reduction: success counters for the open 10 s `N5d_ICE|agg`
+    /// window, plus timeout / rejected-inbound counters.
+    check_agg: CheckAggWindow,
+    /// First timeout after >=60 s of peer silence was already kept per event
+    /// (reset when peer activity resumes).
+    silent_timeout_logged: bool,
+    /// Set by the orchestrator on a peer state change; timeouts in that pass
+    /// are kept per event.
+    peer_state_changed: bool,
+}
+
+/// Per-peer 10 s counter window for the successful `N5d_ICE` traffic
+/// (LOG-VOLUME §5). The first counted event opens the window; `flush` emits
+/// one aggregate line once `CHECK_AGG_WINDOW_MS` has elapsed and clears the
+/// counters (the next event opens a fresh window).
+#[derive(Debug, Default)]
+struct CheckAggWindow {
+    start_ms: Option<u64>,
+    tx: u64,
+    rx: u64,
+    rx_req: u64,
+    timeout: u64,
+    rx_req_reject: u64,
+}
+
+impl CheckAggWindow {
+    fn touch(&mut self, now_ms: u64) {
+        if self.start_ms.is_none() {
+            self.start_ms = Some(now_ms);
+        }
+    }
+
+    fn record_tx(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+        self.tx += 1;
+    }
+
+    fn record_rx(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+        self.rx += 1;
+    }
+
+    fn record_rx_req(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+        self.rx_req += 1;
+    }
+
+    fn record_timeout(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+        self.timeout += 1;
+    }
+
+    fn record_rx_req_reject(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+        self.rx_req_reject += 1;
+    }
+
+    fn flush(&mut self, now_ms: u64, peer: &str) -> Option<String> {
+        let start = self.start_ms?;
+        if now_ms.saturating_sub(start) < CHECK_AGG_WINDOW_MS {
+            return None;
+        }
+        if self.tx + self.rx + self.rx_req + self.timeout + self.rx_req_reject == 0 {
+            self.start_ms = None;
+            return None;
+        }
+        let line = format!(
+            "N5d_ICE|agg|peer={peer}|window_ms={}|check_tx={}|check_rx={}|check_rx_req={}|check_timeout={}|rx_req_reject={}",
+            now_ms.saturating_sub(start),
+            self.tx,
+            self.rx,
+            self.rx_req,
+            self.timeout,
+            self.rx_req_reject,
+        );
+        self.start_ms = None;
+        self.tx = 0;
+        self.rx = 0;
+        self.rx_req = 0;
+        self.timeout = 0;
+        self.rx_req_reject = 0;
+        Some(line)
+    }
 }
 
 /// §5 observability counters snapshot ([`IceSession::health`]).
@@ -1091,7 +1182,23 @@ impl IceSession {
             inbound_reqs: 0,
             inbound_ok: 0,
             inbound_log: std::collections::HashMap::new(),
+            check_agg: CheckAggWindow::default(),
+            silent_timeout_logged: false,
+            peer_state_changed: false,
         })
+    }
+
+    /// The orchestrator reports a peer state transition so timeouts in this
+    /// pass are kept per event (the flag is cleared at the end of `run_once`).
+    pub(crate) fn note_peer_state_change(&mut self) {
+        self.peer_state_changed = true;
+    }
+
+    /// Any valid inbound STUN packet proves the peer is not silent: record
+    /// the instant and allow the next long-silence timeout to be kept.
+    fn touch_inbound(&mut self, now: u64) {
+        self.last_inbound_ms = Some(now);
+        self.silent_timeout_logged = false;
     }
 
     /// Set the REMOTE credentials carried in the offer/answer
@@ -1427,6 +1534,9 @@ impl IceSession {
                 _ => {}
             }
         }
+        if let Some(start) = self.check_agg.start_ms {
+            push(start.saturating_add(CHECK_AGG_WINDOW_MS));
+        }
         if self.controlling
             && self.selected.is_none()
             && self.pairs.iter().any(|p| p.state == PairState::Succeeded && !p.nominated)
@@ -1462,15 +1572,32 @@ impl IceSession {
     /// the loop and the clock).
     pub fn run_once(&mut self, now_ms: u64) -> Result<(), ManagementError> {
         if self.stopped || !self.started {
+            self.peer_state_changed = false;
             return Ok(());
+        }
+        // Log-volume reduction: close the previous 10 s success-count window
+        // BEFORE this pass's events, so a check at the boundary belongs to
+        // the next window.
+        if let Some(line) = self.check_agg.flush(now_ms, &self.peer_label) {
+            crate::hilog::emit(&line);
         }
         // Entering Checking arms pion's one negotiation deadline
         // (`agent.go:378-387`); `start()` is our `updateConnectionState(Checking)`.
         self.checking_since_ms.get_or_insert(now_ms);
-        self.pump_checks(now_ms)?;
-        self.pump_keepalive(now_ms)?;
-        self.pump_recv(now_ms)?;
+        if let Err(error) = self.pump_checks(now_ms) {
+            self.peer_state_changed = false;
+            return Err(error);
+        }
+        if let Err(error) = self.pump_keepalive(now_ms) {
+            self.peer_state_changed = false;
+            return Err(error);
+        }
+        if let Err(error) = self.pump_recv(now_ms) {
+            self.peer_state_changed = false;
+            return Err(error);
+        }
         self.pump_timeouts(now_ms);
+        self.peer_state_changed = false;
         Ok(())
     }
 
@@ -1496,7 +1623,7 @@ impl IceSession {
                 let local = self.pairs[i].local;
                 let target = self.remote_target(&self.pairs[i]);
                 if !self.send_on(local, &target, &msg) {
-                    self.log_pair_failed(i, "send-error");
+                    self.log_pair_failed(i, "send-error", now);
                     self.pairs[i].state = PairState::Failed;
                     self.pairs[i].txn = None;
                     continue;
@@ -1505,7 +1632,7 @@ impl IceSession {
                 self.pairs[i].attempts += 1;
             } else {
                 // RFC 8445 §7.2.5.2.3: transaction timed out → pair Failed
-                self.log_pair_failed(i, "rto-exhausted");
+                self.log_pair_failed(i, "rto-exhausted", now);
                 self.pairs[i].state = PairState::Failed;
                 self.pairs[i].txn = None;
             }
@@ -1531,8 +1658,7 @@ impl IceSession {
             let local = self.pairs[i].local;
             let target = self.remote_target(&self.pairs[i]);
             if self.send_on(local, &target, &msg) {
-                self.log_check_tx(i, false);
-                self.log_check_tx(i, false);
+                self.log_check_tx(now);
                 let p = &mut self.pairs[i];
                 p.state = PairState::InProgress;
                 p.txn = Some(txn);
@@ -1540,7 +1666,7 @@ impl IceSession {
                 p.first_send_ms = now;
                 p.last_send_ms = now;
             } else {
-                self.log_pair_failed(i, "send-error");
+                self.log_pair_failed(i, "send-error", now);
                 self.pairs[i].state = PairState::Failed;
             }
         }
@@ -1568,7 +1694,7 @@ impl IceSession {
                     let local = self.pairs[i].local;
                     let target = self.remote_target(&self.pairs[i]);
                     if self.send_on(local, &target, &msg) {
-                        self.log_check_tx(i, true);
+                        self.log_check_tx(now);
                         let p = &mut self.pairs[i];
                         p.nominated = true;
                         p.state = PairState::InProgress;
@@ -1583,28 +1709,33 @@ impl IceSession {
         Ok(())
     }
 
-    /// §5 item 1: one `check-tx` line per pair on its FIRST send (and on the
-    /// nomination check, `uc=1`). Retransmits are deliberately silent (the
-    /// same pair re-sends every CHECK_RTO_MS; logging them would flood).
-    /// Counts into [`IceSession::health`] `checks_sent`.
-    fn log_check_tx(&mut self, pi: usize, use_candidate: bool) {
+    /// §5 item 1: one check-tx event per pair on its FIRST send (and on the
+    /// nomination check). Log-volume reduction counts it into the per-peer
+    /// 10 s `N5d_ICE|agg` line instead of a per-event line. Counts into
+    /// [`IceSession::health`] `checks_sent`.
+    fn log_check_tx(&mut self, now: u64) {
         self.checks_sent += 1;
-        let (l, r) = self.pair_candidates(pi);
-        crate::hilog::emit(&format!(
-            "N5d_ICE|check-tx|peer={}|local={}:{}|remote={}:{}|uc={}|role={}",
-            self.peer_label,
-            l.address,
-            l.port,
-            r.address,
-            r.port,
-            u8::from(use_candidate),
-            if self.controlling { "controlling" } else { "controlled" },
-        ));
+        self.check_agg.record_tx(now);
     }
 
     /// §5 item 1: `check-timeout` when a pair dies (retransmission exhausted
-    /// or the socket refused the send) — once per pair per state transition.
-    fn log_pair_failed(&self, pi: usize, reason: &str) {
+    /// or the socket refused the send). Log-volume reduction counts every
+    /// timeout into `N5d_ICE|agg|…|check_timeout=<n>`; the original per-event
+    /// line is kept only for the first timeout after >=60 s of peer silence
+    /// or during a peer state change.
+    fn log_pair_failed(&mut self, pi: usize, reason: &str, now: u64) {
+        self.check_agg.record_timeout(now);
+        let silent = self
+            .last_inbound_ms
+            .or(self.checking_since_ms)
+            .is_some_and(|last| now.saturating_sub(last) >= TIMEOUT_SILENCE_MS);
+        let keep = self.peer_state_changed || (silent && !self.silent_timeout_logged);
+        if !keep {
+            return;
+        }
+        if silent {
+            self.silent_timeout_logged = true;
+        }
         let (l, r) = self.pair_candidates(pi);
         crate::hilog::emit(&format!(
             "N5d_ICE|check-timeout|peer={}|local={}:{}|remote={}:{}|attempts={}|reason={reason}",
@@ -1864,7 +1995,16 @@ impl IceSession {
         if action == "responded" {
             self.inbound_ok += 1;
         }
-        self.log_inbound_check(src, src_port, username_ok, mi_ok, role_attr, parsed.use_candidate, action);
+        self.log_inbound_check(
+            src,
+            src_port,
+            username_ok,
+            mi_ok,
+            role_attr,
+            parsed.use_candidate,
+            action,
+            now,
+        );
         if !username_ok {
             let resp = build_error_response(parsed.txn, ERR_UNAUTHORIZED, None);
             let target = sys::sockaddr_in::new(src, src_port);
@@ -1906,7 +2046,7 @@ impl IceSession {
         let resp = build_success_response(parsed.txn, (src, src_port), &self.local.pwd);
         let target = sys::sockaddr_in::new(src, src_port);
         let _ = self.send_on(local_idx, &target, &resp);
-        self.last_inbound_ms = Some(now);
+        self.touch_inbound(now);
 
         // Pair bookkeeping: match (this socket ← source); unknown source ⇒
         // prflx remote candidate from the request's PRIORITY (§7.3.1.3,
@@ -1938,9 +2078,9 @@ impl IceSession {
         }
     }
 
-    /// §5 item 2: rate-limited inbound-request line — the 1st request from
-    /// each source, then every 32nd (a healthy peer's check stream is
-    /// ~constant; per-request lines would flood the log). Map bounded at 32
+    /// §5 item 2: successful inbound requests are COUNTED into the per-peer
+    /// 10 s `N5d_ICE|agg` line; failed/role-conflict requests (401/487) stay
+    /// per event with their source and auth outcome. Map bounded at 32
     /// sources (prflx explosions can't grow it without limit).
     fn log_inbound_check(
         &mut self,
@@ -1951,14 +2091,24 @@ impl IceSession {
         role_attr: &str,
         use_candidate: bool,
         action: &str,
+        now: u64,
     ) {
         if self.inbound_log.len() > 32 {
             self.inbound_log.clear();
         }
         let n = self.inbound_log.entry((src, src_port)).or_insert(0);
         *n += 1;
-        if *n != 1 && *n % 32 != 0 {
-            return;
+        let n = *n;
+        match action {
+            "responded" => {
+                self.check_agg.record_rx_req(now);
+                return;
+            }
+            "401" | "487" => {
+                self.check_agg.record_rx_req_reject(now);
+                return;
+            }
+            _ => {}
         }
         crate::hilog::emit(&format!(
             "N5d_ICE|check-rx-req|peer={}|src={}.{}.{}.{}:{}|user={}|mi={}|role={role_attr}|uc={}|action={action}|seen={n}",
@@ -1991,7 +2141,7 @@ impl IceSession {
         // instant this transaction left.
         if let Some(pos) = self.keepalives.iter().position(|(t, _)| t == &parsed.txn) {
             let (_, sent_ms) = self.keepalives.remove(pos);
-            self.last_inbound_ms = Some(now);
+            self.touch_inbound(now);
             if let Some(pair) = self.selected {
                 let rtt_ms = now.saturating_sub(sent_ms);
                 self.latency.observe(pair, rtt_ms);
@@ -2010,21 +2160,14 @@ impl IceSession {
         let first_success = self.pairs[pi].state != PairState::Succeeded;
         self.pairs[pi].state = PairState::Succeeded;
         self.pairs[pi].txn = None;
-        self.last_inbound_ms = Some(now);
+        self.touch_inbound(now);
         self.checks_matched += 1;
         let (local, remote) = self.pair_candidates(pi);
-        // §5 item 1: one `check-rx` line per pair on its first matched
-        // success (re-matches / nomination confirmations are silent).
+        // §5 item 1: the first matched success per pair is counted into the
+        // per-peer 10 s aggregate (re-matches / nomination confirmations are
+        // silent as before).
         if first_success {
-            crate::hilog::emit(&format!(
-                "N5d_ICE|check-rx|peer={}|local={}:{}|remote={}:{}|rtt_ms={rtt}|uc={}",
-                self.peer_label,
-                local.address,
-                local.port,
-                remote.address,
-                remote.port,
-                u8::from(was_nominated),
-            ));
+            self.check_agg.record_rx(now);
         }
         self.events.push_back(IceEvent::CheckSucceeded { local, remote, rtt_ms: rtt });
         // Controlling: the NOMINATION check concluded → selected
@@ -2060,7 +2203,7 @@ impl IceSession {
             // 401/400/… — unrecoverable for this check (§7.2.5.2.4).
             self.pairs[pi].state = PairState::Failed;
         }
-        self.last_inbound_ms = Some(now);
+        self.touch_inbound(now);
     }
 
     /// Role switch (RFC 8445 §7.3.1.1/§7.2.5.1): swap the role, optionally
@@ -2928,5 +3071,148 @@ mod tests {
         s.selected = Some((0, [127, 0, 0, 1], 51_820));
         s.stop();
         assert_eq!(s.next_deadline_ms(10_000), None);
+    }
+
+    /// `N5d_ICE` 逐次/失败行改成每 peer 60 s 计数聚合：窗口内的 tx / rx /
+    /// inbound-ok / timeout / reject 全部计数，窗口关闭一行的字段逐字钉住；
+    /// 全零窗口不出行。
+    #[test]
+    fn check_aggregate_window_counts_tx_rx_and_inbound_successes() {
+        let mut window = CheckAggWindow::default();
+        window.record_tx(1_000);
+        window.record_tx(1_500);
+        window.record_rx(2_000);
+        window.record_rx_req(3_000);
+        window.record_timeout(3_500);
+        window.record_rx_req_reject(4_000);
+        assert_eq!(window.flush(60_999, "PPPPpeer"), None, "window still open");
+        assert_eq!(
+            window.flush(61_000, "PPPPpeer").as_deref(),
+            Some("N5d_ICE|agg|peer=PPPPpeer|window_ms=60000|check_tx=2|check_rx=1|check_rx_req=1|check_timeout=1|rx_req_reject=1")
+        );
+        assert!(window.flush(61_001, "PPPPpeer").is_none(), "flushed window is empty");
+        assert!(
+            CheckAggWindow::default().flush(1_000_000, "PPPPpeer").is_none(),
+            "an all-zero window emits nothing"
+        );
+    }
+
+    /// 401/487 入站请求进 `rx_req_reject` 计数；成功请求进 `check_rx_req`；
+    /// 只有非预期类型才逐条保留。
+    #[test]
+    fn bad_inbound_checks_stay_per_event_and_successes_only_count() {
+        let mut s = IceSession::new(
+            IceCredentials { ufrag: "abcd".into(), pwd: "0123456789012345678901".into() },
+            true,
+            Some(7),
+        )
+        .expect("session");
+        s.set_peer_label("PPPPpeer");
+        s.started = true;
+        crate::hilog::test_capture_begin();
+        s.log_inbound_check([127, 0, 0, 1], 1234, false, false, "none", false, "401", 1_000);
+        s.log_inbound_check([127, 0, 0, 1], 1234, true, false, "none", false, "487", 1_100);
+        s.log_inbound_check([127, 0, 0, 1], 1234, true, true, "controlling", false, "responded", 1_200);
+        s.log_inbound_check([127, 0, 0, 1], 1234, true, true, "controlling", false, "unexpected", 1_300);
+        let lines = crate::hilog::test_capture_take();
+        let bad: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("N5d_ICE|check-rx-req|"))
+            .collect();
+        assert_eq!(bad.len(), 1, "only the unexpected inbound type is per event: {lines:?}");
+        assert!(
+            bad[0].starts_with("N5d_ICE|check-rx-req|peer=PPPPpeer|src=127.0.0.1:1234|user=ok|mi=ok|"),
+            "{}",
+            bad[0]
+        );
+        assert!(bad[0].contains("|action=unexpected|"), "{}", bad[0]);
+        assert!(
+            !lines.iter().any(|line| line.starts_with("N5d_ICE|agg|")),
+            "no summary yet: {lines:?}"
+        );
+        assert_eq!(s.check_agg.rx_req, 1, "the successful request was counted");
+        assert_eq!(s.check_agg.rx_req_reject, 2, "401/487 were counted as rejects");
+    }
+
+    /// timeout 只在「静默 ≥60 s 后的首次」或「状态变化的当拍」逐条；
+    /// 其余全部进 10 s `check_timeout` 计数；有活动后静默计时重新开始。
+    #[test]
+    fn timeout_after_60s_silence_logs_first_then_counts_the_rest() {
+        use crate::ice::ProtectedUdpFdSource;
+        use std::net::UdpSocket;
+        use std::os::fd::AsRawFd;
+
+        let local_sock = UdpSocket::bind("127.0.0.1:0").expect("bind local");
+        let provider = ProtectedUdpFdSource::new_with_fd(-1).expect("fd provider");
+        provider.feed(local_sock.as_raw_fd()).expect("feed");
+        let mut s = IceSession::new(
+            IceCredentials { ufrag: "LOCALufragXXXXXX".into(), pwd: "0123456789012345678901".into() },
+            true,
+            Some(7),
+        )
+        .expect("session");
+        s.set_peer_label("PPPPpeer");
+        s.set_remote_credentials(IceCredentials {
+            ufrag: "REMOTEufragXXXXX".into(),
+            pwd: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef".into(),
+        })
+        .expect("remote");
+        s.add_local_candidate(Candidate::host_candidate([127, 0, 0, 1], 0), &provider)
+            .expect("local candidate");
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+        peer.set_nonblocking(true).expect("nonblocking");
+        let port = peer.local_addr().expect("peer addr").port();
+        s.add_remote_candidate(Candidate::host_candidate([127, 0, 0, 1], port));
+        s.start().expect("start");
+        s.last_inbound_ms = None;
+        s.checking_since_ms = Some(0);
+
+        crate::hilog::test_capture_begin();
+        s.log_pair_failed(0, "rto-exhausted", 60_000);
+        let lines = crate::hilog::test_capture_take();
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("N5d_ICE|check-timeout|")).count(),
+            1,
+            "first timeout after 60 s silence is per event: {lines:?}"
+        );
+        assert!(lines[0].contains("peer=PPPPpeer|local="), "{}", lines[0]);
+        assert!(lines[0].contains("|remote="), "{}", lines[0]);
+        assert!(lines[0].contains("reason=rto-exhausted"), "{}", lines[0]);
+
+        crate::hilog::test_capture_begin();
+        s.log_pair_failed(0, "rto-exhausted", 70_000);
+        let lines = crate::hilog::test_capture_take();
+        assert!(!lines.iter().any(|l| l.starts_with("N5d_ICE|check-timeout|")),
+            "subsequent timeouts are counted, not per event: {lines:?}");
+        assert_eq!(s.check_agg.timeout, 2);
+        assert_eq!(s.check_agg.flush(119_999, "PPPPpeer"), None);
+        assert_eq!(
+            s.check_agg.flush(120_000, "PPPPpeer").as_deref(),
+            Some("N5d_ICE|agg|peer=PPPPpeer|window_ms=60000|check_tx=0|check_rx=0|check_rx_req=0|check_timeout=2|rx_req_reject=0")
+        );
+
+        // Activity resets the silence clock; the next >=60 s silence logs once.
+        s.touch_inbound(70_001);
+        crate::hilog::test_capture_begin();
+        s.log_pair_failed(0, "rto-exhausted", 130_001);
+        let lines = crate::hilog::test_capture_take();
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("N5d_ICE|check-timeout|")).count(),
+            1,
+            "a new silence episode logs its first timeout: {lines:?}"
+        );
+
+        // A peer state change keeps the timeout per event even without silence.
+        s.touch_inbound(130_002);
+        s.note_peer_state_change();
+        crate::hilog::test_capture_begin();
+        s.log_pair_failed(0, "send-error", 130_003);
+        let lines = crate::hilog::test_capture_take();
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("N5d_ICE|check-timeout|")).count(),
+            1,
+            "state-change timeout stays per event: {lines:?}"
+        );
+        assert!(lines[0].contains("reason=send-error"), "{}", lines[0]);
     }
 }
