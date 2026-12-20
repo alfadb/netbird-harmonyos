@@ -360,6 +360,7 @@ fn minimal_map(serial: u64) -> netbird_core::grpc::proto::NetworkMap {
             fqdn: "UEVFUjBBMQ==.example.net".into(),
             agent_version: "1.0.0".into(),
             lazy_state: 0,
+            ..Default::default()
         }],
         remote_peers_is_empty: false,
         routes: vec![],

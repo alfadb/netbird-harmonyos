@@ -64,7 +64,7 @@ E8 前 API23 initial live 已于 2026-08-06 消费并登记为 `EV-E3-PHYS1API23
 git submodule update --init -- refs/netbird
 ```
 
-新 clone 也可使用 `git clone --recurse-submodules`。固定 commit 由主仓 gitlink 管理，当前 pin 为 NetBird tag `v0.84.0`（commit `22eac80ddcb056b2c4738309240bda2711bafd98`，2026-11-27）。主仓 `client/core/proto/` 下的两个 `.proto` 均为该 tag 的逐字副本、sha256 与上游一致（`management.proto` 相对 v0.81.4 只有新增字段，`signalexchange.proto` 逐字节未变）；**抬 pin 不等于本客户端支持 peer-auth**，peer-auth 仍走 legacy 路径；来源与许可记录以 [proto 来源说明](client/core/proto/README.md) 为准。
+新 clone 也可使用 `git clone --recurse-submodules`。固定 commit 由主仓 gitlink 管理，当前 pin 为 NetBird tag `v0.85.2`（commit `4e4ed365f7691babb7a44d5d5be85a70784ea8a9`，2026-12-17）。主仓 `client/core/proto/` 下的两个 `.proto` 均为该 tag 的逐字副本、sha256 与上游一致（相对 v0.84.0 均为纯增量：`management.proto` +47 行、`signalexchange.proto` +18 行，本仓不解码新增字段）；**抬 pin 不等于本客户端支持 peer-auth**，peer-auth 仍走 legacy 路径；**抬 pin 不等于支持 ML-KEM 后量子**（未实现）；来源与许可记录以 [proto 来源说明](client/core/proto/README.md) 为准。
 
 ## 上游资源
 

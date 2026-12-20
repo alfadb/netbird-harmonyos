@@ -58,7 +58,7 @@
 
 - **H1 能力位最后开**：S4 之前 `build_peer_system_meta`（`grpc.rs:946-959`）**逐字节不变**，`capabilities` 留空（`..Default::default()`）。S0–S3 的**发布构建**保持能力位关闭；因此这几阶段管理端**不会**下发 `address_v6`，也不会合成 `-v6` exit 行（§7 C1/C2）。另获授权时可用隔离账号/专用 peer 取真实 Sync 夹具（§7 D7 = 已决定「可选取样」），登记后亦不得直接充当门证据。**撤宣告纪律**：关闭 v6 时**必须在发起新 Sync 之前**把能力位撤掉（不能"先 Sync 再撤"），否则服务端会按旧能力继续下发；平台拒绝 v6 配置后**本次连接内不再自动重试双栈**（重试须重新走用户显式开关）。
 - **H2 `n2h::parse_ipv4_frame` 与 tee 零改动**：`parse_ipv4_frame` 判据与单测（`n2h.rs:683-694`、`:2144-2149`、`:2367`）、R1 的 v6 解析与控制类分类（`parse_ipv6_frame:884` / `is_control_class:867`）、三个 tee 连续性/见证测试（`wg_device.rs:5122/:5282/:5329`）与 `n2_log_samples` 字节夹具一律不动。v6 帧仍进拒绝分支、仍计入 `decode_fail`。
-- **H3 关态中性必须从输出证明**（不是"能力位没开所以应该没变"）：关态下 ① core 快照 JSON **完全省略**三个新增 v6 键（不写 `null`、不写空数组）；② **不得给 v4 路由加 `family` 字段**；③ 既有 IPv6 **排除**路由**保持原网关形态**（沿用原 gateway，不随目的族改写）；④ 平台对象不出现 `isIPv6Accepted` 键。证明方式 = 关态快照与 HEAD 逐字节相等：`connector.rs:15885`（`,\"mtu\":null}`）、`:15971`（`stuns/fqdn/mtu` 尾）、`:16226`（STUN 清空）三处尾断言 + `run-route-validation.mts` 的 T1 原字节断言 + `run-exclusion-addr-shape.mts` 的 A1/A5。任何需要改这些断言的改动都属**规则变更**，须登记并说明，不得写成"修绿"。**"关态"= 从未启用**（见 §3.3 第 0 条）：它沿用今日全部行为，包括 `short_frame_drops` 的**旧规则同输入同增量**（不是"零增量"）。
+- **H3 关态中性必须从输出证明**（不是"能力位没开所以应该没变"）：关态下 ① core 快照 JSON **完全省略**三个新增 v6 键（不写 `null`、不写空数组）；② **不得给 v4 路由加 `family` 字段**；③ 既有 IPv6 **排除**路由**保持原网关形态**（沿用原 gateway，不随目的族改写）；④ 平台对象不出现 `isIPv6Accepted` 键。证明方式 = 关态快照与 HEAD 逐字节相等：`connector.rs:15885`（`,\"mtu\":null}`）、`:15971`（`stuns/fqdn/mtu` 尾）、`:16226`（STUN 清空）三处尾断言 + `run-route-validation.mts` 的 T1 原字节断言 + `run-exclusion-addr-shape.mts` 的 A1/A5。任何需要改这些断言的改动都属**规则变更**，须登记并说明，不得写成"修绿"。**"关态"= 从未启用**（见 §3.3 第 0 条）：除入向 v6 现按上游 NetBird #8454 / 提交 0569cf14 拒收并计 `v6_never_enabled_drops` 外，关态其余行为沿用今日全部行为，包括 `short_frame_drops` 的**旧规则同输入同增量**（不是"零增量"）。
 - **H4 v6 失败 ⇒ 整体回 v4-only，无部分回退**：任何 v6 平台失败（`create` 拒绝 v6 形态／地址未落到接口／v6 路由未进表／该代族状态无法确认）一律**整体**回 v4-only 重建——不保留 v6 地址、不留部分 v6 路由、不做"地址留下路由撤掉"的半套。**该回退独立于例行重建预算**（`RECREATE_MAX`/冷却不得因"必须回退"而拒绝执行）；同时**承认 v4 重建也可能失败**：`VPN_CREATE_V6_REJECTED_FALLBACK` 后紧跟 `VPN_CREATE_V4_FALLBACK_FAILED` 即**停测**。两种边界状态必须写明：①**首次 `create` 就被拒**（无任何已生效代）⇒ 不进入 v6 状态机，直接 v4-only 首建；②**`destroy` 未确认**（平台未回执或回执超时）⇒ 视为"系统状态未知"，禁止再次 `create`（不叠 VPN），上报并停测。
 - **H5 三类证据分开**：①**产品验证**（自用版本可用性：构建 + 用户真机日常使用；治理已登记产品实现与 N2/N6 通过脱钩，`native-nx-governance.md:239-245`）；②**E4 核验**（OB-08：由**冻结配置实际声明 IPv6 的那个门**承担，预注册显式列三项实读）；③**N6 观察**（OB-09：非门控观察项，归 N6 判据落盘）。本设计不宣称 GA IPv6，任何一类证据都不得外推为另一类。
 
@@ -210,7 +210,7 @@ impl Route {
 - **首次双栈创建不得依赖自身生效回执**：`desired_cfg` 直接从 `candidate_v6` + 策略算出，第一次 `create` 就用它；生效确认发生在之后，只用于"是否退役/回退"，不用于"是否允许提交"。
 - **是否重建只比较 `desired_cfg` 与 `applied_cfg` 的规范化结果**（逐字段：v4 地址/前缀、v6 地址/前缀、v6 网段、MTU 原值/有效值/来源、族集合、路由集合含族）。**`generation`/`serial`/确认状态只用来关联回执**，绝不作为"需要重建"的判据——否则每来一个新 serial 就重建一次。
 - 用例（必须落测）：①**相同配置的新 serial** ⇒ 不重建；②**重复回执**（同一 `generation` 收到两次确认）⇒ 幂等，不重建；③**迟到回执**（旧代的确认在新代已提交后到达）⇒ 丢弃，不影响现态、不重建。
-- **入向按"已应用的 TUN 代"判断，而不是按 `candidate_v6`**：`OP_TUN_V4 | OP_TUN_V6`（`:3239`）当前共用一个写入分支。目标形态——**关态（从未启用）保持现有写入行为逐字不变**；**退役代（曾启用、已失效）**的 v6 明文**不写 TUN** 并计 `v6_stale_generation_drops`。`OP_TUN_V4` 路径两种情况下都不变。
+- **入向按"已应用的 TUN 代"判断，而不是按 `candidate_v6`**：`OP_TUN_V4 | OP_TUN_V6`（`:3239`）当前共用一个写入分支。目标形态——**关态（从未启用，无 IPv6 overlay 地址）**的 v6 明文**不写 TUN** 并计 `v6_never_enabled_drops`（对齐上游 NetBird #8454 / 提交 0569cf14：接口没有 IPv6 overlay 地址时丢弃入向 IPv6）；**首次提交在途的 fresh Pending（`ever_active: false`）仍写通**（该代在途、未被作废）；**曾 Active 之后的 Pending 拒收**并计 `v6_stale_generation_drops`；**退役代（曾启用、已失效）**的 v6 明文**不写 TUN** 并计 `v6_stale_generation_drops`。`OP_TUN_V4` 路径在任何状态下都不变。
 - **代际（代号）时点：以发起平台提交为界分配**——提交那一刻把代号绑定到 `desired_cfg`，随 `create` 一起走；**确认只接受与该代号匹配的回执**，不匹配（旧代/未知代号）一律丢弃，**迟到回执不能激活已退役代**。触发递增：`candidate_v6` 的地址/前缀/网段变化（含**同网段内换地址**）、每次平台提交（`create`/`recreate`）、回退到 v4-only；旧代立即失效（退役）。
 - **空帧必须显式安全读取版本**：`frame.first()` 为 `None`（零长）时走 `short_frame_drops`，**不得**先索引 `frame[0]`（避免 panic，也避免把"空"误判成"非 v6"）。
 - **未通过配对验证的 `::/0` 在这里就剔除**：孤儿/命名冲突产生的 `::/0` 在**进入选路、WG、平台提交之前**剔除（诊断保留原始行，见 §3.4），不得以普通 v6 路由身份落到数据面。
@@ -266,7 +266,7 @@ match frame.first().map(|b| b >> 4) {
 
 - `v6_forwarding(generation)` = §0 表的三态合取；未启用时 v6 帧仍落 `short_frame_drops`（H3）。
 - **20 字节 v6 夹具即使启用态也仍计 `short_frame_drops`**（T0 Q8）：`len < 40` 无法解析目的，谈不上转发。
-- **计数器（与实现对齐）**：`ipv6_link_local_drops`（**排除集合统一计这里**：`fe80::/10`、`ff00::/8`、`::`、`::1`、IPv4-mapped、`fec0::/10`；**实现中无 `ipv6_scope_drops`**）、`v6_stale_generation_drops`（退役代入向明文）、`v6_no_route_last_dst` / `v6_no_route_count`（v6 无路由目的与计数，**每代清零、仅 Active 可见**，供 §3.7.1 自检）、`v6_unroutable_drops`（**S0-only**：S1 起恒 0，字段保留）。全部**不进 TEE_STATS**（文件二 §4）。
+- **计数器（与实现对齐）**：`ipv6_link_local_drops`（**排除集合统一计这里**：`fe80::/10`、`ff00::/8`、`::`、`::1`、IPv4-mapped、`fec0::/10`；**实现中无 `ipv6_scope_drops`**）、`v6_stale_generation_drops`（退役代以及曾 Active 之后的 Pending 的入向明文）、`v6_never_enabled_drops`（从未启用的关态入向明文，上游 NetBird #8454 / 提交 0569cf14）、`v6_no_route_last_dst` / `v6_no_route_count`（v6 无路由目的与计数，**每代清零、仅 Active 可见**，供 §3.7.1 自检）、`v6_unroutable_drops`（**S0-only**：S1 起恒 0，字段保留）。**入向 Pending 区分**：fresh（`ever_active: false`）写通；曾 Active 之后的 Pending 拒收并计 `v6_stale_generation_drops`。全部**不进 TEE_STATS**（文件二 §4）。
 - **`OP_TUN_V6` 常量修正**：由既有代码的 **5 改为 6**（boringtun `WRITE_TO_TUNNEL_IPV6`；`wg.rs:56` 现为 `6`）——这是**既有 bug** 的修正，`e2e` 已钉死（`wg_device.rs:7679/:7695`）。
 - **该分账的落地与批准范围**：由 **S1 实作并离线验收**（单测/夹具）；**S4 起在生效代上按该口径运行**（不是 S4 才实作）；其**批准范围来自产品设计**（用户 2026-12-03 批准的 D1–D9 与 S1 阶段范围），**与 N2 同轮批准无关**——同轮只影响 N2 判读文字（文件二 §3(a)）。
 
@@ -369,7 +369,7 @@ match frame.first().map(|b| b >> 4) {
 
 1. **发布构建默认关**：`disable_ipv6` **省略即 `true`**（能力位不宣告），S0–S3 与正式包一致（与 §3.6 表统一）。
 2. **指定设备 + 指定 peer 显式试开**：只在一台测试设备、用配置显式打开；管理端只对**该 peer** 生效（不批量改账号）。
-3. **区分"从未试开"与"试开后退役"**：`never_enabled`（从未下发能力/从未建过 v6 代）与 `retired`（曾生效、现已失效/关闭）是**两个不同状态**——前者沿用今日全部行为（含入向写入），后者必须走退役清理（**入向拒收** + `v6_stale_generation_drops`、壳层拆除、WG 清表）。**代号在退役时作废**；此后到达的该代回执一律丢弃，不得拉活。
+3. **区分"从未试开"与"试开后退役"**：`never_enabled`（从未下发能力/从未建过 v6 代）与 `retired`（曾生效、现已失效/关闭）是**两个不同状态**——前者其余关态行为不变，但入向 v6 同样**拒收**并计 `v6_never_enabled_drops`（对齐上游 NetBird #8454 / 提交 0569cf14：无 IPv6 overlay 地址时不接收入向 IPv6）；后者必须走退役清理（**入向拒收** + `v6_stale_generation_drops`、壳层拆除、WG 清表）。**代号在退役时作废**；此后到达的该代回执一律丢弃，不得拉活。
 4. **区分三态**（对应 §3.3 第 0 条）：`地址下发`（`candidate_v6` 出现，壳层据此构造并**首次提交**）／`双栈生效`（`applied_cfg` 经**同代**确认）／`peer 路由就绪`（选中出口/网段承载 v6）。
 5. **完整回退步骤（按序）**：①**先撤宣告**（`disable_ipv6=true` 并在**发起新 Sync 之前**生效）→ ②撤系统 v6 地址、v6 路由、v6 规则（`destroy` 该代连接由平台清理，必要时逐项核对）→ ③清 WG 双族表里的 v6 状态（`allowed_ips_v6`/`base_allowed_ips_v6` 清空、**该代代号作废**）→ ④以**新 Sync** 验证本端无 v6 下发（`address_v6` 空、无 `-v6` 行）且相关远端视图收敛 → ⑤确认 IPv4 连通（`ping` + 业务路径）。**回退本身也分配新代号**，使在途回执失效。
 6. **同网段内地址变化**（`fd2a:…::2 → ::3`）也必须触发重配（§3.5 第 3 条），不得因"前缀没变"而跳过。
@@ -507,12 +507,12 @@ r1–r6 不是"平台不支持 v6"，而是**我们提交的 v6 路由网关取�
 
 ### S1 —— 数据面 v6 转发
 
-- **范围**：§3.3 全部（`desired_cfg`/`applied_cfg` 分离、三态与代际、双表、`ipv6_dst`/`v6_forward_verdict`、`route_v6`、`mask_v6`/`prefix_match_v6`、pass 3、族相关上限、入向按已应用 TUN 代把关、四个新计数器、v6 渲染、空帧安全读取）；`set_own_v6`/代际注入通路。
+- **范围**：§3.3 全部（`desired_cfg`/`applied_cfg` 分离、三态与代际、双表、`ipv6_dst`/`v6_forward_verdict`、`route_v6`、`mask_v6`/`prefix_match_v6`、pass 3、族相关上限、入向按已应用 TUN 代把关、五个新计数器、v6 渲染、空帧安全读取）；`set_own_v6`/代际注入通路。
 - **改动文件**：`wg_device.rs`、`connector.rs`（候选/代际 → device）、`tests/wg_e2e.rs`、`tests/n2h_device_tee.rs`。
-- **关态核对项（必做，仅限"从未启用"）**：①丢包分账——**"从未启用"时按旧规则同输入同增量**（不是"零增量"：v6 帧与空帧仍按今日落在 `short_frame_drops`，四个新计数器不增）；②入向——**"从未启用"时 v6 明文行为逐字不变**（**仍写 TUN**，沿用今日全部行为）；③**退役代走拒收**：曾启用、现已失效的代，其 v6 明文**不写 TUN**并计 `v6_stale_generation_drops`（**不再有"未启用时照旧写入"的宽泛表述**）；④状态 JSON 与日志——`wg_stats`/`wg_peers` 的 v4 文本逐字节不变。
+- **关态核对项（必做，仅限"从未启用"）**：①丢包分账——**"从未启用"时按旧规则同输入同增量**（不是"零增量"：v6 出向帧与空帧仍按今日落在 `short_frame_drops`；除 ② 的 `v6_never_enabled_drops` 外其余新计数器不增）；②入向——**"从未启用"时 v6 明文不写 TUN** 并计 `v6_never_enabled_drops`（对齐上游 NetBird #8454 / 提交 0569cf14；关态没有 IPv6 overlay 地址，不会误伤合法入向 v6 流量）；③**退役代走拒收**：曾启用、现已失效的代，其 v6 明文**不写 TUN**并计 `v6_stale_generation_drops`（**不再有"未启用时照旧写入"的宽泛表述**）；④状态 JSON 与日志——`wg_stats`/`wg_peers` 的 v4 文本逐字节不变。
 - **测试处置**：`allowed_ips_longest_prefix_routes_and_unmatched_drops` 改为 v6 帧分账（20B 仍短帧）；新增 v6 LPM（`/0`、`/64`、`/128`、同长保序）、排除集合（`fe80::/10`、`ff00::/8`、`::`、`::1`、v4-mapped、`fec0::/10`）、**空帧不 panic**、失效代际入向丢弃用例；**不动** N2 判据组。
 - **验收**：`cargo test -p netbird_core` 全绿。
-- **行为中性性**：**从未启用**时 `send_from_tun` 的 v6 分支不进入、入向 v6 走原分支（写入 TUN），v6 帧照旧落 `short_frame_drops`；**退役代**入向拒收（计 `v6_stale_generation_drops`）；`parse_ipv4_frame` 与 tee 零改动（H2）。
+- **行为中性性**：**从未启用**时 `send_from_tun` 的 v6 分支不进入、入向 v6 拒收（计 `v6_never_enabled_drops`，上游 NetBird #8454 / 提交 0569cf14），v6 帧照旧落 `short_frame_drops`；**退役代**入向拒收（计 `v6_stale_generation_drops`）；`parse_ipv4_frame` 与 tee 零改动（H2）。
 - **注意**：S1 的真实 v6 行为无法用真实管理数据触发（H1 ⇒ 无 `address_v6`），只能用合成 `NetworkMap` 夹具——见 §7 C1。
 
 ### S2 —— 路由选择 `-v6` 配对
@@ -604,7 +604,7 @@ r1–r6 不是"平台不支持 v6"，而是**我们提交的 v6 路由网关取�
 | R3 下限例外 / R5 覆盖口径 | `n2-tun-ipv6-decode-approval-record.md:16/:18`；`native-nx-governance.md:226` | 不改 | 只加注，R3 例外对象不变、R5「负扫描仍是 IPv4-only」仍为真（文件二 §3(g)） |
 | 行号漂移 | `n2-log-formats-20260928.md:90`（`stats_line:525-530`）、**`:97`**（`on_tun_frame:621-658`；`:95` 处并无该行号） | — | 订正为 `stats_line:910`、`on_tun_frame:1173-1216`（文件二 §3(e)） |
 | OB-08 / OB-09 | `open-obligations-ledger.md:36-37` | **OB-08 只由"实际冻结配置声明 IPv6 的那个门"触发**（E4 三项实读）——**任何探针（含 S3）都不是触发事件**；**OB-09 由 N6 登记**（非门控观察），本设计不代落盘 | 同左；同轮取证时另在预注册登记同轮残余 |
-| 新增计数 `ipv6_link_local_drops`/`v6_stale_generation_drops`/`v6_no_route_last_dst`+`v6_no_route_count`/`v6_unroutable_drops` | §3.3、§4 S0 | 均**不进** `N2_TUN_TEE_STATS`、不改冻结字段拼写；`v6_no_route_*` 仅 Active 可见、供 §3.7.1 自检 | 同左（文件二 §4） |
+| 新增计数 `ipv6_link_local_drops`/`v6_stale_generation_drops`/`v6_never_enabled_drops`/`v6_no_route_last_dst`+`v6_no_route_count`/`v6_unroutable_drops` | §3.3、§4 S0 | 均**不进** `N2_TUN_TEE_STATS`、不改冻结字段拼写；`v6_no_route_*` 仅 Active 可见、供 §3.7.1 自检 | 同左（文件二 §4） |
 
 **生效绑定**：仅在同轮取证获批时，文件二的全部修订才与本设计 **S4** 绑定；S0–S3 期间冻结口径**一字不改**（文件二 §7）。
 

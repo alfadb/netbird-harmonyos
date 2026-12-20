@@ -6,6 +6,7 @@ use hickory_proto::{
     serialize::binary::{BinDecodable, BinDecoder},
 };
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     net::SocketAddr,
@@ -37,6 +38,92 @@ const MAX_WIRE: usize = u16::MAX as usize;
 /// value the race uses — never a second, drifting copy of the formula.
 pub(crate) fn stagger_share(len: usize, deadline: Duration) -> Duration {
     (deadline / len.max(1) as u32).max(MIN_STAGGER)
+}
+
+/// Within-group start order after failed upstreams were moved to the end
+/// (Official upstream.go:479-523 @a417181c, #8813). State is kept PER GROUP,
+/// keyed by the group's configured member list, so a failure in one group
+/// cannot reorder the same address in another group. Inside a group `demoted`
+/// maps an upstream to the sequence number of its LAST failure; a stable sort
+/// by that number puts never-failed members first in configured order, then
+/// demoted ones by failure order. A repeatedly failing upstream gets a new
+/// sequence number and moves to the end again; success alone does not restore
+/// it — it returns to the front only as the members ahead of it are demoted in
+/// turn, or when the group's member list changes (see `DnsRuntime::update`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UpstreamOrder {
+    groups: HashMap<Vec<SocketAddr>, GroupOrder>,
+    /// Physical fallback only (Official server.go:586-596, #8771): the server
+    /// set this state belongs to. When the host-fed list changes, the old
+    /// state is dropped like the re-registered fallback resolver; the same
+    /// list keeps it. `None` for configured groups, whose state follows the
+    /// group's member list across snapshot rebuilds.
+    physical_servers: Option<Vec<SocketAddr>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct GroupOrder {
+    demoted: HashMap<SocketAddr, u64>,
+    seq: u64,
+}
+
+impl UpstreamOrder {
+    /// State for the physical fallback list; its first use records the set.
+    pub(crate) fn physical() -> Self {
+        Self {
+            physical_servers: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// The group's start order. Stable: members that were never demoted keep
+    /// their configured order ahead of every demoted member.
+    pub(crate) fn order(&mut self, group: &[SocketAddr]) -> Vec<SocketAddr> {
+        if let Some(previous) = self.physical_servers.as_mut() {
+            if previous.as_slice() != group {
+                self.groups.clear();
+                *previous = group.to_vec();
+            }
+        }
+        let mut order = group.to_vec();
+        if let Some(state) = self.groups.get(group) {
+            if !state.demoted.is_empty() {
+                order.sort_by_key(|server| state.demoted.get(server).copied().unwrap_or(0));
+            }
+        }
+        order
+    }
+
+    /// Move one failed upstream to the end of its group. A loopback upstream
+    /// (127.0.0.0/8, ::1) is exempt (Official 70d9f24a @v0.85.2): it is usually
+    /// a local forwarder such as dnsmasq that knows names the others do not.
+    pub(crate) fn demote(&mut self, group: &[SocketAddr], upstream: SocketAddr) {
+        if upstream.ip().is_loopback() {
+            return;
+        }
+        let state = self.groups.entry(group.to_vec()).or_default();
+        state.seq = state.seq.wrapping_add(1);
+        state.demoted.insert(upstream, state.seq);
+    }
+
+    /// Carry configured-group state across a snapshot rebuild: a group keeps
+    /// its learned order only when its member list is unchanged, and states of
+    /// groups that disappeared are dropped.
+    pub(crate) fn inherit_configured(&mut self, previous: &Self, groups: &[Vec<SocketAddr>]) {
+        let mut inherited = HashMap::new();
+        for group in groups {
+            if let Some(state) = previous.groups.get(group) {
+                inherited.insert(group.clone(), state.clone());
+            }
+        }
+        self.groups = inherited;
+    }
+
+    /// Carry the physical fallback state across a snapshot rebuild. A changed
+    /// server list still clears it in [`Self::order`].
+    pub(crate) fn inherit_physical(&mut self, previous: &Self) {
+        *self = previous.clone();
+    }
 }
 
 #[derive(Debug)]
@@ -328,6 +415,96 @@ mod tests {
         }
         supply.set_dns_servers(vec![]);
         assert!(!upstream.physical("192.0.2.53:53".parse().unwrap()));
+    }
+
+    fn server(ip: &str) -> SocketAddr {
+        format!("{ip}:53").parse().unwrap()
+    }
+
+    /// Official upstream.go:479-523 @a417181c (#8813): a failed upstream goes
+    /// behind the members that never failed, ordered by its last failure; a
+    /// repeated failure (and another upstream's failure) moves it again.
+    #[test]
+    fn failed_upstreams_sort_stably_to_the_end_by_last_failure() {
+        let a = server("192.0.2.1");
+        let b = server("192.0.2.2");
+        let c = server("192.0.2.3");
+        let group = [a, b, c];
+        let mut order = UpstreamOrder::default();
+        assert_eq!(order.order(&group), vec![a, b, c]);
+
+        order.demote(&group, a);
+        assert_eq!(order.order(&group), vec![b, c, a]);
+
+        // Two failures in one query keep configured order among themselves.
+        order.demote(&group, a);
+        order.demote(&group, b);
+        assert_eq!(order.order(&group), vec![c, a, b]);
+
+        // c now fails too: the members ahead of a are moved behind it.
+        order.demote(&group, c);
+        assert_eq!(order.order(&group), vec![a, b, c]);
+    }
+
+    /// Official 70d9f24a @v0.85.2 (with #8813): loopback upstreams are local
+    /// forwarders and are never moved to the end of their group.
+    #[test]
+    fn loopback_upstreams_are_never_demoted() {
+        let loopback = server("127.0.0.1");
+        let other_loopback = server("127.9.8.7");
+        let v6_loopback = "[::1]:53".parse().unwrap();
+        let public = server("192.0.2.1");
+        let group = [loopback, other_loopback, v6_loopback, public];
+        let mut order = UpstreamOrder::default();
+        order.demote(&group, loopback);
+        order.demote(&group, other_loopback);
+        order.demote(&group, v6_loopback);
+        assert_eq!(
+            order.order(&group),
+            vec![loopback, other_loopback, v6_loopback, public]
+        );
+        let pair = [loopback, public];
+        order.demote(&pair, public);
+        assert_eq!(
+            order.order(&pair),
+            vec![loopback, public],
+            "a loopback remains ahead of a demoted non-loopback"
+        );
+    }
+
+    /// Physical fallback state tracks the shell-fed server set
+    /// (Official server.go:586-596 #8771): the same list keeps the demotion,
+    /// a changed list replaces it like a re-registered fallback resolver.
+    #[test]
+    fn physical_list_change_clears_demotion_but_the_same_list_keeps_it() {
+        let a = server("192.0.2.1");
+        let b = server("192.0.2.2");
+        let c = server("192.0.2.3");
+        let mut order = UpstreamOrder::physical();
+        assert_eq!(order.order(&[a, b]), vec![a, b]);
+        order.demote(&[a, b], a);
+        assert_eq!(order.order(&[a, b]), vec![b, a]);
+        assert_eq!(order.order(&[a, b]), vec![b, a], "same list keeps it");
+        assert_eq!(order.order(&[b, c]), vec![b, c], "changed list clears it");
+        assert_eq!(order.order(&[a, b]), vec![a, b]);
+    }
+
+    /// The state is per member list: demoting an address in one group leaves
+    /// the same address in another group in configured order.
+    #[test]
+    fn groups_with_different_members_keep_separate_order_state() {
+        let a = server("192.0.2.1");
+        let b = server("192.0.2.2");
+        let c = server("192.0.2.3");
+        let first = [a, b];
+        let second = [a, c];
+        let mut order = UpstreamOrder::default();
+        order.demote(&first, a);
+        assert_eq!(order.order(&first), vec![b, a]);
+        assert_eq!(order.order(&second), vec![a, c]);
+        order.demote(&second, a);
+        assert_eq!(order.order(&second), vec![c, a]);
+        assert_eq!(order.order(&first), vec![b, a]);
     }
 }
 fn read_error(error: io::Error) -> DnsUpstreamError {

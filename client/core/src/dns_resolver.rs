@@ -2,6 +2,7 @@
 //! Official semantics: NetBird 67c2041 engine.go, dns/server.go, host.go,
 //! local/local.go. External CNAME lookup continues through the target domain's
 //! resolution plan, which need not use physical DNS.
+use crate::dns_upstream::UpstreamOrder;
 use crate::network_map::DnsConfig;
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
@@ -9,6 +10,7 @@ use hickory_proto::{
     serialize::txt::RDataParser,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsError(pub String);
@@ -60,6 +62,15 @@ pub struct DnsResolverSnapshot {
     skipped_zones: usize,
     skipped_nameservers: usize,
     skipped_group_domains: usize,
+    /// Per-snapshot upstream start order (Official upstream.go:479-523
+    /// @a417181c, #8813). A snapshot is the local resolver build: a DNS
+    /// configuration rebuild makes a new snapshot and with it an empty order,
+    /// while in-flight queries keep their old snapshot. The mutex is only held
+    /// for an in-memory map update, never across an await.
+    upstream_order: Arc<Mutex<UpstreamOrder>>,
+    /// Physical fallback order; cleared when the shell-fed server set changes
+    /// (Official server.go:586-596, #8771) as well as on a snapshot rebuild.
+    physical_order: Arc<Mutex<UpstreamOrder>>,
 }
 fn name(s: &str) -> Result<Name> {
     Name::from_utf8(s)
@@ -85,6 +96,7 @@ fn add_search(out: &mut Vec<String>, n: &Name) {
 impl DnsResolverSnapshot {
     pub fn new(config: Option<&DnsConfig>, runtime_ip: Ipv4Addr) -> Result<Self> {
         let mut snapshot = Self::default();
+        snapshot.physical_order = Arc::new(Mutex::new(UpstreamOrder::physical()));
         let Some(config) = config else {
             return Ok(snapshot);
         };
@@ -219,6 +231,35 @@ impl DnsResolverSnapshot {
     /// Invalid/empty domain elements, without discarding valid sibling domains.
     pub fn skipped_group_domains(&self) -> usize {
         self.skipped_group_domains
+    }
+    /// Shared configured-group start order; see [`UpstreamOrder`].
+    pub(crate) fn upstream_order(&self) -> Arc<Mutex<UpstreamOrder>> {
+        self.upstream_order.clone()
+    }
+    /// Shared physical-fallback start order; see [`UpstreamOrder`].
+    pub(crate) fn physical_order(&self) -> Arc<Mutex<UpstreamOrder>> {
+        self.physical_order.clone()
+    }
+    /// Carry learned upstream order from the snapshot being replaced by this
+    /// one (DnsRuntime::update): a group keeps its state only when its member
+    /// list is unchanged, groups that disappeared drop theirs, and the
+    /// physical fallback keeps its state until its server list changes.
+    pub(crate) fn inherit_order_from(&self, previous: &Self) {
+        let previous_configured = previous.upstream_order.lock().unwrap().clone();
+        let previous_physical = previous.physical_order.lock().unwrap().clone();
+        let groups: Vec<Vec<SocketAddr>> = self
+            .upstreams
+            .iter()
+            .flat_map(|upstream| upstream.groups.iter().filter(|group| !group.is_empty()).cloned())
+            .collect();
+        self.upstream_order
+            .lock()
+            .unwrap()
+            .inherit_configured(&previous_configured, &groups);
+        self.physical_order
+            .lock()
+            .unwrap()
+            .inherit_physical(&previous_physical);
     }
     /// Lowercase deduplicated FQDN suffixes. Search flags do not affect routing.
     pub fn search_domains(&self) -> Vec<String> {
