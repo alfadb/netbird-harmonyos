@@ -139,3 +139,115 @@ export function shouldReapplyPublishedStatus(appliedStamp: string,
   nextStamp: string): boolean {
   return nextStamp.length > 0 && nextStamp !== appliedStamp;
 }
+
+// ---------------------------------------------------------------------------
+// 0.0.67 log volume: quiet-log content key + 30 s summary
+//
+// The status records (`ui_status_read` in the UI process, `vpn_status_publish`
+// in the extension process) used to be written whenever the document's write
+// stamp moved — including the steady-state heartbeat that writes the SAME
+// content every few seconds. The key below covers only the rendered facts, so
+// an identical-but-restamped document produces no record; the decision helper
+// emits one summary record per window instead (`unchanged=<n> window_s=30`).
+// Errors / lost-document records never pass through this gate.
+// ---------------------------------------------------------------------------
+
+export const STATUS_READ_SUMMARY_MS: number = 30000;
+export const STATUS_PUBLISH_SUMMARY_MS: number = 30000;
+
+export interface QuietLogState {
+  lastKey: string;
+  lastLogAtMs: number;
+  unchanged: number;
+}
+
+export interface QuietLogDecision {
+  emit: boolean;
+  summary: boolean;
+  state: QuietLogState;
+  unchanged: number;
+  windowS: number;
+}
+
+export function quietLogInitialState(): QuietLogState {
+  const state: QuietLogState = { lastKey: '', lastLogAtMs: 0, unchanged: 0 };
+  return state;
+}
+
+// `key !== lastKey` (or the first key) = a content change: emit at once.
+// Otherwise count the unchanged read; once `windowMs` has elapsed since the
+// last emitted record, emit ONE summary carrying the accumulated count.
+export function decideQuietLog(state: QuietLogState, key: string, nowMs: number,
+  windowMs: number = STATUS_READ_SUMMARY_MS): QuietLogDecision {
+  const windowS: number = windowMs > 0 ? Math.round(windowMs / 1000) : 0;
+  const clockOk: boolean = Number.isFinite(nowMs) && nowMs > 0;
+  if (state.lastKey.length === 0 || key !== state.lastKey) {
+    const next: QuietLogState = { lastKey: key,
+      lastLogAtMs: clockOk ? nowMs : state.lastLogAtMs, unchanged: 0 };
+    const decision: QuietLogDecision = { emit: true, summary: false, state: next,
+      unchanged: 0, windowS: windowS };
+    return decision;
+  }
+  const count: number = state.unchanged + 1;
+  if (clockOk && state.lastLogAtMs > 0 && nowMs - state.lastLogAtMs >= windowMs) {
+    const next: QuietLogState = { lastKey: key, lastLogAtMs: nowMs, unchanged: 0 };
+    const decision: QuietLogDecision = { emit: true, summary: true, state: next,
+      unchanged: count, windowS: windowS };
+    return decision;
+  }
+  const next: QuietLogState = { lastKey: state.lastKey, lastLogAtMs: state.lastLogAtMs,
+    unchanged: count };
+  const decision: QuietLogDecision = { emit: false, summary: false, state: next,
+    unchanged: count, windowS: windowS };
+  return decision;
+}
+
+interface StatusReadContentSource {
+  state?: string;
+  peer_count?: number;
+  route_count?: number;
+  last_error_class?: string;
+  reconnects?: number;
+  signal_registered?: boolean;
+  signal_reconnects?: number;
+  wg_ready?: boolean;
+  wg_sessions?: number;
+  iface_present?: boolean;
+  relay_state?: string | null;
+  address?: string | null;
+  fqdn?: string | null;
+}
+
+function statusNumberText(value: number | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'na';
+}
+
+function statusBoolText(value: boolean | undefined): string {
+  return value === true ? 'true' : (value === false ? 'false' : 'na');
+}
+
+function statusStringText(value: string | null | undefined): string {
+  return typeof value === 'string' && value.length > 0 ? value : '-';
+}
+
+// The UI reader's content key: every rendered status fact EXCEPT the document
+// write stamp / revision that the heartbeat moves. Generic for the same ArkTS
+// structural-typing reason as statusDocumentStamp above.
+export function statusReadContentKey<T extends StatusReadContentSource>(doc: T): string {
+  return statusStringText(doc.state) + '|' + statusNumberText(doc.peer_count) + '|' +
+    statusNumberText(doc.route_count) + '|' + statusNumberText(doc.reconnects) + '|' +
+    statusStringText(doc.last_error_class) + '|' + statusBoolText(doc.signal_registered) + '|' +
+    statusNumberText(doc.signal_reconnects) + '|' + statusBoolText(doc.wg_ready) + '|' +
+    statusNumberText(doc.wg_sessions) + '|' + statusBoolText(doc.iface_present) + '|' +
+    statusStringText(doc.relay_state) + '|' + statusStringText(doc.address) + '|' +
+    statusStringText(doc.fqdn);
+}
+
+// The extension publisher's content key: the state plus the rendered peer /
+// route / error facts the publish record already carries.
+export function statusPublishContentKey(state: string, peersOnline: number,
+  peersRelay: number, routeCount: number, lastErrorClass: string): string {
+  return statusStringText(state) + '|' + statusNumberText(peersOnline) + '|' +
+    statusNumberText(peersRelay) + '|' + statusNumberText(routeCount) + '|' +
+    statusStringText(lastErrorClass);
+}

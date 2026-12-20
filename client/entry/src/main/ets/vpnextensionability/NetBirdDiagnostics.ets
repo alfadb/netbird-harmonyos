@@ -283,8 +283,8 @@ class DiagRuntime {
   // and stop() bump so a delayed reading is never reused by a later run.
   // sampleIndex counts mem_sample ATTEMPTS in the CURRENT run (reset by
   // start()); the every-MEM_DETAIL_INTERVAL detail tick is derived from it.
-  // The tick PERIOD comes from sampleIntervalFor(role) (ui 10 s, vpn 5 s); the
-  // detail cadence stays per tick, so ui details every 100 s, vpn every 50 s.
+  // The tick PERIOD comes from sampleIntervalFor(role) (ui 60 s, vpn 30 s); the
+  // detail cadence is per role, so ui details every 600 s, vpn every 300 s.
   private sampling: boolean = false;
   private generation: number = 0;
   private sampleIndex: number = 0;
@@ -624,7 +624,7 @@ class DiagRuntime {
     }
     this.sampling = true;
     this.sampleIndex += 1;
-    const detail: boolean = isDetailSample(this.sampleIndex);
+    const detail: boolean = isDetailSample(this.sampleIndex, this.role);
     const generation: number = this.generation;
     this.runSample(generation, detail).catch((error: Error): void => {
       if (generation === this.generation) {

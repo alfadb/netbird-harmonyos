@@ -170,9 +170,11 @@ import type { V6AddrReading, V6NetmgrReadback, V6RouteInput, V6SelfCheckOutcome,
 // 0.0.34 peer-status lag fix (device report §5 F1/F4): the publish debounce
 // policy — pure, import-free, exercised byte-identically by
 // client/entry/selfcheck/run-status-freshness.mts.
-import { STATUS_EDGE_COALESCE_MS, shouldPublishStatus, statusHeartbeatMaxAgeMs,
-  statusPublishChangeKey }
+import { STATUS_EDGE_COALESCE_MS, decideQuietLog, quietLogInitialState,
+  shouldPublishStatus, statusHeartbeatMaxAgeMs, statusPublishChangeKey,
+  statusPublishContentKey, STATUS_PUBLISH_SUMMARY_MS }
   from './NetBirdStatusPolicy';
+import type { QuietLogDecision, QuietLogState } from './NetBirdStatusPolicy';
 // 0.0.54 data-plane watchdog (PC 2026-10-21 capture, peers 0 after a lid-close
 // wake): pure, import-free, exercised byte-identically by
 // client/entry/selfcheck/run-dataplane-policy.mts and driven through the REAL
@@ -612,6 +614,10 @@ const CONNECT_FAILURE_FILE_NAME: string = 'netbird-connect-failure';
 //     that tick so it survives an unreachable connector too.
 const VPN_LOG_FILE_NAME: string = 'netbird-vpn.log';
 const PHONE_LOG_STATUS_SAMPLE_MS: number = 60000;
+// 0.0.67 log volume (LOG-VOLUME.md §5): the native_resource_sample block is
+// three records; it now rides the same 5 s watcher tick behind a 120 s gate
+// (phone_log_status keeps its 60 s cadence).
+const NATIVE_RESOURCE_SAMPLE_MS: number = 120000;
 
 interface BusinessFailure extends Error {
   code?: number;
@@ -1326,7 +1332,6 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   private lastUnappliedNetSerial: number = -1;
   private lastUnappliedNetLogAtMs: number = 0;
   private lastStatusLogSignature: string = '';
-  private lastStatusLogAtMs: number = 0;
   // N3-7 gap 3: consecutive connector_status() native-call failures and the
   // one-shot latch for the connector-death teardown (idempotent on top of
   // the destroyOnce latch).
@@ -1342,6 +1347,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   private stopMarkerWritten: boolean = false;
   private stopMarkerWarned: boolean = false;
   private lastPhoneLogStatusAtMs: number = 0;
+  private lastNativeResourceAtMs: number = 0;
   // N8: route networks destined for the initial-create ACK (the managed
   // subset actually merged into the platform VpnConfig; core-visible form =
   // canonical 'a.b.c.d/p' strings exactly as connector_network_config
@@ -1361,10 +1367,11 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // START.
   private ifaceRecheckTimer: number = -1;
   private ifaceLostRetryLogMs: number[] = [];
-  // VPN_UI_STATUS diagnostic dedup (change-or-60 s, same discipline as the
-  // VPN_CONNECTOR_STATUS signature gate).
+  // 0.0.67 log volume: status diagnostics are content-change-only (no
+  // unchanged heartbeat), with the role=vpn event records summarized once per
+  // 30 s window instead.
+  private statusPublishLogState: QuietLogState = quietLogInitialState();
   private lastUiStatusLogSignature: string = '';
-  private lastUiStatusLogAtMs: number = 0;
   private networkRecoveryPending: boolean = false;
   // F2: the wall-clock stamp of the last AUTOMATIC recovery retry (the bounded
   // window lives in retryPhysicalNetworkRecovery). 0 = none yet.
@@ -1383,6 +1390,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   private recoverySocketsReadyAtMs: number = 0;
   private recoverySocketsReadyNetId: number = 0;
   private recoverySocketsReadyEpoch: number = 0;
+  // 0.0.67 log volume: ok recovery stages are folded into ONE summary per
+  // recovery; failure/timeout/fallback stage records stay per-record.
+  private recoveryOkStageCount: number = 0;
   // 场景B roaming (LAN-ROUTE-ROAMING-ANALYSIS.md §4 step 2): the
   // LAN-exclusion signature merged into the LIVE platform VpnConfig —
   // recorded at each create() submit point (initial AND recreate legs), so a
@@ -1877,14 +1887,15 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       'stage': 'native', 'state': summary.state, 'detail': summary.detail
     };
     this.diagMilestone('phone_log_status', milestoneFields);
-    // 006: the native resource snapshot rides the SAME 60 s gate and the SAME
-    // tick (one extra native read, no second timer, nothing per 5 s tick): the
-    // counts are correlated with the sample above by the records' own ts/pid.
+    // 006: the native resource snapshot rides the SAME tick behind its own
+    // 120 s gate (0.0.67, one extra native read, no second timer, nothing per
+    // 5 s tick): the counts are correlated with the sample above by the
+    // records' own ts/pid.
     this.sampleNativeResourceStatus();
   }
 
-  // 006 native resource snapshot, ONCE per 60 s and ONLY as the tail of the
-  // writer-health window above (same gate, same tick instant). The native
+  // 006 native resource snapshot, ONCE per 120 s and ONLY as the tail of the
+  // writer-health path above (same tick, its own gate). The native
   // document is read through the defensive NetBirdConnector wrapper: a missing
   // export, a throw or an unparseable/malformed document answers null and every
   // leaf then renders the explicit `na` — the probe can neither invent a zero
@@ -1896,6 +1907,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // its order, so no leaf is dropped; an extra interval or a per-5 s write is
   // deliberately NOT added.
   private sampleNativeResourceStatus(): void {
+    // 0.0.67 log volume: the three-record resource block is emitted once per
+    // 120 s, riding the same watcher tick (no second timer).
+    const now: number = Date.now();
+    if (now - this.lastNativeResourceAtMs < NATIVE_RESOURCE_SAMPLE_MS) {
+      return;
+    }
+    this.lastNativeResourceAtMs = now;
     const sample: NativeResourceSample = nativeResourceSample(connectorResourceStatus());
     const connectorFields: DiagFields = {
       'stage': 'connector', 'seq': 1,
@@ -2004,11 +2022,21 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // N2 first batch C/D columns: the switch evidence is exactly what the host
     // cannot read while the device is on cellular, so the line is appended to
     // the armed-only app-internal ring verbatim (same text as hilog).
-    const pendingLine: string = `VPN_NETWORK_EVENT|event=${event}|netId=${eventNetId}|` +
-      `physicalDefault=${String(eventNetId === physicalNetId && physicalNetId !== 0)}|` +
-      `physicalNetId=${physicalNetId}|switched=pending|action=debounce`;
-    hilog.info(DOMAIN, TAG, '%{public}s', pendingLine);
-    this.n2RingAppend(pendingLine);
+    // 0.0.67 log volume (LOG-VOLUME.md §5): a repeated capability refresh on the
+    // SAME default network is a pure heartbeat, not an event — its pending and
+    // settled lines are both suppressed below; switched / capability changes
+    // keep their existing lines.
+    const capabilityPending: boolean = event === 'netCapabilitiesChange' &&
+      capSignature.length > 0 && capSignature !== this.networkCapSignature &&
+      eventNetId === physicalNetId && physicalNetId !== 0;
+    const switchPending: boolean = isPhysicalNetworkSwitch(this.networkNetId, physicalNetId);
+    if (switchPending || capabilityPending || this.destroyRequested) {
+      const pendingLine: string = `VPN_NETWORK_EVENT|event=${event}|netId=${eventNetId}|` +
+        `physicalDefault=${String(eventNetId === physicalNetId && physicalNetId !== 0)}|` +
+        `physicalNetId=${physicalNetId}|switched=pending|action=debounce`;
+      hilog.info(DOMAIN, TAG, '%{public}s', pendingLine);
+      this.n2RingAppend(pendingLine);
+    }
     if (this.networkDebounceTimer !== -1) { clearTimeout(this.networkDebounceTimer); }
     this.networkDebounceTimer = setTimeout((): void => {
       this.networkDebounceTimer = -1;
@@ -2044,11 +2072,13 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     const action: string = this.destroyRequested ? 'destroy' : switched ?
       (netId === 0 ? 'network-lost' : 'redial') :
       (capabilityChanged ? 'capability' : 'unchanged');
-    const eventLine: string = `VPN_NETWORK_EVENT|event=${event}|netId=${eventNetId}|` +
-      `physicalDefault=${String(eventNetId === netId && netId !== 0)}|` +
-      `physicalNetId=${netId}|switched=${String(switched)}|action=${action}`;
-    hilog.info(DOMAIN, TAG, '%{public}s', eventLine);
-    this.n2RingAppend(eventLine);
+    if (action !== 'unchanged') {
+      const eventLine: string = `VPN_NETWORK_EVENT|event=${event}|netId=${eventNetId}|` +
+        `physicalDefault=${String(eventNetId === netId && netId !== 0)}|` +
+        `physicalNetId=${netId}|switched=${String(switched)}|action=${action}`;
+      hilog.info(DOMAIN, TAG, '%{public}s', eventLine);
+      this.n2RingAppend(eventLine);
+    }
     // B2: refresh the physical network's resolver list at the switch /
     // capability edge, BEFORE the core is told about the change (and before
     // any recovery that could abort). Only a non-empty list is fed; an empty
@@ -2275,6 +2305,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // — an attempt started by the health gate (or one whose switch edge was
     // consumed) would otherwise be the last one ever made.
     this.recoveryRetryArmed = true;
+    // 0.0.67 log volume: fold the preceding ok stages into ONE summary before
+    // the failure evidence (the abort line itself stays per-record).
+    this.flushRecoveryStageSummary('failed');
     this.lastRecoveryOutcome = `aborted:${stage}`;
     // 0.0.60 V5 de-dupe: a FAILED pass must never leave a "this generation is
     // fine" window behind — the next trigger has to run the full chain
@@ -2323,7 +2356,29 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
   // diagnostics/tee path as every other milestone above, so the next capture can
   // read the step a recovery reached instead of inferring it from a missing line.
   private recoveryStageRecord(stage: string, result: string): void {
+    // 0.0.67 log volume (LOG-VOLUME.md §5): only failures / timeouts /
+    // last-known-good fallbacks stay per-record; the ok stages are folded into
+    // ONE per-recovery summary (flushRecoveryStageSummary).
+    if (result === 'ok') {
+      this.recoveryOkStageCount += 1;
+      return;
+    }
     const milestoneFields: DiagFields = { 'stage': stage, 'result': result };
+    this.diagMilestone('vpn_recovery_stage', milestoneFields);
+  }
+
+  // 0.0.67 log volume: ONE summary per recovery attempt for the ok stages that
+  // were folded away. `result` is 'ok' when the leg completed or 'failed' when
+  // it aborted; `count` is the number of ok stage boundaries summarized.
+  private flushRecoveryStageSummary(result: string): void {
+    if (this.recoveryOkStageCount <= 0) {
+      return;
+    }
+    const count: number = this.recoveryOkStageCount;
+    this.recoveryOkStageCount = 0;
+    const milestoneFields: DiagFields = {
+      'stage': 'summary', 'result': result, 'count': count
+    };
     this.diagMilestone('vpn_recovery_stage', milestoneFields);
   }
 
@@ -2928,6 +2983,7 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         this.n2RingAppend(recoveredLine);
         const milestoneFields: DiagFields = { 'net': netId };
         this.diagMilestone('vpn_net_recovered', milestoneFields);
+        this.flushRecoveryStageSummary('ok');
         // N2 first batch C/D columns: on the D column this recovery IS the
         // preparation's landing — the pre-set plan is only in position for its
         // formal 蜂窝 → Wi-Fi switch after the core recorded it.
@@ -2936,6 +2992,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         this.networkNetId !== 0 && !this.n2CdProductionBlocked());
     } finally {
       this.networkRecoveryActive = false;
+      // Any ok stages of a leg that ended without a recovered/aborted exit
+      // still get their one summary (no-op after an ok flush / recoveryAbort).
+      this.flushRecoveryStageSummary('failed');
       const retry: boolean = this.networkRecoveryPending;
       this.networkRecoveryPending = false;
       if (retry && this.networkDirty && !this.recreateInFlight && !this.destroyRequested &&
@@ -2999,7 +3058,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       return;
     }
     this.recoveryStageRecord('connector-stop', 'ok');
-    if (this.destroyRequested || this.recreateInFlight) { return; }
+    if (this.destroyRequested || this.recreateInFlight) {
+      this.flushRecoveryStageSummary('failed');
+      return;
+    }
     // 2. the create leg's management address: resolve, fall back to the address
     // this process last installed (0.0.50 C), abort when neither exists.
     let managementIp: string = await this.recoveryAwait('mgmt-dns', '',
@@ -3016,7 +3078,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     }
     const addr: string = `${managementIp}:${endpoint.port}`;
     if (this.destroyRequested || this.recreateInFlight || this.connection !== vpn ||
-      epoch !== this.networkEpoch) { return; }
+      epoch !== this.networkEpoch) {
+      this.flushRecoveryStageSummary('failed');
+      return;
+    }
     // 3. open + protect the management socket BEFORE the start (production leg
     // contract, N3-7): the core only accepts connector_start_with_socket.
     const sock: NativeTcpSocketOpen = mgmtSocketOpen();
@@ -3062,6 +3127,9 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
     // and the spare protected socket. It clears `networkDirty` when the whole
     // leg completes.
     await this.recoverPhysicalNetwork();
+    // Any ok stages that did not reach a completed/aborted leg (an early gate
+    // return inside recoverPhysicalNetwork) still get their one summary.
+    this.flushRecoveryStageSummary('failed');
   }
 
   // N3-6/N3-7 start flow. Abort paths leave the VPN un-created and report a
@@ -6514,10 +6582,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         const statusSignature: string = `${status.state}|${status.peer_count}|${status.route_count}|` +
           `${errorClass}|${signalRegistered}|${signalReconnects}|${signalError}|` +
           `${wgDeviceUp}|${wgReady}|${wgSessions}|${status.relay?.state ?? 'none'}`;
-        const now: number = Date.now();
-        if (statusSignature !== this.lastStatusLogSignature || now - this.lastStatusLogAtMs >= 60000) {
+        // 0.0.67 log volume: change-only (the unchanged 60 s heartbeat is gone;
+        // an unreachable status keeps its own per-failure line below).
+        if (statusSignature !== this.lastStatusLogSignature) {
           this.lastStatusLogSignature = statusSignature;
-          this.lastStatusLogAtMs = now;
           hilog.info(DOMAIN, TAG,
             'VPN_CONNECTOR_STATUS|requestId=%{public}s|running=%{public}s|state=%{public}s|' +
             'peers=%{public}d|routes=%{public}d|reconnects=%{public}d|lastError=%{public}s|' +
@@ -9800,11 +9868,8 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       this.lastStatusPublishMs = nowMs;
       const uiSignature: string = `${doc.state}|${doc.address !== null}|` +
         `${doc.peers.length}|${doc.iface_present === true}`;
-      const now: number = Date.now();
-      if (uiSignature !== this.lastUiStatusLogSignature ||
-        now - this.lastUiStatusLogAtMs >= 60000) {
+      if (uiSignature !== this.lastUiStatusLogSignature) {
         this.lastUiStatusLogSignature = uiSignature;
-        this.lastUiStatusLogAtMs = now;
         hilog.info(DOMAIN, TAG,
           'VPN_UI_STATUS|requestId=%{public}s|has_address=%{public}s|peers=%{public}d|' +
           'state=%{public}s|iface=%{public}s',
@@ -9853,6 +9918,16 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
         relay += 1;
       }
     }
+    // 0.0.67 log volume (LOG-VOLUME.md §5): the publisher still writes its
+    // 18 s freshness heartbeat, but the log record is content-change-only plus
+    // ONE 30 s summary (`unchanged=<n> window_s=30`).
+    const decision: QuietLogDecision = decideQuietLog(this.statusPublishLogState,
+      statusPublishContentKey(doc.state, online, relay, doc.route_count, doc.last_error_class),
+      Date.now(), STATUS_PUBLISH_SUMMARY_MS);
+    this.statusPublishLogState = decision.state;
+    if (!decision.emit) {
+      return;
+    }
     const publishFields: DiagFields = {
       'detail': 'VPN_STATUS_PUBLISH',
       'updated_at_ms': doc.updated_at_ms,
@@ -9861,6 +9936,10 @@ export default class NetBirdVpnExtensionAbility extends VpnExtensionAbility {
       'peers_online': online,
       'peers_relay': relay
     };
+    if (decision.summary) {
+      publishFields['unchanged'] = decision.unchanged;
+      publishFields['window_s'] = decision.windowS;
+    }
     this.diagMilestone('vpn_status_publish', publishFields);
   }
 

@@ -559,9 +559,9 @@ try {
   firstSeen['networkFirstObservation'] = true;
   (firstSeen['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
     'netAvailable', 314, 314);
-  check('E1 the first observation after subscribe is not a switch (upstream: "not a real transition")',
+  check('E1 the first observation after subscribe is not a switch and logs no unchanged heartbeat',
     firstSeen['networkDirty'] === false && firstSeen['networkEpoch'] === 1 &&
-    lastLine('VPN_NETWORK_EVENT|').indexOf('|switched=false|action=unchanged') > 0,
+    lastLine('VPN_NETWORK_EVENT|') === '',
     lastLine('VPN_NETWORK_EVENT|'));
   check('E2 it consumed the latch: the NEXT observation is a switch',
     (() => {
@@ -592,11 +592,12 @@ try {
     JSON.stringify({ changed: G['__NB_PHYSICAL_CHANGED'], line: capLine }));
   check('E4 the same capability set again is deduped (no repeat notification)',
     (() => {
+      const before = linesWith('VPN_NETWORK_EVENT|').length;
       (capAbility['physicalNetworkAvailable'] as (e: string, en: number, n: number) => void)(
         'netCapabilitiesChange', 314, 314);
       return Number(G['__NB_PHYSICAL_CHANGED'] ?? 0) === 1 &&
-        lastLine('VPN_NETWORK_EVENT|').indexOf('|action=unchanged') > 0;
-    })(), lastLine('VPN_NETWORK_EVENT|'));
+        linesWith('VPN_NETWORK_EVENT|').length === before;
+    })(), JSON.stringify(linesWith('VPN_NETWORK_EVENT|')));
   check('E5 the subscription carries the capability set and arms the first-observation latch',
     extText.includes("this.schedulePhysicalNetworkCheck('netCapabilitiesChange', info.netHandle.netId,") &&
     extText.includes('capabilitySignature(capabilityNumbers(info.netCap.networkCap))') &&
@@ -926,6 +927,21 @@ try {
     stageRecorded('mgmt-dns', 'last-known-good') && !stageRecorded('mgmt-dns', 'ok'),
     JSON.stringify(diagEvents().filter((e: Record<string, unknown>): boolean =>
       e['name'] === 'vpn_recovery_stage')));
+  check('K2b a completed recovery writes ONE per-recovery stage summary, not per-stage ok rows',
+    stageRecorded('summary', 'ok') && !stageRecorded('wg-open', 'ok') &&
+    !stageRecorded('ice-mux', 'ok') &&
+    diagEvents().filter((e: Record<string, unknown>): boolean =>
+      e['name'] === 'vpn_recovery_stage' &&
+      ((e['fields'] as Record<string, string>) ?? {})['stage'] === 'summary').length === 1,
+    JSON.stringify(diagEvents().filter((e: Record<string, unknown>): boolean =>
+      e['name'] === 'vpn_recovery_stage')));
+  check('K5b recovery-stage logging keeps non-ok stage records and folds ok stages',
+    extText.includes('private recoveryStageRecord(stage: string, result: string): void {') &&
+    extText.includes("if (result === 'ok') {") &&
+    extText.includes('this.recoveryOkStageCount += 1;') &&
+    extText.includes("'stage': 'summary'") &&
+    extText.includes("this.flushRecoveryStageSummary('failed');") &&
+    extText.includes("this.flushRecoveryStageSummary('ok');"));
 
   // A mismatched port is NOT the frozen management endpoint: still fail closed.
   seedCellular(714, '10.41.63.59');
@@ -1677,9 +1693,9 @@ try {
     String(G['__NB_SUPPLY_DNS_LAST'] ?? '') === '["192.0.2.40"]' &&
     Number(G['__NB_SUPPLY_DNS'] ?? 0) === 1 &&
     snap['networkDirty'] === true && snap['recoveryRetryArmed'] === true &&
-    lastLine('VPN_NETWORK_EVENT|').indexOf('|switched=false|action=unchanged') > 0,
+    linesWith('VPN_NETWORK_EVENT|').length === 0,
     JSON.stringify({ last: G['__NB_SUPPLY_DNS_LAST'], dirty: snap['networkDirty'],
-      line: lastLine('VPN_NETWORK_EVENT|') }));
+      lines: linesWith('VPN_NETWORK_EVENT|') }));
 
   // P10–P14: the escalate gate — >=3, NOT connected, at most once per 10 min;
   // a connected tunnel is never restarted.

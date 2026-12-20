@@ -14,7 +14,11 @@ import window from '@ohos.window';
 import { KeyCode } from '@ohos.multimodalInput.keyCode';
 import { ConnectFailureNotice, PublishedStatus, readConnectFailure, readPublishedStatus,
   removeConnectFailure, sleep } from '../vpnextensionability/NetBirdConnector';
-import { currentPublishedStatus, shouldReapplyPublishedStatus, statusDocumentStamp }
+import { currentPublishedStatus, decideQuietLog, quietLogInitialState,
+  shouldReapplyPublishedStatus, statusDocumentStamp, statusReadContentKey,
+  STATUS_READ_SUMMARY_MS }
+  from '../vpnextensionability/NetBirdStatusPolicy';
+import type { QuietLogDecision, QuietLogState }
   from '../vpnextensionability/NetBirdStatusPolicy';
 // 2026-10-08 扩展被系统回收后的自动重连: the WHOLE decision (every gate + the
 // anti-loop state machine) is a PURE module — the host check
@@ -1740,6 +1744,10 @@ struct Index {
   private lastAppliedUpdatedAtMs: number = -1;
   private lastAppliedStatusRevision: number = -1;
   private statusReadStaleLogged: boolean = false;
+  // 0.0.67 log volume (LOG-VOLUME.md §5): ui_status_read is emitted only when
+  // a key content field moves or once per 30 s summary window; the heartbeat
+  // that merely restamps the same document writes no record.
+  private statusReadLog: QuietLogState = quietLogInitialState();
   @State requestSent: boolean = false;
   @State stopSent: boolean = false;
   // 2026-10-13 PC 托盘（0.0.29）: one explicit quit at a time. Not @State — it
@@ -2261,8 +2269,16 @@ struct Index {
       Number.isFinite(live.status_revision) ? live.status_revision : -1;
     this.lastAppliedUpdatedAtMs = updatedAtMs;
     this.lastAppliedStatusRevision = revision;
+    const decision: QuietLogDecision = decideQuietLog(this.statusReadLog,
+      statusReadContentKey(live), nowMs, STATUS_READ_SUMMARY_MS);
+    this.statusReadLog = decision.state;
+    if (!decision.emit) {
+      return;
+    }
     this.diagStatusRead(updatedAtMs, revision,
-      nowMs - updatedAtMs >= 0 ? nowMs - updatedAtMs : -1, true);
+      nowMs - updatedAtMs >= 0 ? nowMs - updatedAtMs : -1, true,
+      decision.summary ? decision.unchanged : -1,
+      decision.summary ? decision.windowS : 0);
   }
 
   private diagStatusReadNoDocument(nowMs: number): void {
@@ -2279,13 +2295,17 @@ struct Index {
   // (−1 = unknown: no live document was ever applied); every value is a bounded
   // scalar from this page's own bookkeeping, never a document body.
   private diagStatusRead(updatedAtMs: number, revision: number, ageMs: number,
-    derived: boolean): void {
+    derived: boolean, unchanged: number = -1, windowS: number = 0): void {
     const readFields: DiagFields = {
       'updated_at_ms': updatedAtMs,
       'status_revision': revision,
       'age_ms': ageMs,
       'derived': derived
     };
+    if (unchanged >= 0) {
+      readFields['unchanged'] = unchanged;
+      readFields['window_s'] = windowS;
+    }
     event('ui_status_read', readFields);
   }
 

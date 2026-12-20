@@ -615,9 +615,9 @@ try {
     // 2026-10-13 device report §D: the effective tunnel MTU and its provenance
     // (default vs network-map), once per config build.
     ['vpn_tunnel_mtu', ['stage', 'mtu', 'source']],
-    // 0.0.50 recovery leg: the awaited step's outcome (ok/timeout, one record
-    // per step) and the retry's silent early-return reason (once per epoch).
-    ['vpn_recovery_stage', ['stage', 'result']],
+    // 0.0.50 recovery leg: every non-ok stage keeps its own record; ok stages
+    // are folded into ONE per-recovery summary carrying their count.
+    ['vpn_recovery_stage', ['stage', 'result', 'count']],
     ['vpn_recovery_skip', ['reason']],
     // 0.0.54 data-plane watchdog (PC 2026-10-21 capture): `connected` with the
     // data plane gone (signal unregistered / no WG session) — the reason token
@@ -637,10 +637,10 @@ try {
       'protect_ms', 'gen', 'result', 'readback']],
     // 0.0.34 peer-status lag fix (peer-status-lag REPORT §3.5): the extension's
     // publication stamp + the core's edge revision + the two peer counts the F5
-    // label change moves — one record per REAL write (the debounce above folds
-    // the unchanged heartbeat ticks away, so this never becomes a 5 s timer).
+    // label change moves — content changes and the 30 s summary carry the
+    // unchanged/window_s pair, never a per-write heartbeat.
     ['vpn_status_publish', ['detail', 'updated_at_ms', 'status_revision',
-      'peers_online', 'peers_relay']],
+      'peers_online', 'peers_relay', 'unchanged', 'window_s']],
     ['native_resource_sample', ['stage', 'seq', 'conn_present', 'conn_gen', 'conn_running',
       'conn_state', 'conn_starts', 'conn_stops', 'ice_available', 'ice_sessions', 'ice_live',
       'ice_stopped', 'ice_fds', 'icesock_ready', 'icesock_queued', 'icesock_taken',
@@ -888,13 +888,19 @@ try {
     sample.includes("diagMilestone('phone_log_status'") &&
     sample.indexOf('setInterval') < 0 &&
     extText.split('phoneLogStatus(').length === 2);
-  check('the native resource sample rides the SAME 60 s gate (no new interval, no 5 s path)',
+  check('the native resource sample rides the SAME watcher tick behind its own 120 s gate',
     sample.includes('this.sampleNativeResourceStatus();') &&
     sample.indexOf('this.sampleNativeResourceStatus();') >
       sample.indexOf("diagMilestone('phone_log_status'") &&
     sample.indexOf('this.sampleNativeResourceStatus();') >
       sample.indexOf('if (now - this.lastPhoneLogStatusAtMs'),
-    'the resource call must sit after the gate, inside samplePhoneLogStatus');
+    'the resource call must sit after the phone_log_status gate, inside samplePhoneLogStatus');
+  check('the resource sample gate is 120 s (three lines per window, no per-60 s pair)',
+    extText.includes('const NATIVE_RESOURCE_SAMPLE_MS: number = 120000;') &&
+    extText.includes('private lastNativeResourceAtMs: number = 0;') &&
+    resourceMethod.includes('if (now - this.lastNativeResourceAtMs < NATIVE_RESOURCE_SAMPLE_MS)') &&
+    resourceMethod.indexOf('if (now - this.lastNativeResourceAtMs') <
+      resourceMethod.indexOf('nativeResourceSample(connectorResourceStatus())'));
   check('the resource read is one native call behind the gate, in its own bounded method',
     resourceMethod.length > 0 && resourceMethod.indexOf('setInterval') < 0 &&
     resourceMethod.includes('nativeResourceSample(connectorResourceStatus())') &&
@@ -1029,8 +1035,8 @@ try {
   check('every wired milestone name is the exact token the record pins above',
     milestones.every((mm: [string, string[]]) =>
       extText.includes(`'${mm[0]}'`)));
-  check('the wired milestone surface is exactly the 25 reviewed names / 31 helper calls',
-    milestones.length === 25 && extText.split('this.diagMilestone(').length === 32);
+  check('the wired milestone surface is exactly the 25 reviewed names / 32 helper calls',
+    milestones.length === 25 && extText.split('this.diagMilestone(').length === 33);
   check('every mirrored lifecycle marker is really wired into the extension',
     mirroredMarkers.every((mk: string) =>
       extText.includes(`this.diagLifecycleMarker('${mk}'`)));
