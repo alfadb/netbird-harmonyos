@@ -676,6 +676,7 @@ mod tests {
             fqdn: "host-1.netbird.cloud".into(),
             agent_version: "1.2.3".into(),
             lazy_state: 0,
+            ..Default::default()
         }
     }
 

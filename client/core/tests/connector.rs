@@ -541,6 +541,7 @@ fn mgmt_peer(key: &str, ip: &str) -> netbird_core::grpc::proto::RemotePeerConfig
         fqdn: format!("{key}.example.net"),
         agent_version: "1.0.0".into(),
         lazy_state: 0,
+        ..Default::default()
     }
 }
 
