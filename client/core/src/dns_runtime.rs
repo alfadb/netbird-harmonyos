@@ -9,7 +9,8 @@ use crate::{
     },
     socket_supply::SocketSupply,
 };
-use hickory_proto::op::ResponseCode;
+use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
+use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use std::io::{Read, Write};
 use std::{
@@ -58,6 +59,7 @@ struct Queues {
     snapshot: Arc<DnsResolverSnapshot>,
     generation: u64,
     reset: u64,
+    config_epoch: u64,
 }
 /// Nonblocking data-plane facade. Keep an Arc alive throughout poll(wake_fd).
 /// Ingress capacity is independent of control and output queue contention.
@@ -221,6 +223,7 @@ impl DnsRuntime {
                 snapshot,
                 generation,
                 reset: 0,
+                config_epoch: 0,
             }),
             notify: Notify::new(),
             wake_read,
@@ -255,6 +258,7 @@ impl DnsRuntime {
         let mut queues = self.handle.queues.lock().unwrap();
         snapshot.inherit_order_from(&queues.snapshot);
         queues.snapshot = snapshot;
+        queues.config_epoch = queues.config_epoch.wrapping_add(1);
         drop(queues);
         self.handle.notify.notify_one();
     }
@@ -293,6 +297,11 @@ async fn worker(
     // global): the `dns:group-summary` cadence belongs to the runtime, and a
     // fresh runtime (a VPN reconnect) starts with empty windows.
     let summaries = Arc::new(Mutex::new(GroupSummaries::new()));
+    let neg_cache = Arc::new(Mutex::new(NegativeCache::default()));
+    let mut coalescer = Coalescer::default();
+    let mut last_generation: Option<u64> = None;
+    let mut last_config_epoch: Option<u64> = None;
+    let mut last_physical_servers: Option<Vec<Ipv4Addr>> = None;
     let mut tasks = JoinSet::new();
     let mut epoch = 0;
     loop {
@@ -302,9 +311,9 @@ async fn worker(
             .map_while(|_| ingress.try_recv().ok())
             .collect();
         // No configuration/control lock survives resolution or an await.
-        let (snapshot, generation, reset) = {
+        let (snapshot, generation, reset, config_epoch) = {
             let q = handle.queues.lock().unwrap();
-            (q.snapshot.clone(), q.generation, q.reset)
+            (q.snapshot.clone(), q.generation, q.reset, q.config_epoch)
         };
         if !handle.running.load(Ordering::Acquire) {
             break;
@@ -314,6 +323,20 @@ async fn worker(
             tasks = JoinSet::new();
             transport.reset();
             epoch = reset;
+            neg_cache.lock().unwrap().clear();
+            coalescer.clear();
+        }
+        if last_generation != Some(generation) || last_config_epoch != Some(config_epoch) {
+            neg_cache.lock().unwrap().clear();
+            coalescer.clear();
+        }
+        last_generation = Some(generation);
+        last_config_epoch = Some(config_epoch);
+        let physical_servers = supply.dns_servers();
+        if last_physical_servers.as_ref() != Some(&physical_servers) {
+            neg_cache.lock().unwrap().clear();
+            coalescer.clear();
+            last_physical_servers = Some(physical_servers);
         }
         for input in input {
             if input.epoch == epoch {
@@ -325,33 +348,72 @@ async fn worker(
         transport.poll(now(), 64);
         for request in transport.take_requests(QUEUE_LIMIT) {
             handle.queries.fetch_add(1, Ordering::Relaxed);
-            let reply = match snapshot.resolve(&request.wire) {
+            let plan = match snapshot.resolve(&request.wire) {
                 Ok(DnsDecision::Reply(wire)) => {
-                    if valid_local_cnames(&wire) { Some(wire) } else { None }
-                },
-                Ok(plan) if tasks.len() < MAX_QUERIES => {
-                    let snapshot = snapshot.clone();
-                    let supply = supply.clone();
-                    let ip = handle.runtime_ip;
-                    let summaries = summaries.clone();
-                    tasks.spawn(async move {
-                        let reply = execute(
-                            snapshot,
-                            supply,
-                            ip,
-                            &request.wire,
-                            request.protocol == DnsProtocol::Tcp,
-                            plan,
-                            summaries,
-                        )
-                        .await;
-                        (epoch, request, reply)
-                    });
+                    let reply = if valid_local_cnames(&wire) { Some(wire) } else { None };
+                    respond(&handle, &mut transport, request, reply);
                     continue;
                 }
-                _ => None,
+                Ok(plan) => plan,
+                Err(_) => {
+                    respond(&handle, &mut transport, request, None);
+                    continue;
+                }
             };
-            respond(&handle, &mut transport, request, reply);
+            let now_ms = now();
+            let cached = neg_cache.lock().unwrap().lookup(&request.wire, now_ms);
+            if let Some(wire) = cached {
+                summaries.lock().unwrap().note_neg_cache_hit(0);
+                respond(&handle, &mut transport, request, Some(wire));
+                continue;
+            }
+            let key = coalesce_key(&request.wire, request.protocol);
+            if let Some(key_ref) = key.as_ref() {
+                if let Some(grace_reply) = coalescer.take_grace(key_ref, now_ms) {
+                    let reply = rewrite_reply_for(&grace_reply, &request.wire);
+                    summaries.lock().unwrap().note_coalesced(0);
+                    respond(&handle, &mut transport, request, reply);
+                    continue;
+                }
+                if coalescer.can_attach(key_ref) {
+                    coalescer.attach(key_ref, request);
+                    summaries.lock().unwrap().note_coalesced(0);
+                    continue;
+                }
+                if coalescer.inflight_contains(key_ref) {
+                    respond(&handle, &mut transport, request, None);
+                    continue;
+                }
+            }
+            if tasks.len() >= MAX_QUERIES {
+                respond(&handle, &mut transport, request, None);
+                continue;
+            }
+            if let Some(key) = key {
+                coalescer.start(key);
+            }
+            let snapshot = snapshot.clone();
+            let supply = supply.clone();
+            let ip = handle.runtime_ip;
+            let summaries = summaries.clone();
+            let cache = neg_cache.clone();
+            let cache_generation = neg_cache.lock().unwrap().generation();
+            tasks.spawn(async move {
+                let reply = execute(
+                    snapshot,
+                    supply,
+                    ip,
+                    &request.wire,
+                    request.protocol == DnsProtocol::Tcp,
+                    plan,
+                    summaries,
+                    cache,
+                    cache_generation,
+                    start,
+                )
+                .await;
+                (epoch, request, reply)
+            });
         }
         transport.poll(now(), 64);
         let packets = transport.take_packets(QUEUE_LIMIT);
@@ -381,7 +443,24 @@ async fn worker(
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Ok((e, request, reply))) = result {
                     let current = handle.queues.lock().unwrap().reset;
-                    if e == current && handle.running.load(Ordering::Acquire) { respond(&handle, &mut transport, request, reply); }
+                    if e == current && handle.running.load(Ordering::Acquire) {
+                        let now_ms = now();
+                        let key = coalesce_key(&request.wire, request.protocol);
+                        let waiters = key
+                            .as_ref()
+                            .map(|key| coalescer.take_waiters(key))
+                            .unwrap_or_default();
+                        if let Some(key) = key {
+                            coalescer.store_grace(key, reply.as_deref(), now_ms);
+                        }
+                        for waiter in waiters {
+                            let rewritten = reply
+                                .as_deref()
+                                .and_then(|raw| rewrite_reply_for(raw, &waiter.wire));
+                            respond(&handle, &mut transport, waiter, rewritten);
+                        }
+                        respond(&handle, &mut transport, request, reply);
+                    }
                 }
             },
             _ = async { match delay { Some(d) => tokio::time::sleep(d).await, None => std::future::pending::<()>().await } } => {},
@@ -461,6 +540,9 @@ async fn execute(
     tcp: bool,
     mut plan: DnsDecision,
     summaries: Arc<Mutex<GroupSummaries>>,
+    neg_cache: Arc<Mutex<NegativeCache>>,
+    cache_generation: u64,
+    start: Instant,
 ) -> Option<Vec<u8>> {
     // Retain each question for non-authoritative fallthrough. Targets use the
     // same snapshot rather than OS getaddrinfo or an unconditional physical hop.
@@ -483,7 +565,7 @@ async fn execute(
                     server_groups.push(servers);
                 }
                 let order = snapshot.upstream_order();
-                let wire =
+                let (wire, from_group) =
                     match race_groups(
                         supply.clone(),
                         server_groups,
@@ -494,20 +576,32 @@ async fn execute(
                     )
                     .await
                     {
-                        Some(wire) => wire,
+                        Some(wire) => (wire, true),
                         None if allow_physical_fallback => {
-                            physical(
-                                supply.clone(),
-                                runtime_ip,
-                                &query,
-                                tcp,
-                                summaries.clone(),
-                                snapshot.physical_order(),
+                            (
+                                physical(
+                                    supply.clone(),
+                                    runtime_ip,
+                                    &query,
+                                    tcp,
+                                    summaries.clone(),
+                                    snapshot.physical_order(),
+                                )
+                                .await?,
+                                false,
                             )
-                            .await?
                         }
                         None => return None,
                     };
+                if from_group && prefixes.is_empty() {
+                    let now_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    neg_cache.lock().unwrap().store_if_generation(
+                        &query,
+                        &wire,
+                        now_ms,
+                        Some(cache_generation),
+                    );
+                }
                 if !prefixes.is_empty() {
                     use hickory_proto::{op::{Message, Query}, rr::RData};
                     let response = Message::from_vec(&wire).ok()?;
@@ -1094,6 +1188,312 @@ impl GroupDetailDedup {
     }
 }
 
+pub(crate) const NEG_CACHE_MAX_TTL: u64 = 120;
+const NEG_CACHE_MAX_ENTRIES: usize = 256;
+const COALESCE_WINDOW_MS: u64 = 100;
+const COALESCE_MAX: usize = MAX_QUERIES;
+
+/// Canonical query identity: lowercase qname, qtype, class and the EDNS DO bit.
+fn canonical_query(wire: &[u8]) -> Option<(String, String, u16, bool)> {
+    let message = Message::from_vec(wire).ok()?;
+    let question = message.queries().first()?;
+    let do_bit = message
+        .extensions()
+        .as_ref()
+        .is_some_and(|edns| edns.flags().dnssec_ok);
+    Some((
+        question.name().to_lowercase().to_string(),
+        question.query_type().to_string(),
+        u16::from(question.query_class()),
+        do_bit,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NegCacheKey {
+    name: String,
+    qtype: String,
+    class: u16,
+    do_bit: bool,
+}
+
+#[derive(Debug, Clone)]
+struct NegEntry {
+    rcode: ResponseCode,
+    authority: Vec<Record>,
+    written_ms: u64,
+    ttl_ms: u64,
+}
+
+/// RFC 2308 negative cache for configured-group first-win answers. Keys are
+/// `(qname, qtype, class, DO)`, values carry the rcode + SOA authority. Bounded
+/// at 256 entries; expired entries are pruned on lookup/store.
+#[derive(Debug, Default)]
+struct NegativeCache {
+    entries: BTreeMap<NegCacheKey, NegEntry>,
+    generation: u64,
+}
+
+impl NegativeCache {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        self.entries
+            .retain(|_, entry| now_ms.saturating_sub(entry.written_ms) < entry.ttl_ms);
+    }
+
+    fn lookup(&mut self, query: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        let (name, qtype, class, do_bit) = canonical_query(query)?;
+        if class != u16::from(DNSClass::IN) {
+            return None;
+        }
+        let key = NegCacheKey { name, qtype, class, do_bit };
+        let entry = self.entries.get(&key)?.clone();
+        let elapsed_ms = now_ms.saturating_sub(entry.written_ms);
+        if elapsed_ms >= entry.ttl_ms {
+            self.entries.remove(&key);
+            return None;
+        }
+        let elapsed_secs = elapsed_ms / 1000;
+        let ttl_secs = entry.ttl_ms / 1000;
+        let remaining = ttl_secs.saturating_sub(elapsed_secs);
+        if remaining == 0 {
+            self.entries.remove(&key);
+            return None;
+        }
+        render_negative(query, entry.rcode, &entry.authority, remaining as u32)
+    }
+
+    fn store(&mut self, query: &[u8], response: &[u8], now_ms: u64) {
+        self.store_if_generation(query, response, now_ms, None);
+    }
+
+    fn store_if_generation(
+        &mut self,
+        query: &[u8],
+        response: &[u8],
+        now_ms: u64,
+        expected_generation: Option<u64>,
+    ) {
+        if expected_generation.is_some_and(|generation| generation != self.generation) {
+            return;
+        }
+        let Some((name, qtype, class, do_bit)) = canonical_query(query) else { return };
+        if class != u16::from(DNSClass::IN) {
+            return;
+        }
+        let Ok(message) = Message::from_vec(response) else { return };
+        let rcode = message.response_code();
+        let negative = (rcode == ResponseCode::NoError && message.answers().is_empty())
+            || rcode == ResponseCode::NXDomain;
+        if !negative {
+            return;
+        }
+        let authority: Vec<Record> = message
+            .name_servers()
+            .iter()
+            .filter(|record| record.record_type() == RecordType::SOA)
+            .cloned()
+            .collect();
+        if authority.is_empty() {
+            return;
+        }
+        let mut ttl_secs: Option<u32> = None;
+        for record in &authority {
+            if let RData::SOA(soa) = record.data() {
+                let ttl = record.ttl().min(soa.minimum());
+                ttl_secs = Some(ttl_secs.map_or(ttl, |current| current.min(ttl)));
+            }
+        }
+        let Some(ttl_secs) = ttl_secs else { return };
+        if ttl_secs == 0 {
+            return;
+        }
+        let ttl_secs = u64::from(ttl_secs).min(NEG_CACHE_MAX_TTL);
+        let key = NegCacheKey { name, qtype, class, do_bit };
+        self.prune(now_ms);
+        if !self.entries.contains_key(&key) && self.entries.len() >= NEG_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.written_ms)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            NegEntry {
+                rcode,
+                authority,
+                written_ms: now_ms,
+                ttl_ms: ttl_secs * 1000,
+            },
+        );
+    }
+}
+
+fn render_negative(
+    query: &[u8],
+    rcode: ResponseCode,
+    authority: &[Record],
+    remaining_ttl: u32,
+) -> Option<Vec<u8>> {
+    let request = Message::from_vec(query).ok()?;
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_op_code(request.op_code())
+        .set_recursion_desired(request.recursion_desired())
+        .set_checking_disabled(request.checking_disabled())
+        .set_recursion_available(true)
+        .set_response_code(rcode)
+        .add_queries(request.queries().iter().cloned());
+    if let Some(request_edns) = request.extensions() {
+        let mut edns = Edns::new();
+        edns.set_version(0)
+            .set_max_payload(request_edns.max_payload().max(512))
+            .set_dnssec_ok(request_edns.flags().dnssec_ok);
+        response.set_edns(edns);
+    }
+    for record in authority {
+        let mut record = record.clone();
+        record.set_ttl(remaining_ttl);
+        response.add_name_server(record);
+    }
+    response.to_vec().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CoalesceKey {
+    name: String,
+    qtype: String,
+    class: u16,
+    do_bit: bool,
+    tcp: bool,
+}
+
+fn coalesce_key(query: &[u8], protocol: DnsProtocol) -> Option<CoalesceKey> {
+    let (name, qtype, class, do_bit) = canonical_query(query)?;
+    Some(CoalesceKey {
+        name,
+        qtype,
+        class,
+        do_bit,
+        tcp: matches!(protocol, DnsProtocol::Tcp),
+    })
+}
+
+#[derive(Debug)]
+struct GraceEntry {
+    reply: Vec<u8>,
+    expires_ms: u64,
+}
+
+/// Worker-local in-flight/grace coalescing table. A second same-key request
+/// within the in-flight or 100 ms grace window attaches instead of spawning a
+/// new upstream query; waiters get the first reply with their own ID/question.
+#[derive(Debug, Default)]
+struct Coalescer {
+    inflight: BTreeMap<CoalesceKey, Vec<DnsRequest>>,
+    grace: BTreeMap<CoalesceKey, GraceEntry>,
+}
+
+impl Coalescer {
+    fn clear(&mut self) {
+        self.inflight.clear();
+        self.grace.clear();
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        self.grace.retain(|_, entry| entry.expires_ms > now_ms);
+    }
+
+    fn waiters_len(&self) -> usize {
+        self.inflight.values().map(Vec::len).sum()
+    }
+
+    fn inflight_contains(&self, key: &CoalesceKey) -> bool {
+        self.inflight.contains_key(key)
+    }
+
+    fn can_attach(&self, key: &CoalesceKey) -> bool {
+        self.inflight.contains_key(key) && self.waiters_len() < MAX_QUERIES
+    }
+
+    fn attach(&mut self, key: &CoalesceKey, request: DnsRequest) {
+        if let Some(waiters) = self.inflight.get_mut(key) {
+            waiters.push(request);
+        }
+    }
+
+    fn start(&mut self, key: CoalesceKey) {
+        if self.inflight.len() < COALESCE_MAX && !self.inflight.contains_key(&key) {
+            self.inflight.insert(key, Vec::new());
+        }
+    }
+
+    fn take_waiters(&mut self, key: &CoalesceKey) -> Vec<DnsRequest> {
+        self.inflight.remove(key).unwrap_or_default()
+    }
+
+    fn take_grace(&mut self, key: &CoalesceKey, now_ms: u64) -> Option<Vec<u8>> {
+        self.prune(now_ms);
+        self.grace.get(key).map(|entry| entry.reply.clone())
+    }
+
+    fn store_grace(&mut self, key: CoalesceKey, reply: Option<&[u8]>, now_ms: u64) {
+        let Some(reply) = reply else { return };
+        self.prune(now_ms);
+        if self.grace.len() >= COALESCE_MAX && !self.grace.contains_key(&key) {
+            if let Some(oldest) = self
+                .grace
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_ms)
+                .map(|(key, _)| key.clone())
+            {
+                self.grace.remove(&oldest);
+            }
+        }
+        self.grace.insert(
+            key,
+            GraceEntry {
+                reply: reply.to_vec(),
+                expires_ms: now_ms.saturating_add(COALESCE_WINDOW_MS),
+            },
+        );
+    }
+}
+
+/// Rewrite a reply wire for another local request: the coalesced/grace cache
+/// shares the answer content, but each waiter must see its own DNS ID and
+/// question.
+fn rewrite_reply_for(reply: &[u8], request_wire: &[u8]) -> Option<Vec<u8>> {
+    let request = Message::from_vec(request_wire).ok()?;
+    let mut message = Message::from_vec(reply).ok()?;
+    message.set_id(request.id());
+    message.set_recursion_desired(request.recursion_desired());
+    message.queries_mut().clear();
+    for question in request.queries() {
+        message.add_query(question.clone());
+    }
+    message.to_vec().ok()
+}
+
 /// One window's counters for one group (`dns:group-summary`). `deadline` counts
 /// verdicts; `member_*` count member exits inside those groups.
 #[derive(Default)]
@@ -1108,6 +1508,8 @@ struct GroupWindow {
     member_cancelled: u64,
     last_total_ms: u128,
     dedup: u64,
+    neg_cache_hit: u64,
+    coalesced: u64,
 }
 
 #[derive(Default)]
@@ -1141,6 +1543,24 @@ impl GroupSummaries {
         }
     }
 
+    fn ensure_slot(&mut self, group: usize) -> &mut GroupSlot {
+        if self.slots.len() <= group {
+            self.slots.resize_with(group + 1, GroupSlot::default);
+        }
+        &mut self.slots[group]
+    }
+
+    /// Record a negative-cache hit without advancing/opening the 10 s window
+    /// and without counting it as an upstream `lookups` entry.
+    fn note_neg_cache_hit(&mut self, group: usize) {
+        self.ensure_slot(group).window.neg_cache_hit += 1;
+    }
+
+    /// Record a coalesced local request (in-flight waiter or grace hit).
+    fn note_coalesced(&mut self, group: usize) {
+        self.ensure_slot(group).window.coalesced += 1;
+    }
+
     /// Count one group verdict into its window and run the detail dedup. Returns
     /// the detail/aggregate lines for this lookup plus the summary line when
     /// this lookup closes a full window: the summary reports the window that
@@ -1162,9 +1582,7 @@ impl GroupSummaries {
         base_detailed: bool,
     ) -> (Vec<String>, Option<String>) {
         let now_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        if self.slots.len() <= group {
-            self.slots.resize_with(group + 1, GroupSlot::default);
-        }
+        self.ensure_slot(group);
         let mut summary = None;
         {
             let slot = &mut self.slots[group];
@@ -1226,7 +1644,8 @@ impl GroupSummaries {
 
 /// `dns:group-summary|group=N|window_ms=…|lookups=…|first_win=…|deadline=…|
 /// all_failed=…|member_ok=…|member_timeout=…|member_servfail=…|
-/// member_cancelled=…|last_total_ms=…|stagger_ms=…|deadline_ms=…|dedup=…` — the ONLY line
+/// member_cancelled=…|last_total_ms=…|stagger_ms=…|deadline_ms=…|dedup=…|
+/// neg_cache_hit=…|coalesced=…` — the ONLY line
 /// a healthy group writes, so the device sees the 2-upstream group's first wins
 /// and its configuration at a fixed ~1 line / 10 s per group instead of `2+len`
 /// lines per lookup.
@@ -1241,7 +1660,7 @@ fn group_summary_line(
         "dns:group-summary|group={group}|window_ms={window_ms}|lookups={}|first_win={}|\
          deadline={}|all_failed={}|member_ok={}|member_timeout={}|member_servfail={}|\
          member_cancelled={}|last_total_ms={}|stagger_ms={stagger_ms}|deadline_ms={deadline_ms}|\
-         dedup={}",
+         dedup={}|neg_cache_hit={}|coalesced={}",
         window.lookups,
         window.first_win,
         window.deadline,
@@ -1252,6 +1671,8 @@ fn group_summary_line(
         window.member_cancelled,
         window.last_total_ms,
         window.dedup,
+        window.neg_cache_hit,
+        window.coalesced,
     )
 }
 
@@ -1590,6 +2011,8 @@ fn has_prohibited_ede(wire: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::Name;
 
     fn request() -> Vec<u8> {
         use hickory_proto::{
@@ -1894,7 +2317,7 @@ mod tests {
         let summary = "dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
                        deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
                        member_servfail=0|member_cancelled=0|last_total_ms=8|\
-                       stagger_ms=2500|deadline_ms=5000|dedup=0";
+                       stagger_ms=2500|deadline_ms=5000|dedup=0|neg_cache_hit=0|coalesced=0";
         assert_eq!(take_group_lines(), vec![summary]);
 
         // The counters reset with the window: the next boundary reports only its
@@ -1914,7 +2337,7 @@ mod tests {
             vec!["dns:group-summary|group=0|window_ms=10000|lookups=1|first_win=1|\
                   deadline=0|all_failed=0|member_ok=1|member_timeout=0|\
                   member_servfail=0|member_cancelled=0|last_total_ms=0|\
-                  stagger_ms=2500|deadline_ms=5000|dedup=0"],
+                  stagger_ms=2500|deadline_ms=5000|dedup=0|neg_cache_hit=0|coalesced=0"],
             "the counters reset with the window"
         );
     }
@@ -2808,7 +3231,7 @@ mod tests {
             lines[5],
             "dns:group-summary|group=0|window_ms=10000|lookups=3|first_win=0|deadline=0|\
              all_failed=3|member_ok=0|member_timeout=0|member_servfail=3|member_cancelled=0|\
-             last_total_ms=0|stagger_ms=0|deadline_ms=4000|dedup=6"
+             last_total_ms=0|stagger_ms=0|deadline_ms=4000|dedup=6|neg_cache_hit=0|coalesced=0"
         );
 
         let answer: Option<Vec<u8>> =
@@ -2913,5 +3336,255 @@ mod tests {
             assert!(dedup.entries.len() <= GROUP_DEDUP_MAX_KEYS);
         }
         assert_eq!(dedup.entries.len(), GROUP_DEDUP_MAX_KEYS, "cap is a hard bound");
+    }
+
+    fn neg_query(id: u16, name: &str, qtype: RecordType, do_bit: bool) -> Vec<u8> {
+        let mut query = Message::new();
+        query
+            .set_id(id)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+        if do_bit {
+            let mut edns = Edns::new();
+            edns.set_dnssec_ok(true);
+            query.set_edns(edns);
+        }
+        query.to_vec().unwrap()
+    }
+
+    fn negative_reply(
+        query: &[u8],
+        rcode: ResponseCode,
+        soa_ttl: u32,
+        minimum: u32,
+        with_soa: bool,
+    ) -> Vec<u8> {
+        use hickory_proto::rr::rdata::SOA;
+        let request = Message::from_vec(query).unwrap();
+        let mut reply = Message::new();
+        reply
+            .set_id(request.id())
+            .set_message_type(MessageType::Response)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(rcode);
+        for question in request.queries() {
+            reply.add_query(question.clone());
+        }
+        if with_soa {
+            let soa = SOA::new(
+                Name::from_ascii("ns.test.").unwrap(),
+                Name::from_ascii("hostmaster.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                minimum,
+            );
+            reply.add_name_server(Record::from_rdata(
+                Name::from_ascii("test.").unwrap(),
+                soa_ttl,
+                RData::SOA(soa),
+            ));
+        }
+        reply.to_vec().unwrap()
+    }
+
+    fn soa_ttl_of(wire: &[u8]) -> (ResponseCode, u32, u16) {
+        let message = Message::from_vec(wire).unwrap();
+        let soa = message
+            .name_servers()
+            .iter()
+            .find(|record| record.record_type() == RecordType::SOA)
+            .expect("SOA authority");
+        (message.response_code(), soa.ttl(), message.id())
+    }
+
+    #[test]
+    fn negative_cache_nodata_nxdomain_ttl_cap_and_expiry() {
+        let query = neg_query(7, "host.test", RecordType::A, false);
+        let mut cache = NegativeCache::default();
+        cache.store(&query, &negative_reply(&query, ResponseCode::NoError, 3600, 60, true), 0);
+        assert_eq!(cache.len(), 1);
+        let hit = cache.lookup(&query, 0).unwrap();
+        assert_eq!(soa_ttl_of(&hit), (ResponseCode::NoError, 60, 7));
+        let hit = cache.lookup(&query, 10_000).unwrap();
+        assert_eq!(soa_ttl_of(&hit).1, 50);
+        let hit = cache.lookup(&query, 59_000).unwrap();
+        assert_eq!(soa_ttl_of(&hit).1, 1);
+        assert!(cache.lookup(&query, 60_000).is_none(), "negative TTL expired");
+        assert_eq!(cache.len(), 0);
+
+        // SOA TTL/MINIMUM > 120 s is capped at 120 s.
+        let capped = neg_query(8, "cap.test", RecordType::AAAA, false);
+        cache.store(&capped, &negative_reply(&capped, ResponseCode::NoError, 3600, 3600, true), 0);
+        assert_eq!(soa_ttl_of(&cache.lookup(&capped, 0).unwrap()).1, 120);
+        assert_eq!(soa_ttl_of(&cache.lookup(&capped, 119_000).unwrap()).1, 1);
+        assert!(cache.lookup(&capped, 120_000).is_none());
+
+        // NXDOMAIN is cached the same way, with the request ID/question rewritten.
+        let nx = neg_query(9, "missing.test", RecordType::A, false);
+        cache.store(&nx, &negative_reply(&nx, ResponseCode::NXDomain, 120, 30, true), 0);
+        let hit = cache.lookup(&nx, 0).unwrap();
+        let (rcode, ttl, id) = soa_ttl_of(&hit);
+        assert_eq!((rcode, ttl, id), (ResponseCode::NXDomain, 30, 9));
+        let message = Message::from_vec(&hit).unwrap();
+        assert_eq!(message.queries()[0].name().to_string(), "missing.test.");
+        assert!(message.answers().is_empty());
+
+        // DO is part of the key.
+        let with_do = neg_query(10, "host.test", RecordType::A, true);
+        assert!(cache.lookup(&with_do, 0).is_none());
+    }
+
+    #[test]
+    fn negative_cache_rejects_non_negative_or_soa_less_answers() {
+        let query = neg_query(7, "bad.test", RecordType::A, false);
+        let mut cache = NegativeCache::default();
+        for (rcode, soa_ttl, minimum, with_soa) in [
+            (ResponseCode::ServFail, 60, 60, true),
+            (ResponseCode::Refused, 60, 60, true),
+            (ResponseCode::NoError, 60, 60, false),
+            (ResponseCode::NXDomain, 60, 60, false),
+            (ResponseCode::NoError, 0, 60, true),
+            (ResponseCode::NoError, 60, 0, true),
+        ] {
+            cache.store(
+                &query,
+                &negative_reply(&query, rcode, soa_ttl, minimum, with_soa),
+                0,
+            );
+            assert!(cache.lookup(&query, 0).is_none(), "{rcode:?} {soa_ttl} {minimum} {with_soa}");
+        }
+        assert_eq!(cache.len(), 0);
+        // A NOERROR response carrying an answer is not NODATA.
+        let mut positive = Message::from_vec(&negative_reply(
+            &query,
+            ResponseCode::NoError,
+            60,
+            60,
+            true,
+        ))
+        .unwrap();
+        positive.add_answer(Record::from_rdata(
+            Name::from_ascii("bad.test.").unwrap(),
+            60,
+            RData::A("192.0.2.1".parse().unwrap()),
+        ));
+        cache.store(&query, &positive.to_vec().unwrap(), 0);
+        assert!(cache.lookup(&query, 0).is_none());
+    }
+
+    #[test]
+    fn negative_cache_is_bounded_and_generation_clear_drops_stale_stores() {
+        let mut cache = NegativeCache::default();
+        for index in 0..300u16 {
+            let query = neg_query(index, &format!("n{index}.test"), RecordType::A, false);
+            cache.store(
+                &query,
+                &negative_reply(&query, ResponseCode::NoError, 60, 60, true),
+                u64::from(index),
+            );
+        }
+        assert_eq!(cache.len(), NEG_CACHE_MAX_ENTRIES);
+        let old = neg_query(0, "n0.test", RecordType::A, false);
+        assert!(cache.lookup(&old, 300).is_none(), "oldest entry was evicted");
+        let recent = neg_query(299, "n299.test", RecordType::A, false);
+        assert!(cache.lookup(&recent, 300).is_some());
+
+        let generation = cache.generation();
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        let query = neg_query(1, "fresh.test", RecordType::A, false);
+        cache.store_if_generation(
+            &query,
+            &negative_reply(&query, ResponseCode::NoError, 60, 60, true),
+            300,
+            Some(generation),
+        );
+        assert!(cache.lookup(&query, 300).is_none(), "stale generation store skipped");
+    }
+
+    #[test]
+    fn coalescer_keys_grace_window_cap_and_reply_rewrite() {
+        let q1 = neg_query(7, "Host.Test", RecordType::A, false);
+        let q2 = neg_query(9, "host.test", RecordType::A, false);
+        let k_udp = coalesce_key(&q1, DnsProtocol::Udp).unwrap();
+        let k_tcp = coalesce_key(&q1, DnsProtocol::Tcp).unwrap();
+        assert_ne!(k_udp, k_tcp, "UDP and TCP are separate keys");
+        assert_eq!(k_udp, coalesce_key(&q2, DnsProtocol::Udp).unwrap(), "case-insensitive");
+
+        let mut coalescer = Coalescer::default();
+        coalescer.start(k_udp.clone());
+        assert!(coalescer.can_attach(&k_udp));
+        coalescer.attach(
+            &k_udp,
+            DnsRequest { id: 1, wire: q2.clone(), protocol: DnsProtocol::Udp },
+        );
+        assert_eq!(coalescer.take_waiters(&k_udp).len(), 1);
+        assert!(!coalescer.can_attach(&k_udp));
+
+        let reply = negative_reply(&q1, ResponseCode::NoError, 60, 60, true);
+        coalescer.store_grace(k_udp.clone(), Some(&reply), 0);
+        assert!(coalescer.take_grace(&k_udp, 99).is_some());
+        assert!(coalescer.take_grace(&k_udp, 100).is_none(), "100 ms grace expires");
+        let rewritten = rewrite_reply_for(&reply, &q2).unwrap();
+        let message = Message::from_vec(&rewritten).unwrap();
+        assert_eq!(message.id(), 9);
+        assert_eq!(message.queries()[0].name().to_string(), "host.test.");
+
+        let mut grace = Coalescer::default();
+        for index in 0..70u16 {
+            let query = neg_query(index, &format!("g{index}.test"), RecordType::A, false);
+            let key = coalesce_key(&query, DnsProtocol::Udp).unwrap();
+            let reply = negative_reply(&query, ResponseCode::NoError, 60, 60, true);
+            grace.store_grace(key, Some(&reply), 0);
+        }
+        assert!(grace.grace.len() <= COALESCE_MAX, "grace table is bounded");
+        assert_eq!(grace.grace.len(), COALESCE_MAX);
+        let first = coalesce_key(
+            &neg_query(0, "g0.test", RecordType::A, false),
+            DnsProtocol::Udp,
+        )
+        .unwrap();
+        assert!(!grace.grace.contains_key(&first), "oldest grace entry was evicted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn group_summary_reports_neg_cache_hit_and_coalesced_tail_fields() {
+        let _ = take_group_lines();
+        let summaries = summaries();
+        {
+            let mut state = summaries.lock().unwrap();
+            state.note_neg_cache_hit(0);
+            state.note_neg_cache_hit(0);
+            state.note_coalesced(0);
+        }
+        let _ = race_observed(
+            0,
+            "tail.test",
+            "A",
+            1,
+            EXCHANGE_TIMEOUT,
+            summaries.clone(),
+            |_| async { MemberOutcome::Answer(b"x".to_vec()) },
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let _ = race_observed(
+            0,
+            "tail.test",
+            "A",
+            1,
+            EXCHANGE_TIMEOUT,
+            summaries,
+            |_| async { MemberOutcome::Answer(b"x".to_vec()) },
+        )
+        .await;
+        let lines = take_group_lines();
+        assert!(
+            lines.iter().any(|line| line.ends_with("|dedup=0|neg_cache_hit=2|coalesced=1")),
+            "{lines:?}"
+        );
     }
 }

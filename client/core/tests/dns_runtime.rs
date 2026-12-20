@@ -296,6 +296,107 @@ fn query(id: u16, n: &str) -> Vec<u8> {
         .add_query(Query::query(Name::from_ascii(n).unwrap(), RecordType::A));
     q.to_vec().unwrap()
 }
+
+fn negative_reply(query: &[u8], rcode: ResponseCode, soa_ttl: u32, minimum: u32) -> Vec<u8> {
+    use hickory_proto::rr::{rdata::SOA, RData, Record};
+    let request = Message::from_vec(query).unwrap();
+    let mut reply = Message::new();
+    reply
+        .set_id(request.id())
+        .set_message_type(hickory_proto::op::MessageType::Response)
+        .set_recursion_desired(true)
+        .set_recursion_available(true)
+        .set_response_code(rcode);
+    for question in request.queries() {
+        reply.add_query(question.clone());
+    }
+    let soa = SOA::new(
+        Name::from_ascii("ns.test.").unwrap(),
+        Name::from_ascii("hostmaster.test.").unwrap(),
+        1,
+        3600,
+        600,
+        86400,
+        minimum,
+    );
+    reply.add_name_server(Record::from_rdata(
+        Name::from_ascii("test.").unwrap(),
+        soa_ttl,
+        RData::SOA(soa),
+    ));
+    reply.to_vec().unwrap()
+}
+
+fn positive_reply(query: &[u8], rcode: ResponseCode) -> Vec<u8> {
+    use hickory_proto::rr::{rdata::A, RData, Record};
+    let request = Message::from_vec(query).unwrap();
+    let mut reply = Message::new();
+    reply
+        .set_id(request.id())
+        .set_message_type(hickory_proto::op::MessageType::Response)
+        .set_recursion_desired(true)
+        .set_recursion_available(true)
+        .set_response_code(rcode);
+    for question in request.queries() {
+        reply.add_query(question.clone());
+    }
+    if rcode == ResponseCode::NoError {
+        let question = request.queries().first().unwrap();
+        reply.add_answer(Record::from_rdata(
+            question.name().clone(),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+        ));
+    }
+    reply.to_vec().unwrap()
+}
+
+fn spawn_mock<F>(
+    socket: UdpSocket,
+    delay_ms: u64,
+    reply: F,
+) -> (Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)
+where
+    F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let count_thread = count.clone();
+    let stop_thread = stop.clone();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut buffer = [0u8; 2048];
+        loop {
+            if stop_thread.load(Ordering::SeqCst) {
+                break;
+            }
+            match socket.recv_from(&mut buffer) {
+                Ok((n, peer)) => {
+                    count_thread.fetch_add(1, Ordering::SeqCst);
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    let wire = reply(&buffer[..n]);
+                    let _ = socket.send_to(&wire, peer);
+                }
+                Err(_) => {}
+            }
+        }
+    });
+    (count, stop, handle)
+}
+
+fn stop_mock(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+) {
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.join().unwrap();
+}
+
 fn config() -> DnsConfig {
     DnsConfig {
         service_enable: true,
@@ -1161,4 +1262,142 @@ fn wake_poll_drain_and_drop_lifetime() {
     drop(r);
     assert!(!h.stats().running);
     assert!(unsafe { libc::fcntl(h.wake_fd(), libc::F_GETFD) } >= 0);
+}
+
+#[test]
+fn negative_cache_hit_skips_upstream_and_clears_on_update_reset() {
+    use std::sync::atomic::Ordering;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let (count, stop, mock) = spawn_mock(socket, 0, |query| {
+        negative_reply(query, ResponseCode::NoError, 60, 60)
+    });
+    let mut c = config();
+    c.name_server_groups.push(group(vec![address]));
+    let mut r = runtime(&c);
+    let h = r.handle();
+    let mut client = Client::new();
+
+    client.send(10, "x.remote.test");
+    let reply = client.wait_once(&h, 1, 10);
+    assert_eq!(reply.response_code(), ResponseCode::NoError);
+    assert!(reply.answers().is_empty());
+    let soa = reply
+        .name_servers()
+        .iter()
+        .find(|record| record.record_type() == RecordType::SOA)
+        .expect("SOA authority");
+    assert_eq!(soa.ttl(), 60);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    client.send(11, "x.remote.test");
+    let reply = client.wait_once(&h, 1, 11);
+    assert_eq!(reply.id(), 11);
+    assert_eq!(reply.response_code(), ResponseCode::NoError);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "NODATA hit skips upstream");
+
+    r.update(snapshot(&c));
+    client.send(12, "x.remote.test");
+    assert_eq!(client.wait_once(&h, 1, 12).response_code(), ResponseCode::NoError);
+    assert_eq!(count.load(Ordering::SeqCst), 2, "update clears the cache");
+
+    client.send(13, "x.remote.test");
+    assert_eq!(client.wait_once(&h, 1, 13).response_code(), ResponseCode::NoError);
+    assert_eq!(count.load(Ordering::SeqCst), 2, "cached again");
+
+    r.reset_tun(1);
+    client.send(14, "x.remote.test");
+    assert_eq!(client.wait_once(&h, 1, 14).response_code(), ResponseCode::NoError);
+    assert_eq!(count.load(Ordering::SeqCst), 3, "reset_tun clears the cache");
+
+    r.reset_tun(2);
+    client.send(15, "x.remote.test");
+    assert_eq!(client.wait_once(&h, 2, 15).response_code(), ResponseCode::NoError);
+    assert_eq!(count.load(Ordering::SeqCst), 4, "generation change clears the cache");
+
+    stop_mock(stop, mock);
+    r.stop_and_join();
+}
+
+#[test]
+fn coalesces_duplicate_queries_with_distinct_ids_and_grace_hit() {
+    use std::sync::atomic::Ordering;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let (count, stop, mock) = spawn_mock(socket, 80, |query| {
+        positive_reply(query, ResponseCode::NoError)
+    });
+    let mut c = config();
+    c.name_server_groups.push(group(vec![address]));
+    let mut r = runtime(&c);
+    let h = r.handle();
+    let mut client = Client::new();
+
+    client.send(20, "x.remote.test");
+    client.tick(&h, 1);
+    client.send(21, "x.remote.test");
+    client.tick(&h, 1);
+    let mut got = std::collections::HashMap::new();
+    let until = Clock::now() + Duration::from_secs(2);
+    while got.len() < 2 {
+        client.tick(&h, 1);
+        for message in client.receive() {
+            got.insert(message.id(), message);
+        }
+        assert!(Clock::now() < until, "two coalesced replies must arrive");
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1, "one upstream query for two local IDs");
+    for id in [20u16, 21] {
+        let message = &got[&id];
+        assert_eq!(message.id(), id);
+        assert_eq!(message.response_code(), ResponseCode::NoError);
+        assert_eq!(message.answers()[0].data().to_string(), "192.0.2.9");
+    }
+
+    client.send(22, "x.remote.test");
+    let reply = client.wait_once(&h, 1, 22);
+    assert_eq!(reply.id(), 22);
+    assert_eq!(reply.answers()[0].data().to_string(), "192.0.2.9");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "100 ms grace hit uses no upstream query");
+
+    stop_mock(stop, mock);
+    r.stop_and_join();
+}
+
+#[test]
+fn coalesced_first_failure_is_propagated_to_all_waiters() {
+    use std::sync::atomic::Ordering;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let (count, stop, mock) = spawn_mock(socket, 80, |query| {
+        positive_reply(query, ResponseCode::ServFail)
+    });
+    let mut c = config();
+    c.name_server_groups.push(group(vec![address]));
+    let mut r = runtime(&c);
+    let h = r.handle();
+    let mut client = Client::new();
+
+    client.send(30, "x.remote.test");
+    client.tick(&h, 1);
+    client.send(31, "x.remote.test");
+    client.tick(&h, 1);
+    let mut got = std::collections::HashMap::new();
+    let until = Clock::now() + Duration::from_secs(2);
+    while got.len() < 2 {
+        client.tick(&h, 1);
+        for message in client.receive() {
+            got.insert(message.id(), message);
+        }
+        assert!(Clock::now() < until, "both waiters must receive the failure");
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1, "one upstream query for two local IDs");
+    for id in [30u16, 31] {
+        let message = &got[&id];
+        assert_eq!(message.id(), id);
+        assert_eq!(message.response_code(), ResponseCode::ServFail);
+    }
+
+    stop_mock(stop, mock);
+    r.stop_and_join();
 }
